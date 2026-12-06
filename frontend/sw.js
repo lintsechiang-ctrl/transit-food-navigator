@@ -1,8 +1,8 @@
-const CACHE_NAME = "tw-transit-food-v43";
+const CACHE_NAME = "tw-transit-food-v44";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
-  "/css/styles.css?v=43",
+  "/css/styles.css?v=44",
   "/js/api.js",
   "/js/alerts.js",
   "/js/map.js",
@@ -57,7 +57,7 @@ self.addEventListener("fetch", (event) => {
 });
 
 self.addEventListener("push", (event) => {
-  let payload = { title: "雙北通公車提醒", body: "您的公車即將到站！", tag: "twtf-alert", urgent: true };
+  let payload = { title: "台灣通公車提醒", body: "您的公車即將到站！", tag: "twtf-alert", urgent: true };
   if (event.data) {
     try {
       payload = { ...payload, ...event.data.json() };

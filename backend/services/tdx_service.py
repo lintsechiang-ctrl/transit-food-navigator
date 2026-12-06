@@ -43,6 +43,16 @@ class TdxService:
         self._board_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self._retry_after: dict[str, float] = {}
 
+    def remaining_quota_in_window(self) -> int:
+        """Return how many TDX request slots remain in the current 60s sliding window."""
+        now = time.monotonic()
+        with self._throttle_cond:
+            while self._req_timestamps and (now - self._req_timestamps[0]) >= RATE_LIMIT_WINDOW_SECONDS:
+                self._req_timestamps.popleft()
+            if now < self._global_backoff_until:
+                return 0
+            return max(0, RATE_LIMIT_MAX_PER_MIN - len(self._req_timestamps))
+
     def _acquire_slot(self, *, priority: int = 1, max_wait: float = 14.0) -> None:
         """Reserve a request slot within the shared 5 req/min sliding window.
 

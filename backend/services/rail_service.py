@@ -32,7 +32,25 @@ TAIPEI_TZ = timezone(timedelta(hours=8))
 THSR_DAILY_TIMETABLE_URL = "https://tdx.transportdata.tw/api/basic/v2/Rail/THSR/DailyTimetable/TrainDate/{date}"
 THSR_OD_TIMETABLE_URL = "https://tdx.transportdata.tw/api/basic/v2/Rail/THSR/DailyTimetable/OD/{origin}/to/{dest}/{date}"
 THSR_STATION_TIMETABLE_URL = "https://tdx.transportdata.tw/api/basic/v2/Rail/THSR/DailyTimetable/Station/{station}/{date}"
+THSR_ALL_FARES_URL = "https://tdx.transportdata.tw/api/basic/v2/Rail/THSR/ODFare"
 THSR_OD_FARE_URL = "https://tdx.transportdata.tw/api/basic/v2/Rail/THSR/ODFare/{origin}/to/{dest}"
+
+# Major TRA transfer hubs preferred on equal/near-equal total travel time (e.g. 瑞芳 over 三貂嶺 for 平溪線)
+TRA_TRANSFER_HUBS: set[str] = {
+    "7360",  # 瑞芳（平溪／深澳線）
+    "0920",  # 八堵（宜蘭線／基隆）
+    "1210",  # 新竹（內灣／六家線）
+    "3430",  # 二水（集集線）
+    "4220",  # 臺南／沙崙線（中洲 4270）
+    "4270",  # 中洲（沙崙線）
+    "4340",  # 新左營
+    "3360",  # 彰化
+    "1250",  # 竹南
+    "1000",  # 臺北
+    "1020",  # 板橋
+    "3300",  # 臺中
+    "4400",  # 高雄
+}
 
 TRA_ODS_BASE = "https://ods.railway.gov.tw"
 TRA_ODS_LIST_URL = "https://ods.railway.gov.tw/tra-ods-web/ods/download/dataResource/railway_schedule/JSON/list"
@@ -415,10 +433,24 @@ class RailService:
                     continue
                 key = (tr1["no"], dep1)
                 prev = best_by_leg1.get(key)
-                # Prefer strictly shorter total time; on tie, prefer riding leg1 further (e.g. transfer at 瑞芳 instead of 暖暖)
-                if prev is None or total_min < prev["total_min"] or (
-                    total_min == prev["total_min"] and d1 > prev["leg1"]["duration_min"]
-                ):
+                cur_is_hub = mid in TRA_TRANSFER_HUBS
+                prev_is_hub = (prev["transfer_station"]["id"] in TRA_TRANSFER_HUBS) if prev else False
+                # Prefer strictly shorter time (>5m faster); within 5m prefer major hub (e.g. 瑞芳 over 三貂嶺),
+                # and on hub tie prefer riding leg1 further.
+                better = False
+                if prev is None:
+                    better = True
+                elif total_min < prev["total_min"] - 5:
+                    better = True
+                elif abs(total_min - prev["total_min"]) <= 5:
+                    if cur_is_hub and not prev_is_hub:
+                        better = True
+                    elif cur_is_hub == prev_is_hub and (
+                        total_min < prev["total_min"]
+                        or (total_min == prev["total_min"] and d1 > prev["leg1"]["duration_min"])
+                    ):
+                        better = True
+                if better:
                     departed = target_date == today and dep1_m < now_min
                     best_by_leg1[key] = {
                         "dep_time": dep1,
@@ -622,20 +654,65 @@ class RailService:
         }
 
     def _get_thsr_fares(self, origin_id: str, dest_id: str) -> dict[str, int]:
+        """Fetch all 132 THSR OD fares in 1 TDX call per 7 days (falls back to single OD if needed)."""
         try:
+            all_key = "thsr_all_fares:v1"
+            now = time.time()
+            with self._mem_lock:
+                hit = self._mem_cache.get(all_key)
+                fare_table = hit[2] if (hit and now < hit[1]) else None
+            if fare_table is None:
+                disk = cache_store.get(all_key)
+                if isinstance(disk, dict) and disk:
+                    fare_table = disk
+                    with self._mem_lock:
+                        self._mem_cache[all_key] = (now, now + 3600, fare_table)
+            if fare_table is None and tdx_service.is_configured and tdx_service.remaining_quota_in_window() > 1:
+                raw_all = tdx_service.request_json(THSR_ALL_FARES_URL, timeout=15, priority=1, max_wait=2.5)
+                if isinstance(raw_all, list) and len(raw_all) > 10:
+                    parsed: dict[str, dict[str, int]] = {}
+                    for row in raw_all:
+                        o = str(row.get("OriginStationID") or "").strip()
+                        d = str(row.get("DestinationStationID") or "").strip()
+                        if not o or not d:
+                            continue
+                        fmap: dict[str, int] = {}
+                        for f in row.get("Fares") or []:
+                            if int(f.get("TicketType") or 0) == 1 and int(f.get("FareClass") or 0) == 1:
+                                cabin = int(f.get("CabinClass") or 0)
+                                price = int(f.get("Price") or 0)
+                                if cabin == 1 and price > 0:
+                                    fmap["standard"] = price
+                                elif cabin == 2 and price > 0:
+                                    fmap["business"] = price
+                                elif cabin == 3 and price > 0:
+                                    fmap["non_reserved"] = price
+                        if fmap:
+                            parsed[f"{o}:{d}"] = fmap
+                    if parsed:
+                        fare_table = parsed
+                        with self._mem_lock:
+                            self._mem_cache[all_key] = (now, now + FARE_TTL_SEC, fare_table)
+                        try:
+                            cache_store.set(all_key, fare_table, FARE_TTL_SEC)
+                        except Exception:
+                            pass
+            if isinstance(fare_table, dict):
+                return fare_table.get(f"{origin_id}:{dest_id}", {})
+
+            # Single-OD fallback (also keeps unit tests mocking _tdx_get working cleanly)
             raw = self._tdx_get(
                 THSR_OD_FARE_URL.format(origin=origin_id, dest=dest_id),
                 cache_key=f"thsr_fare:{origin_id}:{dest_id}",
                 ttl=FARE_TTL_SEC,
                 use_disk_cache=True,
                 priority=1,
-                max_wait=2.5,
+                max_wait=2.0,
             )
             fares: dict[str, int] = {}
             rows = raw if isinstance(raw, list) else []
             if rows:
                 for f in rows[0].get("Fares") or []:
-                    # TicketType 1=單程票, FareClass 1=成人; CabinClass 1=標準, 2=商務, 3=自由座
                     if int(f.get("TicketType") or 0) == 1 and int(f.get("FareClass") or 0) == 1:
                         cabin = int(f.get("CabinClass") or 0)
                         price = int(f.get("Price") or 0)
@@ -650,20 +727,27 @@ class RailService:
             return {}
 
     def _get_tra_fares(self, origin_id: str, dest_id: str) -> dict[str, int]:
-        """Fetch TRA adult fares (自強 / 莒光 / 區間) cached for 7 days; never fails the timetable."""
+        """Fetch TRA adult fares (自強 / 莒光 / 區間) cached for 7 days; skips live TDX call if quota is tight."""
+        ck = f"tra_fare:{origin_id}:{dest_id}"
         try:
+            # Always serve warm cache; only hit live TDX when >= 3 slots remain (preserve slots for live bus/MRT!)
+            now = time.time()
+            with self._mem_lock:
+                hit = self._mem_cache.get(ck)
+            in_cache = bool((hit and now < hit[1]) or cache_store.get(ck) is not None)
+            if not in_cache and tdx_service.is_configured and tdx_service.remaining_quota_in_window() <= 2:
+                return {}
             raw = self._tdx_get(
                 TRA_OD_FARE_URL.format(origin=origin_id, dest=dest_id),
-                cache_key=f"tra_fare:{origin_id}:{dest_id}",
+                cache_key=ck,
                 ttl=FARE_TTL_SEC,
                 use_disk_cache=True,
                 priority=1,
-                max_wait=2.5,
+                max_wait=2.0,
             )
             rows = raw.get("ODFares", raw) if isinstance(raw, dict) else raw
             fares: dict[str, int] = {}
             for row in rows or []:
-                # TrainType: 1=太魯閣/普悠瑪/自強3000, 3=自強, 4=莒光, 6=區間/區間快
                 tt = int(row.get("TrainType") or 0)
                 for f in row.get("Fares") or []:
                     if int(f.get("TicketType") or 1) == 1 and int(f.get("FareClass") or 1) == 1:

@@ -266,7 +266,7 @@ function applyBackupPayload(rawText) {
     }
   }
   if (!count) {
-    throw new Error("備份檔內沒有符合的雙北通個人設定");
+    throw new Error("備份檔內沒有符合的台灣通個人設定");
   }
   initTheme();
   return count;
@@ -299,7 +299,7 @@ function accountCardHtml(f) {
   return `
     <div class="card">
       <div style="font-weight:700;margin-bottom:4px;">👤 Google 帳號同步</div>
-      <div class="meta-line" style="margin-top:0;margin-bottom:8px;">登入後，收藏、吃過紀錄、筆記、家與公司會自動同步到你的其他手機和電腦。資料存在雙北通自己的資料庫，Google 只負責確認是你。</div>
+      <div class="meta-line" style="margin-top:0;margin-bottom:8px;">登入後，收藏、吃過紀錄、筆記、家與公司會自動同步到你的其他手機和電腦。資料存在台灣通自己的資料庫，Google 只負責確認是你。</div>
       <div id="google-signin-btn"></div>
     </div>`;
 }
@@ -316,7 +316,7 @@ async function renderSettings() {
         ? "💻 目前連線：本機主機"
         : role === "cloud"
         ? "☁️ 目前連線：雲端備援主機"
-        : "雙北通 PWA";
+        : "台灣通 PWA";
   }
   const favRoutes = getFavoriteRoutes();
   const favStops = getFavoriteStops();
@@ -528,7 +528,7 @@ async function renderSettings() {
     }
   });
   body.querySelector("#btn-backup-paste")?.addEventListener("click", () => {
-    const text = window.prompt("請貼上先前匯出的雙北通備份 JSON：");
+    const text = window.prompt("請貼上先前匯出的台灣通備份 JSON：");
     if (!text) return;
     try {
       const n = applyBackupPayload(text);

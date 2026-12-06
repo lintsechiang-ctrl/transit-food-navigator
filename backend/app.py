@@ -293,6 +293,8 @@ def api_bus_nearby():
             stops = tw_stops
             if stops:
                 source = "tdx_nationwide"
+            elif tw_warn:
+                source = "tdx_rate_limited"
         elif tw_stops:
             # Merge non-Greater-Taipei routes (e.g. Keelung/Taoyuan city buses) without duplicating Taipei/NTPC poles
             existing_names = {
