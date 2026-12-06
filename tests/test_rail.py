@@ -177,7 +177,7 @@ class NationwideBusTests(unittest.TestCase):
         self.assertEqual(poles[0]["name"], "臺中車站(臺灣大道)")
         self.assertEqual(poles[0]["compass"]["short"], "西")
         self.assertEqual(poles[0]["routes"][0]["route_name"], "300")
-        self.assertEqual(poles[0]["routes"][0]["headsign"], "往 靜宜大學")
+        self.assertEqual(poles[0]["routes"][0]["headsign"], "靜宜大學")
         self.assertEqual(poles[0]["routes"][0]["approaching_bus"]["bus_id"], "EAA-300")
 
     def test_tw_bus_rate_limit_serves_stale_with_minutes_label(self) -> None:

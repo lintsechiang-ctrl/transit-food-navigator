@@ -623,7 +623,7 @@ function renderStopsSheet() {
   countEl.textContent = `找到 ${nearbyStops.length} 根站牌`;
 
   if (!nearbyStops.length) {
-    body.innerHTML = `<div class="empty-state">450 公尺內找不到雙北公車站牌，可移動地圖後按右上角 🔄 重搜。</div>`;
+    body.innerHTML = `<div class="empty-state">450 公尺內找不到附近公車站牌，可移動地圖後按右上角 🔄 重搜。</div>`;
     return;
   }
 

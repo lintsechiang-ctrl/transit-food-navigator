@@ -754,12 +754,14 @@ class RailService:
                         price = int(f.get("Price") or 0)
                         if price <= 0:
                             continue
-                        if tt in (1, 2, 3) and "tze_chiang" not in fares:
-                            fares["tze_chiang"] = price
-                        elif tt == 4 and "chu_kuang" not in fares:
-                            fares["chu_kuang"] = price
-                        elif tt in (5, 6) and "local" not in fares:
-                            fares["local"] = price
+                        # Always keep the lowest (shortest-path direct) adult fare per train class,
+                        # avoiding reverse-loop round-island fares returned by TDX (e.g. Taipei->Keelung NT$2058).
+                        if tt in (1, 2, 3):
+                            fares["tze_chiang"] = min(fares["tze_chiang"], price) if "tze_chiang" in fares else price
+                        elif tt == 4:
+                            fares["chu_kuang"] = min(fares["chu_kuang"], price) if "chu_kuang" in fares else price
+                        elif tt in (5, 6, 10):
+                            fares["local"] = min(fares["local"], price) if "local" in fares else price
             return fares
         except Exception:
             return {}

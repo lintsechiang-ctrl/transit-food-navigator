@@ -1418,8 +1418,14 @@ class PlannerService:
             ("THSR", "🚄", "台灣高鐵", 185.0, 22),
             ("TRA", "🚆", "台灣鐵路（台鐵）", 82.0, 18),
         ):
-            orig_list = rail_service.list_stations(mode=mode, lat=from_lat, lon=from_lon, limit=1).get("stations") or []
-            dest_list = rail_service.list_stations(mode=mode, lat=to_lat, lon=to_lon, limit=1).get("stations") or []
+            orig_list = [
+                s for s in (rail_service.list_stations(mode=mode, lat=from_lat, lon=from_lon, limit=5).get("stations") or [])
+                if "環島" not in (s.get("name") or "")
+            ]
+            dest_list = [
+                s for s in (rail_service.list_stations(mode=mode, lat=to_lat, lon=to_lon, limit=5).get("stations") or [])
+                if "環島" not in (s.get("name") or "")
+            ]
             if not orig_list or not dest_list:
                 continue
             o_st, d_st = orig_list[0], dest_list[0]

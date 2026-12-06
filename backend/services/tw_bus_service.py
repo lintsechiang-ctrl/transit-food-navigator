@@ -291,7 +291,7 @@ class NationwideBusService:
             hs = headsign_map.get(ruid)
             target_term = (hs[1] if direction == "0" else hs[0]) if hs else ""
             if target_term:
-                dir_text = f"往 {target_term}"
+                dir_text = target_term
             else:
                 dir_text = "去程" if direction == "0" else "返程"
                 if sub_name and sub_name != rname:

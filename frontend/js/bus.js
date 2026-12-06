@@ -24,7 +24,7 @@ import { currentLocationPreset, pickPlace } from "./place-picker.js";
 const FAR_STOP_M = 1500;
 const DEFAULT_CHIPS = [
   { route_key: "TPE:15173", name: "912" },
-  { route_key: "NTPC:16132", name: "307" },
+  { route_key: "TPE:16111", name: "307" },
   { route_key: "TPE:10422", name: "617" },
 ];
 
@@ -448,7 +448,7 @@ function setBusMode(mode) {
   if (mode === "direct") {
     document.getElementById("bus-direct-pane").style.display = "flex";
     document.getElementById("bus-search-pane").style.display = "none";
-    document.getElementById("bus-header-title").textContent = "路線規劃（公車＋捷運）";
+    document.getElementById("bus-header-title").textContent = "路線規劃";
     document.getElementById("bus-header-sub").textContent = "依推薦程度排序（兼顧時間與轉乘）・同站牌直達公車一次列齊";
     if (directHasResult && directTo) {
       startDirectAutoRefresh();

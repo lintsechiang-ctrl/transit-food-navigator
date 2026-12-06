@@ -542,7 +542,11 @@ def api_rail_stations():
     if not ok:
         return jsonify({"ok": False, "error": "無效的經緯度"}), 400
     q = request.args.get("q", "")
-    data = rail_service.list_stations(mode=mode, lat=lat, lon=lon, query=q)
+    try:
+        limit = max(1, min(300, int(request.args.get("limit", "300"))))
+    except ValueError:
+        limit = 300
+    data = rail_service.list_stations(mode=mode, lat=lat, lon=lon, query=q, limit=limit)
     return jsonify({"ok": True, **data})
 
 
