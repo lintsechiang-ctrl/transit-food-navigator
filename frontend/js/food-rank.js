@@ -15,14 +15,11 @@ const EATEN_RECENT_DAYS = 7;
 
 /**
  * Mode that fits the time of day in Taiwan:
- * 21:00–03:59 宵夜, Fri/Sat 17:00–20:59 聚餐, lunch 11–13 and after work 17–20 快吃, else 全部.
+ * 21:00–03:59 宵夜; otherwise 全部 so food courts & alley shops aren't unexpectedly folded away.
  */
 export function suggestModeForTime(mow) {
-  const day = Math.floor(mow / 1440) % 7; // 0 = Sunday
   const hour = Math.floor((mow % 1440) / 60);
   if (hour >= 21 || hour < 4) return "late_night";
-  if ((day === 5 || day === 6) && hour >= 17) return "gathering";
-  if ((hour >= 11 && hour < 14) || (hour >= 17 && hour < 21)) return "cheap";
   return "all";
 }
 
@@ -280,6 +277,7 @@ export function rankPlaces(
     keyOf = null,
     maxWalkMin = null,
     extraHidden = [],
+    openOnly = false,
   } = {}
 ) {
   const favorites = personal?.favorites || new Set();
@@ -287,6 +285,9 @@ export function rankPlaces(
   const rows = places.map((place) => {
     const info = openInfo(place, mow);
     const reasons = hasGoogleData && mode !== "all" ? mismatchReasons(place, mode, info) : [];
+    if (openOnly && info.state === "closed" && !reasons.includes("現在沒營業")) {
+      reasons.push("現在沒營業");
+    }
     // The search circle is straight-line, so some results take longer to walk to than chosen
     if (maxWalkMin != null && place.walk_min != null && place.walk_min > maxWalkMin) {
       reasons.push(`步行 ${place.walk_min} 分（超過 ${maxWalkMin} 分）`);

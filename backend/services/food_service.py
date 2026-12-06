@@ -865,13 +865,15 @@ class FoodService:
         keyword: str = "",
         mode: str = "all",
         more: bool = False,
+        osm_extra: bool = False,
     ) -> dict[str, Any]:
         """Nearby places with real walking distance/time where the free router answers.
 
         ``more`` (user pressed "scan more") adds a ring of sub-area searches, because one
         Places call returns at most 20 shops and busy districts have hundreds.
+        ``osm_extra`` merges free OpenStreetMap alley/food-court shops (0 Google quota).
         """
-        result = self._search_nearby_places(lat, lon, radius_m, category, keyword, mode, more)
+        result = self._search_nearby_places(lat, lon, radius_m, category, keyword, mode, more, osm_extra=osm_extra)
         places = result.get("places") or []
         if places:
             try:
@@ -890,6 +892,7 @@ class FoodService:
         keyword: str = "",
         mode: str = "all",
         more: bool = False,
+        osm_extra: bool = False,
     ) -> dict[str, Any]:
         radius_m = max(150.0, min(float(radius_m), 2000.0))
         kw = (keyword or "").strip()
@@ -901,6 +904,8 @@ class FoodService:
                 result = self._search_google_places(lat, lon, radius_m, category, kw, mode)
                 if more and not kw:
                     result = self._expand_with_tiles(result, lat, lon, radius_m, category, mode)
+                if osm_extra:
+                    result = self._supplement_with_osm(result, lat, lon, radius_m, kw)
                 return self._with_place_notes(self._with_open_now(result))
             except PlacesBudgetExceeded as exc:
                 osm_res = self._drop_known_closed(self._search_osm_preview(lat, lon, radius_m, kw))
@@ -915,6 +920,40 @@ class FoodService:
                 return osm_res
 
         return self._drop_known_closed(self._search_osm_preview(lat, lon, radius_m, kw))
+
+    def _supplement_with_osm(
+        self, base: dict[str, Any], lat: float, lon: float, radius_m: float, keyword: str
+    ) -> dict[str, Any]:
+        """Merge free OpenStreetMap alley/food-court shops missing from Google's 20-per-call cap."""
+        from backend.services.enrich_service import name_similarity
+
+        try:
+            osm_res = self._drop_known_closed(self._search_osm_preview(lat, lon, radius_m, keyword))
+            osm_places = osm_res.get("places") or []
+        except Exception:
+            logger.warning("OSM alley supplement failed; keeping Google results", exc_info=True)
+            return {**base, "osm_supplemented": {"added": 0, "error": True}}
+
+        existing = list(base.get("places") or [])
+        added: list[dict[str, Any]] = []
+        for cand in osm_places:
+            cname = (cand.get("name") or "").strip()
+            clat, clon = cand.get("lat"), cand.get("lon")
+            if not cname or clat is None or clon is None:
+                continue
+            dup = False
+            for ex in existing:
+                if abs(ex["lat"] - clat) > 0.001 or abs(ex["lon"] - clon) > 0.001:
+                    continue
+                if haversine_m(clat, clon, ex["lat"], ex["lon"]) <= 55.0 and name_similarity(cname, ex.get("name") or "") >= 0.45:
+                    dup = True
+                    break
+            if not dup:
+                added.append({**cand, "osm_supplement": True})
+        if not added:
+            return {**base, "osm_supplemented": {"added": 0, "error": False}}
+        merged = existing + added[:40]
+        return {**base, "places": merged, "osm_supplemented": {"added": len(added[:40]), "error": False}}
 
     @staticmethod
     def _stamp_fetched(items: list[dict[str, Any]]) -> list[dict[str, Any]]:

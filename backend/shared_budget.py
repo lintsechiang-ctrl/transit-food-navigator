@@ -26,7 +26,7 @@ import backend.config as config
 logger = logging.getLogger(__name__)
 
 COLLECTION = "shared_budgets"
-CALL_TIMEOUT_SECONDS = 4.0
+CALL_TIMEOUT_SECONDS = 6.5
 RETRY_AFTER_ERROR_SECONDS = 60.0
 READ_CACHE_SECONDS = 30.0
 

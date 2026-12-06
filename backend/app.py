@@ -514,8 +514,9 @@ def api_food_nearby():
     mode = request.args.get("mode", "all")
     # "Scan more" spends up to 6 extra Places calls, so it gets its own tighter limit.
     more = request.args.get("more") == "1" and rate_limiter.allow("food_more", ip, limit=10, window_sec=3600)
+    osm_extra = request.args.get("osm_extra") == "1"
     data = food_service.search_nearby_food(
-        lat=lat, lon=lon, radius_m=radius, category=category, keyword=keyword, mode=mode, more=more  # type: ignore[arg-type]
+        lat=lat, lon=lon, radius_m=radius, category=category, keyword=keyword, mode=mode, more=more, osm_extra=osm_extra  # type: ignore[arg-type]
     )
     here = bool(data.get("budget_exhausted")) and places_budget.blocked_here(data.get("budget_sku"))
     return jsonify({"ok": True, "lat": lat, "lon": lon, **data, "quota_exhausted_here": here})

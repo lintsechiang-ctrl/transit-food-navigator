@@ -131,6 +131,27 @@ class OverpassFallbackTests(unittest.TestCase):
         self.assertEqual(len(res["places"]), 1)
         self.assertGreater(seen[fs.OVERPASS_URLS[2]][1], fs.OVERPASS_TIMEOUT[1])
 
+    def test_supplement_with_osm_dedupes_and_adds_missing_alley_shops(self) -> None:
+        base = {
+            "mode": "google_places",
+            "places": [
+                {"name": "微風麵店", "lat": 25.0342, "lon": 121.5663, "rating": 4.3},
+            ],
+        }
+        osm_payload = {
+            "places": [
+                {"name": "微風麵店", "lat": 25.03421, "lon": 121.56631, "rating": None},
+                {"name": "101 美食街牛肉麵", "lat": 25.0339, "lon": 121.5645, "rating": None},
+            ]
+        }
+        with mock.patch.object(fs.food_service, "_search_osm_preview", return_value=osm_payload):
+            merged = fs.food_service._supplement_with_osm(base, 25.0342, 121.5663, 750.0, "")
+
+        self.assertEqual(merged["osm_supplemented"]["added"], 1)
+        names = [p["name"] for p in merged["places"]]
+        self.assertEqual(names, ["微風麵店", "101 美食街牛肉麵"])
+        self.assertTrue(merged["places"][1]["osm_supplement"])
+
 
 if __name__ == "__main__":
     unittest.main()

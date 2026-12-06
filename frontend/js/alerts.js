@@ -527,8 +527,16 @@ export async function openAlightModal({
       💡 允許通知權限後，即使關螢幕或切去其他 App，後端也會主動推播提醒下車。
     </div>
 
-    <button id="btn-confirm-alight" class="btn btn-primary" style="width:100%;" type="button">🔔 鎖定這台車號・開啟下車提醒</button>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <button id="btn-confirm-alight" class="btn btn-primary" style="flex:1;" type="button">🔔 鎖定這台車號・開啟下車提醒</button>
+      <button class="btn btn-soft js-test-alarm" type="button">🔊 測試響鈴</button>
+    </div>
   `;
+
+  bodyEl.querySelector(".js-test-alarm")?.addEventListener("click", () => {
+    playAlertChimeAndSpeak("測試提醒", "這是公車提醒的鈴聲、震動與語音播報測試，確認音量足夠大聲！");
+    showToast("🔊 已播放測試警報音、震動與語音");
+  });
 
   const plateInput = bodyEl.querySelector("#alight-plate-input");
   bodyEl.querySelectorAll(".js-pick-plate").forEach((btn) => {
@@ -618,10 +626,18 @@ export function openBoardingModal({
       💡 上車後可按底部監控列的「🎯 已上車 ➔ 下車提醒」一鍵切換追蹤下車。
     </div>
 
-    <button id="btn-confirm-board" class="btn btn-primary" style="width:100%;" type="button">🔔 開始監控往「${escapeHtml(toName)}」的公車</button>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <button id="btn-confirm-board" class="btn btn-primary" style="flex:1;" type="button">🔔 開始監控往「${escapeHtml(toName)}」的公車</button>
+      <button class="btn btn-soft js-test-alarm" type="button">🔊 測試響鈴</button>
+    </div>
   `;
 
   modal.classList.add("open");
+
+  bodyEl.querySelector(".js-test-alarm")?.addEventListener("click", () => {
+    playAlertChimeAndSpeak("測試提醒", "這是公車上車提醒的鈴聲、震動與語音播報測試！");
+    showToast("🔊 已播放測試警報音、震動與語音");
+  });
 
   bodyEl.querySelectorAll("#board-lead-chips .chip").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -708,10 +724,18 @@ export function openStopBoardingModal({ routeKey, routeName, goBack = "0", stopK
       💡 到點會連續震動＋高音量警報＋語音播報；剩 2 分鐘即將進站時會再補發一次提醒。
     </div>
 
-    <button id="btn-confirm-bstop" class="btn btn-primary" style="width:100%;" type="button">🔔 開啟 ${escapeHtml(routeName)}「${escapeHtml(stopName)}」上車提醒</button>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <button id="btn-confirm-bstop" class="btn btn-primary" style="flex:1;" type="button">🔔 開啟 ${escapeHtml(routeName)}「${escapeHtml(stopName)}」上車提醒</button>
+      <button class="btn btn-soft js-test-alarm" type="button">🔊 測試響鈴</button>
+    </div>
   `;
 
   modal.classList.add("open");
+
+  bodyEl.querySelector(".js-test-alarm")?.addEventListener("click", () => {
+    playAlertChimeAndSpeak("測試提醒", `${routeName} 即將進站 ${stopName}，這是鈴聲與震動測試！`);
+    showToast("🔊 已播放測試警報音、震動與語音");
+  });
 
   bodyEl.querySelectorAll("#bstop-lead-chips .chip").forEach((btn) => {
     btn.addEventListener("click", () => {

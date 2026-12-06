@@ -75,6 +75,9 @@ function searchSignature() {
   return JSON.stringify([dataTier(currentMode), currentWalkMin, currentCategory, kw, currentAnchor.type, currentAnchor.lat, currentAnchor.lon]);
 }
 let showOtherPlaces = false;
+let openOnlyFilter = false;
+let foldMallAddress = false;
+let luckyPickKey = null;
 const HIDE_EXTRA_KEY = "twtf_food_hide_extra";
 const parseKeywords = (text) =>
   String(text || "")
@@ -421,6 +424,7 @@ window.addEventListener("twtf:location", (e) => {
 
 export async function searchFood(opts = {}) {
   const more = opts.more === true;
+  const osmExtra = opts.osmExtra === true;
   const kw = document.getElementById("food-keyword-input").value.trim();
   const noteEl = document.getElementById("food-status-note");
   const listEl = document.getElementById("food-results");
@@ -428,6 +432,7 @@ export async function searchFood(opts = {}) {
   const seq = ++searchSeq;
   const signature = searchSignature();
   lastListData = null; // other actions must not redraw the previous place's list over this search
+  luckyPickKey = null;
   const radiusLabel = `步行 ${currentWalkMin} 分鐘`;
   const usesGps = currentAnchor.lat == null;
   noteEl.innerHTML = "";
@@ -453,7 +458,7 @@ export async function searchFood(opts = {}) {
 
   try {
     const data = await apiFetch(
-      `/api/food/nearby?lat=${lat}&lon=${lon}&radius=${searchRadiusM()}&category=${encodeURIComponent(currentCategory)}&q=${encodeURIComponent(kw)}&mode=${encodeURIComponent(currentMode)}${more ? "&more=1" : ""}`
+      `/api/food/nearby?lat=${lat}&lon=${lon}&radius=${searchRadiusM()}&category=${encodeURIComponent(currentCategory)}&q=${encodeURIComponent(kw)}&mode=${encodeURIComponent(currentMode)}${more ? "&more=1" : ""}${osmExtra ? "&osm_extra=1" : ""}`
     );
     if (seq !== searchSeq) return;
     listEl.removeAttribute("aria-busy");
@@ -567,6 +572,7 @@ function placeCardHtml(row, idx) {
   const growth = p.review_growth;
   if (growth?.per_30d >= TREND_MIN_REVIEWS) tags.push(`🔥 近 30 天約 +${growth.per_30d} 則評論`);
   const ex = p.extra || {};
+  if (p.osm_supplement) tags.push("🗺️ OSM 巷弄補漏");
   if (ex.hygiene) tags.push(`🧼 衛生評核「${ex.hygiene.grade}」`);
   if (ex.veg) tags.push(`🌱 ${ex.veg}`);
   if (ex.cuisine) tags.push(`🍜 ${ex.cuisine}`);
@@ -722,6 +728,13 @@ function scanMoreHtml(data) {
     </button>`;
 }
 
+/** Extract street + building number (e.g. "松智路17號") to detect dense mall clusters. */
+function buildingKey(addr) {
+  const s = shortAddress(addr).replace(/\s+/g, "");
+  const m = s.match(/([^\d]{2,8}(?:路|街|大道)(?:[一二三四五六七八九十\d]+段)?(?:\d+巷)?(?:\d+弄)?\d+號)/);
+  return m ? m[1] : "";
+}
+
 function renderPlaceList(listEl, data) {
   lastListData = data;
   const hasGoogleData = data.mode === "google_places" && (data.places || []).some((p) => p.rating != null);
@@ -731,49 +744,126 @@ function renderPlaceList(listEl, data) {
     keyOf: placeKey,
     maxWalkMin: currentWalkMin,
     extraHidden,
+    openOnly: openOnlyFilter,
   });
   const hiddenChainCount = others.filter((r) => r.hiddenChain).length;
   const modeLabel = FOOD_MODES.find((m) => m.id === currentMode)?.label || "";
-  const shown = sortRows(matched);
+  const shownAll = sortRows(matched);
   const rest = sortRows(others);
-  lastPlaces = [...shown, ...rest].map((r) => r.place);
 
-  let html = toolbarHtml(shown.length, rest.length);
+  // Detect if a single mall/building floods the top list (>= 5 shops at the same street number)
+  const bCounts = new Map();
+  for (const r of shownAll) {
+    const bk = buildingKey(r.place.address);
+    if (bk) bCounts.set(bk, (bCounts.get(bk) || 0) + 1);
+  }
+  let topBuilding = "";
+  let topBuildingCount = 0;
+  for (const [bk, cnt] of bCounts.entries()) {
+    if (cnt >= 5 && cnt > topBuildingCount) {
+      topBuilding = bk;
+      topBuildingCount = cnt;
+    }
+  }
+
+  let shown = shownAll;
+  let foldedMallRows = [];
+  if (foldMallAddress && topBuilding) {
+    let kept = 0;
+    shown = [];
+    for (const r of shownAll) {
+      if (buildingKey(r.place.address) === topBuilding) {
+        if (kept < 3) {
+          shown.push(r);
+          kept += 1;
+        } else {
+          foldedMallRows.push(r);
+        }
+      } else {
+        shown.push(r);
+      }
+    }
+  }
+  const combinedRest = foldedMallRows.length ? [...foldedMallRows, ...rest] : rest;
+  lastPlaces = [...shown, ...combinedRest].map((r) => r.place);
+
+  let html = toolbarHtml(shown.length, combinedRest.length);
+  html += `
+    <div class="chips-row" style="margin:6px 0 8px;flex-wrap:wrap;overflow:visible;">
+      <button class="chip js-food-open-only ${openOnlyFilter ? "active" : ""}" type="button">🟢 只看營業中</button>
+      <button class="chip js-food-lucky" type="button">🎲 幫我抽一家</button>
+      ${
+        topBuilding
+          ? `<button class="chip js-food-fold-mall ${foldMallAddress ? "active" : ""}" type="button">🏢 ${foldMallAddress ? "展開" : "摺疊"}同棟（${escapeHtml(topBuilding)} ${topBuildingCount} 家）</button>`
+          : ""
+      }
+    </div>
+  `;
+
+  if (luckyPickKey) {
+    const pickIdx = lastPlaces.findIndex((p) => placeKey(p) === luckyPickKey);
+    const pickPlace = pickIdx >= 0 ? lastPlaces[pickIdx] : null;
+    if (pickPlace) {
+      html += `
+        <div class="card card-guide" style="margin-bottom:10px;">
+          <div style="font-size:12px;font-weight:800;color:var(--brand-dark);">🎲 今天就吃這家！</div>
+          <div style="font-size:16px;font-weight:800;margin:2px 0;">${escapeHtml(pickPlace.name)}</div>
+          <div class="meta-line">🚶 約 ${pickPlace.walk_min ?? "?"} 分（${pickPlace.distance_m ?? "?"}m）${pickPlace.rating ? `・⭐ ${pickPlace.rating}` : ""}${pickPlace.address ? `・${escapeHtml(shortAddress(pickPlace.address))}` : ""}</div>
+          <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;">
+            <button class="btn btn-primary btn-sm js-analyze-place" data-idx="${pickIdx}" type="button">✨ 看必點與現況</button>
+            <a class="btn btn-dark btn-sm" href="${buildWalkNavUrl(pickPlace.lat, pickPlace.lon, pickPlace.name)}" target="_blank" rel="noopener">🧭 導航前往</a>
+            <button class="btn btn-soft btn-sm js-food-lucky" type="button">🔄 換抽一家</button>
+          </div>
+        </div>
+      `;
+    }
+  }
+
   const kwVal = document.getElementById("food-keyword-input")?.value.trim();
+  const osmSup = data.osm_supplemented;
+  if (osmSup) {
+    html += `<div class="food-source-note food-scan-done">🗺️ ${
+      osmSup.added ? `已免費補入 ${osmSup.added} 家 OpenStreetMap 巷弄／美食街店家（0 額度）` : "目前沒有更多 OpenStreetMap 巷弄店家可補入"
+    }</div>`;
+  }
   if (data.mode === "google_places" && !data.expanded && !kwVal && (data.places || []).length >= 20) {
     html += `
       <div class="food-source-note" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-        <span>商圈店家密集（單次最多列 40 家），想看更多美食街／巷弄店家可掃描周邊或輸入關鍵字</span>
-        <button class="btn btn-outline btn-sm js-food-scan-more" type="button">🔎 掃描周邊更多</button>
+        <span>商圈店家密集（單次最多列 40 家），想看更多美食街／巷弄可免費補漏或掃描周邊</span>
+        <span style="display:flex;gap:6px;flex-wrap:wrap;">
+          ${!osmSup ? `<button class="btn btn-soft btn-sm js-food-osm-extra" type="button">🗺️ 免費補齊巷弄（0 額度）</button>` : ""}
+          <button class="btn btn-outline btn-sm js-food-scan-more" type="button">🔎 掃描周邊更多</button>
+        </span>
       </div>
     `;
   }
   if (currentMode !== "all" && !hasGoogleData) {
     html += `<div class="food-source-note">「${escapeHtml(modeLabel)}」需要 Google 評分與營業時間才能篩選，目前只依距離排序。</div>`;
   }
-  if (!matched.length && others.length) {
-    html += foodNoticeHtml("empty", `附近沒有完全符合「${modeLabel}」的店家`, "下面列出最接近條件的店家，並標出不符合的原因。");
+  if (!matched.length && combinedRest.length) {
+    html += foodNoticeHtml("empty", `附近沒有完全符合條件的店家`, "下面列出最接近條件的店家，並標出不符合的原因。");
   }
   html += shown.map((r, i) => placeCardHtml(r, i)).join("");
 
-  if (rest.length && !shown.length) {
+  if (combinedRest.length && !shown.length) {
     // Nothing fits: show the closest alternatives directly, no toggle needed
-    html += rest.map((r, i) => placeCardHtml(r, i)).join("");
-  } else if (rest.length) {
+    html += combinedRest.map((r, i) => placeCardHtml(r, i)).join("");
+  } else if (combinedRest.length) {
     const open = showOtherPlaces;
     const why = [
+      foldedMallRows.length ? `含同棟摺疊 ${foldedMallRows.length} 家` : "",
       hiddenChainCount ? `含 ${hiddenChainCount} 家你設定隱藏的店` : "",
-      currentMode === "all" ? `步行超過 ${currentWalkMin} 分或可能已歇業` : `不符合「${escapeHtml(modeLabel)}」或步行超過 ${currentWalkMin} 分`,
+      openOnlyFilter ? "休息中或不符合條件" : currentMode === "all" ? `步行超過 ${currentWalkMin} 分或可能已歇業` : `不符合「${escapeHtml(modeLabel)}」或步行超過 ${currentWalkMin} 分`,
     ]
       .filter(Boolean)
       .join("・");
     html += `
       <button class="food-others-toggle js-food-others" type="button" aria-expanded="${open}">
-        <span>${open ? "收合" : "再看"}其他 ${rest.length} 家 ${open ? "▴" : "▾"}</span>
+        <span>${open ? "收合" : "再看"}其他 ${combinedRest.length} 家 ${open ? "▴" : "▾"}</span>
         <span class="food-others-why">${why}</span>
       </button>
       <div class="food-others ${open ? "is-open" : ""}">
-        ${rest.map((r, i) => placeCardHtml(r, shown.length + i)).join("")}
+        ${combinedRest.map((r, i) => placeCardHtml(r, shown.length + i)).join("")}
       </div>
     `;
   }
@@ -782,6 +872,32 @@ function renderPlaceList(listEl, data) {
 
   listEl.querySelectorAll(".js-food-scan-more").forEach((btn) => {
     btn.addEventListener("click", () => searchFood({ more: true }));
+  });
+  listEl.querySelectorAll(".js-food-osm-extra").forEach((btn) => {
+    btn.addEventListener("click", () => searchFood({ more: Boolean(data.expanded), osmExtra: true }));
+  });
+  listEl.querySelector(".js-food-open-only")?.addEventListener("click", () => {
+    openOnlyFilter = !openOnlyFilter;
+    renderPlaceList(listEl, data);
+  });
+  listEl.querySelector(".js-food-fold-mall")?.addEventListener("click", () => {
+    foldMallAddress = !foldMallAddress;
+    renderPlaceList(listEl, data);
+  });
+  listEl.querySelectorAll(".js-food-lucky").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const pool = shownAll.filter((r) => r.info.state !== "closed" && !r.eatenRecently);
+      const candidates = pool.length ? pool : shownAll;
+      if (!candidates.length) {
+        showToast("目前清單沒有可抽的店家，試著放寬條件！");
+        return;
+      }
+      const others = candidates.filter((r) => placeKey(r.place) !== luckyPickKey);
+      const pick = (others.length ? others : candidates)[Math.floor(Math.random() * (others.length ? others.length : candidates.length))];
+      luckyPickKey = placeKey(pick.place);
+      renderPlaceList(listEl, data);
+      showToast(`🎲 抽中「${pick.place.name}」！`);
+    });
   });
   listEl.querySelectorAll(".js-food-sort").forEach((btn) => {
     btn.addEventListener("click", () => {

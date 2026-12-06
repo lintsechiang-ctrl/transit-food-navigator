@@ -712,6 +712,7 @@ function renderMultiModalPlans(data) {
       <span><strong>${plans.length}</strong> 套多元方案・${escapeHtml(data.now_time || "")} 更新</span>
       <div class="plan-results-actions">
         ${directTo && (hasDirectBus || hasAnyBus) ? `<button id="btn-board-alert-plan" class="btn btn-primary btn-sm" type="button">🔔 有車提醒上車</button>` : ""}
+        ${directTo ? `<button id="btn-dest-food-plan" class="btn btn-soft btn-sm" type="button">🍜 目的地美食</button>` : ""}
         ${directTo ? `<a class="btn btn-dark btn-sm" href="${buildWalkNavUrl(directTo.lat, directTo.lon, directTo.name)}" target="_blank" rel="noopener">🧭 導航終點</a>` : ""}
         <button id="btn-refresh-direct" class="btn btn-soft btn-sm" type="button">↻ 更新</button>
       </div>
@@ -887,6 +888,12 @@ function renderMultiModalPlans(data) {
   resultsEl.querySelector("#btn-refresh-direct")?.addEventListener("click", () => {
     runDirectSearch(false);
     showToast("已更新最新公車＋捷運抵達時間");
+  });
+
+  resultsEl.querySelector("#btn-dest-food-plan")?.addEventListener("click", () => {
+    if (onOpenFoodCb && directTo) {
+      onOpenFoodCb({ label: `📍 ${directTo.name}`, lat: directTo.lat, lon: directTo.lon });
+    }
   });
 
   resultsEl.querySelector("#btn-board-alert-plan")?.addEventListener("click", () => {
