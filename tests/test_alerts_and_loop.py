@@ -265,6 +265,43 @@ class TurnaroundAndAlertTests(unittest.TestCase):
             alerts3 = AlertService(load_persisted=True)
             self.assertEqual(alerts3.list_for_client("persist-u"), [])
 
+    def test_stop_boarding_alert_two_stage_escalation(self) -> None:
+        svc = self._build_loop_bus_service()
+        # Start with bus 5 min (300s) away from 捷運市政府站 (TPE:5)
+        svc._eta_by_stop["TPE:5"] = 300
+        alerts = AlertService()
+        alerts._worker_started = True
+
+        with (
+            mock.patch("backend.services.alert_service.bus_service", svc),
+            mock.patch.object(svc, "_ensure_ready", return_value=svc._static),
+        ):
+            a = alerts.create_stop_board_alert(
+                client_id="u-stop",
+                route_key="TPE:15173",
+                route_name="912",
+                go_back="0",
+                stop_key="TPE:5",
+                stop_name="捷運市政府站",
+                lead_minutes=6,
+                duration_minutes=45,
+            )
+            # Stage 1: 5 min away <= 6 min lead -> fires 1st lead-time alert
+            self.assertEqual(len(a["events"]), 1)
+            self.assertIn("912", a["events"][0]["title"])
+
+            # Bus gets closer to 90s (<= 2 min) -> fires 2nd urgent follow-up alert!
+            svc._eta_by_stop["TPE:5"] = 90
+            alerts.evaluate_all()
+            a2 = alerts.list_for_client("u-stop")[0]
+            self.assertEqual(len(a2["events"]), 2)
+            self.assertIn("即將進站", a2["events"][1]["title"])
+
+    def test_food_category_includes_food_court(self) -> None:
+        from backend.services.food_service import CATEGORY_TYPES
+
+        self.assertIn("food_court", CATEGORY_TYPES["all"])
+
 
 if __name__ == "__main__":
     unittest.main()

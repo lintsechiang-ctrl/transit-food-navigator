@@ -739,6 +739,15 @@ function renderPlaceList(listEl, data) {
   lastPlaces = [...shown, ...rest].map((r) => r.place);
 
   let html = toolbarHtml(shown.length, rest.length);
+  const kwVal = document.getElementById("food-keyword-input")?.value.trim();
+  if (data.mode === "google_places" && !data.expanded && !kwVal && (data.places || []).length >= 20) {
+    html += `
+      <div class="food-source-note" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <span>商圈店家密集（單次最多列 40 家），想看更多美食街／巷弄店家可掃描周邊或輸入關鍵字</span>
+        <button class="btn btn-outline btn-sm js-food-scan-more" type="button">🔎 掃描周邊更多</button>
+      </div>
+    `;
+  }
   if (currentMode !== "all" && !hasGoogleData) {
     html += `<div class="food-source-note">「${escapeHtml(modeLabel)}」需要 Google 評分與營業時間才能篩選，目前只依距離排序。</div>`;
   }
@@ -771,7 +780,9 @@ function renderPlaceList(listEl, data) {
   html += scanMoreHtml(data);
   listEl.innerHTML = html;
 
-  listEl.querySelector(".js-food-scan-more")?.addEventListener("click", () => searchFood({ more: true }));
+  listEl.querySelectorAll(".js-food-scan-more").forEach((btn) => {
+    btn.addEventListener("click", () => searchFood({ more: true }));
+  });
   listEl.querySelectorAll(".js-food-sort").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (btn.dataset.sort === currentSort) return;

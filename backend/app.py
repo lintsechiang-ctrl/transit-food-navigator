@@ -436,6 +436,29 @@ def api_alerts_create_board():
     return jsonify({"ok": True, "alert": alert})
 
 
+@app.post("/api/alerts/board-stop")
+def api_alerts_create_stop_board():
+    ip = get_client_ip(request)
+    if not rate_limiter.allow("alerts", ip, limit=40, window_sec=600):
+        return jsonify({"ok": False, "error": "操作過於頻繁，請稍後再試"}), 429
+    body = request.get_json(silent=True) or {}
+    try:
+        alert = alert_service.create_stop_board_alert(
+            client_id=str(body.get("client_id") or ""),
+            route_key=str(body.get("route_key") or ""),
+            route_name=str(body.get("route_name") or ""),
+            go_back=str(body.get("go_back") or "0"),
+            stop_key=str(body.get("stop_key") or ""),
+            stop_name=str(body.get("stop_name") or ""),
+            lead_minutes=int(body.get("lead_minutes") or 5),
+            duration_minutes=int(body.get("duration_minutes") or 45),
+            subscription=body.get("subscription") if isinstance(body.get("subscription"), dict) else None,
+        )
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    return jsonify({"ok": True, "alert": alert})
+
+
 @app.delete("/api/alerts/<alert_id>")
 def api_alerts_cancel(alert_id: str):
     client_id = (request.args.get("client_id") or "").strip()

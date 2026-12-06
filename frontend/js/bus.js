@@ -17,7 +17,7 @@ import {
   toggleFavoriteRoute,
 } from "./api.js";
 import { getFreshLocation, locationIsDefault, locationStatusText, pickLocationButtonHtml } from "./location.js";
-import { openAlightModal, openBoardingModal } from "./alerts.js";
+import { openAlightModal, openBoardingModal, openStopBoardingModal } from "./alerts.js";
 import { currentLocationPreset, pickPlace } from "./place-picker.js";
 
 // Route page: past this, walking to the nearest stop is worse than planning a trip there
@@ -1421,6 +1421,7 @@ function renderDirectionDetail(route, curDir, scrollNearest = false) {
         ${opp ? `<div class="meta-line" style="color:var(--danger-text);margin-top:4px;">❌ 請勿走到對向「${escapeHtml(opp.name)}」（${escapeHtml(opp.address || opp.compass?.label || "反方向")}）</div>` : ""}
         <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;">
           <a class="btn btn-primary btn-sm" href="${buildWalkNavUrl(rec.lat, rec.lon, rec.name)}" target="_blank" rel="noopener">🧭 導航去這根對的站牌</a>
+          <button id="btn-rec-board-alert" class="btn btn-outline btn-sm" type="button">🔔 此站上車提醒</button>
           <button id="btn-jump-nearest-top" class="btn btn-soft btn-sm" type="button">📍 捲至下方站序</button>
           <button id="btn-lock-on-map" class="btn btn-dark btn-sm" type="button">🗺️ 在地圖鎖定顯示</button>
           <button id="btn-fav-route" class="btn btn-outline btn-sm" type="button">${isFav ? "★ 已收藏路線" : "☆ 收藏路線"}</button>
@@ -1452,6 +1453,7 @@ function renderDirectionDetail(route, curDir, scrollNearest = false) {
             </div>
           </div>
           <div class="timeline-actions">
+            <button class="btn btn-soft btn-sm js-stop-board" data-sidx="${idx}" type="button">🔔 上車</button>
             <button class="btn btn-outline btn-sm js-stop-alight" data-sidx="${idx}" type="button">🎯 下車</button>
             <a class="btn btn-soft btn-sm" href="${buildWalkNavUrl(st.lat, st.lon, st.name)}" target="_blank" rel="noopener">導航</a>
           </div>
@@ -1515,6 +1517,32 @@ function renderDirectionDetail(route, curDir, scrollNearest = false) {
       state.selectedStop = rec;
       onOpenFoodCb({ label: `🚌 ${rec.name}站旁`, lat: rec.lat, lon: rec.lon });
     }
+  });
+
+  pane.querySelector("#btn-rec-board-alert")?.addEventListener("click", () => {
+    if (!rec) return;
+    openStopBoardingModal({
+      routeKey: route.route_key,
+      routeName: route.name,
+      goBack: curDir.go_back,
+      stopKey: rec.stop_key || "",
+      stopName: rec.name,
+    });
+  });
+
+  pane.querySelectorAll(".js-stop-board").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.sidx);
+      const st = (curDir.stops || [])[idx];
+      if (!st) return;
+      openStopBoardingModal({
+        routeKey: route.route_key,
+        routeName: route.name,
+        goBack: curDir.go_back,
+        stopKey: st.stop_key || "",
+        stopName: st.name,
+      });
+    });
   });
 
   pane.querySelectorAll(".js-stop-alight").forEach((btn) => {

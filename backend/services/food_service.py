@@ -80,6 +80,7 @@ OSM_STALE_SECONDS = 7 * 86400
 CATEGORY_TYPES: dict[str, list[str]] = {
     "all": [
         "restaurant",
+        "food_court",
         "cafe",
         "coffee_shop",
         "bakery",
@@ -999,7 +1000,7 @@ class FoodService:
         radius_m = float(math.ceil((wanted_r + GRID_SLACK_M) / 50.0) * 50)
         keep_r = None if keyword else wanted_r  # text search results may be anywhere nearby
         base_key = (
-            f"places_nearby:v6:{tier}:"  # v6: grid-cell centres, distances recomputed per user
+            f"places_nearby:v7:{tier}:"  # v7: includedTypes + food_court + real-pos distance track
             f"{lat}:{lon}:{'-' if keyword else category}:{keyword.lower()}"
         )
         cache_key = f"{base_key}:{int(radius_m)}"
@@ -1040,17 +1041,25 @@ class FoodService:
                 "radius": radius_m,
             }
             pop_body = {
-                "includedPrimaryTypes": included,
+                "includedTypes": included,
                 "maxResultCount": 20,
                 "rankPreference": "POPULARITY",
                 "languageCode": "zh-TW",
                 "locationRestriction": {"circle": circle},
             }
             # Dual-track search: combine top 20 popular places + 20 closest alley places
-            # when daily/monthly budget has room for the second call.
+            # centered at the user's actual coordinates so dense malls don't crowd out nearby alleys.
             run_dist = places_budget.try_consume(1, sku=sku)
             if run_dist:
-                dist_body = {**pop_body, "rankPreference": "DISTANCE"}
+                dist_circle = {
+                    "center": {"latitude": user_lat, "longitude": user_lon},
+                    "radius": float(max(150.0, min(wanted_r, 2000.0))),
+                }
+                dist_body = {
+                    **pop_body,
+                    "rankPreference": "DISTANCE",
+                    "locationRestriction": {"circle": dist_circle},
+                }
 
                 def _fetch_track(payload: dict[str, Any]) -> list[dict[str, Any]]:
                     r = requests.post(PLACES_NEARBY_URL, headers=headers, json=payload, timeout=12)
@@ -1114,7 +1123,7 @@ class FoodService:
         user_lat, user_lon, wanted_r = lat, lon, radius_m
         lat, lon = _grid(lat), _grid(lon)
         radius_m = float(math.ceil((wanted_r + GRID_SLACK_M) / 50.0) * 50)
-        cache_key = f"places_tiles:v3:{tier}:{lat}:{lon}:{int(radius_m)}:{category}"
+        cache_key = f"places_tiles:v4:{tier}:{lat}:{lon}:{int(radius_m)}:{category}"
         cached = cache_store.get(cache_key)
         if isinstance(cached, dict):
             extra, calls, complete = cached.get("places") or [], 0, True
@@ -1132,7 +1141,7 @@ class FoodService:
                 clat = lat + (ring_m * math.cos(ang)) / 111_320.0
                 clon = lon + (ring_m * math.sin(ang)) / (111_320.0 * math.cos(math.radians(lat)))
                 body = {
-                    "includedPrimaryTypes": included,
+                    "includedTypes": included,
                     "maxResultCount": 20,
                     "rankPreference": TILE_RANK,
                     "languageCode": "zh-TW",

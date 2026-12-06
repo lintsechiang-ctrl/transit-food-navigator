@@ -32,6 +32,7 @@ CITY_SOURCES: dict[str, str] = {
 
 STATIC_TTL_SECONDS = 6 * 3600
 DYNAMIC_TTL_SECONDS = 20
+DYNAMIC_TTL_ALERT_SECONDS = 10
 REQUEST_TIMEOUT_SECONDS = 18
 
 
@@ -226,6 +227,11 @@ class BusService:
         self._crowd_by_bus_id: dict[str, dict[str, Any]] = {}
         self._dyn_seg_min: dict[str, float] = {}
         self._dyn_cum_by_route_dir: dict[tuple[str, str], list[float]] = {}
+        self._fast_polling: bool = False
+
+    def set_fast_polling(self, enabled: bool) -> None:
+        """Use shorter dynamic cache TTL while active bus alerts are running."""
+        self._fast_polling = bool(enabled)
 
     def get_cum_min(self, route_key: str, gb: str, pos: int, fallback: float = 0.0) -> float:
         """Return live-calibrated cumulative minutes at (route_key, gb, pos), falling back to static."""
@@ -580,9 +586,10 @@ class BusService:
 
     def _refresh_dynamic(self, idx: StaticBusIndex) -> None:
         now = time.time()
+        ttl = DYNAMIC_TTL_ALERT_SECONDS if self._fast_polling else DYNAMIC_TTL_SECONDS
         with self._dynamic_lock:
             if self._eta_by_stop and (
-                (now - self._dynamic_at) < DYNAMIC_TTL_SECONDS or now < self._dynamic_retry_after
+                (now - self._dynamic_at) < ttl or now < self._dynamic_retry_after
             ):
                 return
 
@@ -1858,6 +1865,48 @@ class BusService:
     def pole_ids_near(self, lat: float, lon: float, radius_m: float) -> list[tuple[float, str]]:
         idx = self._get_static()
         return [(dist, pole["pole_id"]) for dist, pole in self._query_grid_poles(idx, lat, lon, radius_m)]
+
+    def get_stop_arrival(
+        self, route_key: str, go_back: str, stop_key: str = "", stop_name: str = ""
+    ) -> Optional[dict[str, Any]]:
+        """Live ETA & approaching vehicle info for one specific route stop (for stop boarding alerts)."""
+        idx = self._ensure_ready()
+        gb = str(go_back or "0")
+        stops = idx.route_stops.get(route_key, {}).get(gb, [])
+        if not stops:
+            return None
+        target = None
+        if stop_key:
+            for st in stops:
+                if st.get("stop_key") == stop_key:
+                    target = st
+                    break
+        if target is None and stop_name:
+            norm = stop_name.strip()
+            for st in stops:
+                if (st.get("name") or "").strip() == norm:
+                    target = st
+                    break
+        if target is None:
+            return None
+
+        sk = target["stop_key"]
+        raw_eta = self._eta_by_stop.get(sk)
+        eta = format_eta(raw_eta)
+        approaching = self._find_approaching_bus(idx, route_key, gb, target["seq"], target.get("pos"))
+        route_meta = idx.routes.get(route_key) or {}
+        return {
+            "route_key": route_key,
+            "route_name": route_meta.get("name") or route_key,
+            "go_back": gb,
+            "stop_key": sk,
+            "stop_name": target.get("name") or stop_name,
+            "stop_pos": target.get("pos", target.get("seq")),
+            "lat": target.get("lat"),
+            "lon": target.get("lon"),
+            "eta": eta,
+            "approaching_bus": approaching,
+        }
 
 
 bus_service = BusService()

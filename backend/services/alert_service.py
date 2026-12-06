@@ -25,7 +25,9 @@ VAPID_TTL_SECONDS = 10 * 365 * 86400
 ALERTS_STATE_KEY = "alerts_state:v1"
 ALERTS_STATE_TTL = 4 * 3600
 MAX_ALERTS_TOTAL = 80
-MONITOR_INTERVAL_SECONDS = 20.0
+MONITOR_INTERVAL_SECONDS = 8.0
+MONITOR_IDLE_SECONDS = 20.0
+ALIGHT_RENOTIFY_SECONDS = 16.0
 
 try:
     from cryptography.hazmat.primitives import hashes, serialization
@@ -206,7 +208,7 @@ class AlertService:
     @staticmethod
     def _deserialize_alert(raw: dict[str, Any]) -> dict[str, Any]:
         out = dict(raw)
-        if out.get("kind") == "board":
+        if out.get("kind") in ("board", "board_stop"):
             out["notified_tokens"] = set(out.get("notified_tokens") or [])
         return out
 
@@ -255,10 +257,15 @@ class AlertService:
 
     def _loop(self) -> None:
         while True:
-            time.sleep(MONITOR_INTERVAL_SECONDS)
+            active = self.has_active_alerts()
+            bus_service.set_fast_polling(active)
+            time.sleep(MONITOR_INTERVAL_SECONDS if active else MONITOR_IDLE_SECONDS)
             try:
                 if self.has_active_alerts():
+                    bus_service.set_fast_polling(True)
                     self.evaluate_all()
+                else:
+                    bus_service.set_fast_polling(False)
             except Exception:
                 logger.warning("Alert background monitor tick error", exc_info=True)
 
@@ -324,6 +331,8 @@ class AlertService:
             "completed_at": 0.0,
             "pre_notified": False,
             "arrived_notified": False,
+            "arrived_notified_at": 0.0,
+            "arrived_re_notified": False,
             "status_text": f"正在鎖定 {route_name} 車號 {bus_id} 往「{dest_stop_name}」...",
             "stops_remaining": None,
             "distance_m": None,
@@ -398,6 +407,68 @@ class AlertService:
             self._save_persisted_locked()
 
         self._ensure_worker()
+        bus_service.set_fast_polling(True)
+        self._eval_one(alert)
+        with self._lock:
+            self._save_persisted_locked()
+        return self._public_alert(alert)
+
+    def create_stop_board_alert(
+        self,
+        client_id: str,
+        route_key: str,
+        route_name: str,
+        go_back: str,
+        stop_key: str,
+        stop_name: str,
+        lead_minutes: int = 5,
+        duration_minutes: int = 45,
+        subscription: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Monitor a specific route + stop and alert before the bus arrives for boarding."""
+        client_id = (client_id or "").strip()[:64] or "default"
+        route_key = (route_key or "").strip()
+        stop_key = (stop_key or "").strip()
+        stop_name = (stop_name or "").strip()
+        if not route_key or not (stop_key or stop_name):
+            raise ValueError("請提供路線與上車站牌")
+
+        lead_minutes = max(2, min(int(lead_minutes or 5), 15))
+        duration_minutes = max(10, min(int(duration_minutes or 45), 120))
+        now = time.time()
+        alert_id = uuid.uuid4().hex[:10]
+        rname = (route_name or route_key).strip()
+        alert = {
+            "id": alert_id,
+            "kind": "board_stop",
+            "client_id": client_id,
+            "route_key": route_key,
+            "route_name": rname,
+            "go_back": str(go_back or "0"),
+            "stop_key": stop_key,
+            "stop_name": stop_name or "指定站牌",
+            "lead_minutes": lead_minutes,
+            "duration_minutes": duration_minutes,
+            "subscription": subscription,
+            "created_at": now,
+            "expires_at": now + duration_minutes * 60,
+            "completed": False,
+            "completed_at": 0.0,
+            "notified_tokens": set(),
+            "status_text": f"監控 {rname} 進站「{stop_name}」（提前 {lead_minutes} 分通知）...",
+            "candidates": [],
+            "events": [],
+        }
+        with self._lock:
+            for aid, existing in list(self._alerts.items()):
+                if existing["client_id"] == client_id and existing["kind"] in ("board", "board_stop"):
+                    self._alerts.pop(aid, None)
+            self._prune_locked(now)
+            self._alerts[alert_id] = alert
+            self._save_persisted_locked()
+
+        self._ensure_worker()
+        bus_service.set_fast_polling(True)
         self._eval_one(alert)
         with self._lock:
             self._save_persisted_locked()
@@ -412,14 +483,16 @@ class AlertService:
                 return False
             self._alerts.pop(alert_id, None)
             self._save_persisted_locked()
-            return True
+        if not self.has_active_alerts():
+            bus_service.set_fast_polling(False)
+        return True
 
     def list_for_client(self, client_id: str) -> list[dict[str, Any]]:
         cid = (client_id or "").strip()[:64]
         if not cid:
             return []
         now = time.time()
-        if now - self._last_eval_at >= 8.0 and self.has_active_alerts():
+        if now - self._last_eval_at >= 4.0 and self.has_active_alerts():
             self.evaluate_all()
         with self._lock:
             self._prune_locked(now)
@@ -493,27 +566,78 @@ class AlertService:
                 f"{alert['route_name']} [{alert['bus_id']}] 近「{cur_stop}」➔ 下車「{alert['dest_stop_name']}」（{rem_txt}{sep}{dist_txt}）"
             )
 
-            # Urgent arrival check (<= 0 stops or <= 220m)
-            is_arriving = (stops_rem is not None and stops_rem <= 0) or (dist_m is not None and dist_m <= 220)
+            # Two-stage alighting alerts:
+            # 1) Pre-alert: <= lead_stops (or <= 800m); when 1 stop left, escalate wording to urgent.
+            # 2) Arrival alert: <= 0 stops or <= 360m -> final urgent alarm & mark completed.
+            is_arriving = (stops_rem is not None and stops_rem <= 0) or (dist_m is not None and dist_m <= 360)
+            pre_stops = max(1, int(alert.get("lead_stops") or 2))
             is_pre = (
-                (stops_rem is not None and 0 < stops_rem <= alert["lead_stops"])
-                or (dist_m is not None and dist_m <= 650)
+                (stops_rem is not None and 0 < stops_rem <= pre_stops)
+                or (dist_m is not None and dist_m <= 800)
             )
 
             if is_arriving and not alert["arrived_notified"]:
                 alert["arrived_notified"] = True
+                alert["arrived_notified_at"] = now
                 alert["pre_notified"] = True
                 alert["completed"] = True
                 alert["completed_at"] = now
                 title = f"🚨 請準備下車！{alert['route_name']}（{alert['bus_id']}）"
-                body = f"車號 {alert['bus_id']} 即將進站「{alert['dest_stop_name']}」，請記得按下車鈴！"
+                body = f"車號 {alert['bus_id']} 即將進站「{alert['dest_stop_name']}」（{rem_txt or dist_txt}），請馬上按下車鈴！"
                 alert["status_text"] = f"✅ 已抵達「{alert['dest_stop_name']}」周邊"
                 self._emit_event(alert, title, body, tag=f"alight-arr-{alert['id']}", urgent=True)
             elif is_pre and not alert["pre_notified"]:
                 alert["pre_notified"] = True
-                title = f"🔔 快到下車站囉！{alert['route_name']}（{alert['bus_id']}）"
-                body = f"車號 {alert['bus_id']} 距離「{alert['dest_stop_name']}」{rem_txt or dist_txt}，請準備收拾物品！"
+                if stops_rem is not None and stops_rem <= 1:
+                    title = f"🚨 下一站準備下車！{alert['route_name']}（{alert['bus_id']}）"
+                    body = f"車號 {alert['bus_id']} 下一站就是「{alert['dest_stop_name']}」（{dist_txt or '剩 1 站'}），請準備按下車鈴！"
+                else:
+                    title = f"🔔 快到下車站囉！{alert['route_name']}（{alert['bus_id']}）"
+                    body = f"車號 {alert['bus_id']} 距離「{alert['dest_stop_name']}」{rem_txt or dist_txt}，請準備收拾物品！"
                 self._emit_event(alert, title, body, tag=f"alight-pre-{alert['id']}", urgent=True)
+            return
+
+        if alert["kind"] == "board_stop":
+            info = bus_service.get_stop_arrival(
+                route_key=alert["route_key"],
+                go_back=alert["go_back"],
+                stop_key=alert.get("stop_key") or "",
+                stop_name=alert.get("stop_name") or "",
+            )
+            rem_min = max(1, round((alert["expires_at"] - now) / 60))
+            if not info:
+                alert["status_text"] = f"暫未查到 {alert['route_name']}「{alert['stop_name']}」即時資訊（餘 {rem_min} 分）"
+                return
+            eta = info.get("eta") or {}
+            eta_sec = eta.get("seconds")
+            eta_label = eta.get("label") or "尚無預估"
+            app_bus = info.get("approaching_bus") or {}
+            bid = app_bus.get("bus_id") or ""
+            lead_sec = alert["lead_minutes"] * 60
+            plate_txt = f"（車號 {bid}）" if bid else ""
+
+            if eta_sec is not None and eta_sec <= lead_sec:
+                base_tok = f"{alert['route_key']}:{bid}" if bid else f"{alert['route_key']}:{alert['stop_key']}:{int(now // 480)}"
+                urg_tok = f"urg:{base_tok}"
+                if base_tok not in alert["notified_tokens"]:
+                    alert["notified_tokens"].add(base_tok)
+                    if eta_sec <= 120:
+                        alert["notified_tokens"].add(urg_tok)
+                        title = f"🚨 {alert['route_name']} 即將進站「{alert['stop_name']}」！"
+                        body = f"{alert['route_name']}{plate_txt} 剩 {eta_label}進站，請馬上準備招手上車！"
+                    else:
+                        title = f"🚌 {alert['route_name']} {eta_label}進站「{alert['stop_name']}」"
+                        body = f"{alert['route_name']}{plate_txt} 約 {eta_label}抵達「{alert['stop_name']}」，請準備前往站牌上車！"
+                    self._emit_event(alert, title, body, tag=f"bstop-{base_tok}", urgent=True)
+                elif eta_sec <= 120 and urg_tok not in alert["notified_tokens"]:
+                    # Stage 2 follow-up when a previously announced bus enters the 2-min arrival window
+                    alert["notified_tokens"].add(urg_tok)
+                    title = f"🚨 {alert['route_name']} 即將進站！準備招手"
+                    body = f"{alert['route_name']}{plate_txt} 剩 {eta_label}抵達「{alert['stop_name']}」，請馬上準備上車！"
+                    self._emit_event(alert, title, body, tag=f"bstop-u-{base_tok}", urgent=True)
+                alert["status_text"] = f"🟢 {alert['route_name']}{plate_txt} {eta_label}進「{alert['stop_name']}」（餘 {rem_min} 分）"
+            else:
+                alert["status_text"] = f"監控 {alert['route_name']}「{alert['stop_name']}」：目前 {eta_label}（提前 {alert['lead_minutes']} 分通知・餘 {rem_min} 分）"
             return
 
         # kind == "board": monitor all direct routes toward destination
@@ -567,8 +691,11 @@ class AlertService:
 
                 # Deduplicate per approaching vehicle (or 8-min bucket if bus_id unknown)
                 token = f"{r['route_key']}:{bid}" if bid else f"{r['route_key']}:{pole['pole_id']}:{int(now // 480)}"
+                urg_tok = f"urg:{token}"
                 if token not in alert["notified_tokens"]:
                     alert["notified_tokens"].add(token)
+                    if eta_sec <= 120:
+                        alert["notified_tokens"].add(urg_tok)
                     plate_txt = f"（車號 {bid}）" if bid else ""
                     title = f"🚌 {r['route_name']} {r['eta']['label']}進站！可回「{alert['to_name']}」"
                     body = (
@@ -576,6 +703,12 @@ class AlertService:
                         f"搭 {r['stops_count']} 站直達「{r['dest_stop_name']}」！"
                     )
                     self._emit_event(alert, title, body, tag=f"board-{token}", urgent=True)
+                elif eta_sec <= 120 and urg_tok not in alert["notified_tokens"]:
+                    alert["notified_tokens"].add(urg_tok)
+                    plate_txt = f"（車號 {bid}）" if bid else ""
+                    title = f"🚨 {r['route_name']} 剩 {r['eta']['label']}進站！準備上車"
+                    body = f"{r['route_name']}{plate_txt} 即將進站「{pole['name']}({cand['compass']})」，請馬上準備招手！"
+                    self._emit_event(alert, title, body, tag=f"board-u-{token}", urgent=True)
 
         candidates.sort(key=lambda c: c["eta_seconds"])
         alert["candidates"] = candidates[:6]
@@ -600,6 +733,10 @@ class AlertService:
             "route_name": a.get("route_name"),
             "bus_id": a.get("bus_id"),
             "dest_stop_name": a.get("dest_stop_name"),
+            "dest_lat": a.get("dest_lat"),
+            "dest_lon": a.get("dest_lon"),
+            "stop_key": a.get("stop_key"),
+            "stop_name": a.get("stop_name"),
             "to_name": a.get("to_name"),
             "from_name": a.get("from_name"),
             "lead_stops": a.get("lead_stops"),

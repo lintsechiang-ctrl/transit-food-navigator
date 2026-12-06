@@ -1,8 +1,8 @@
-const CACHE_NAME = "tw-transit-food-v36";
+const CACHE_NAME = "tw-transit-food-v37";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
-  "/css/styles.css?v=36",
+  "/css/styles.css?v=37",
   "/js/api.js",
   "/js/alerts.js",
   "/js/map.js",
@@ -73,7 +73,8 @@ self.addEventListener("push", (event) => {
       tag: payload.tag || "twtf-alert",
       renotify: true,
       requireInteraction: Boolean(payload.urgent),
-      vibrate: [300, 120, 300, 120, 450],
+      vibrate: [500, 150, 500, 150, 700, 200, 500, 150, 500],
+      actions: [{ action: "ack", title: "✅ 我知道了" }],
     })
   );
 });
