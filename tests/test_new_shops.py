@@ -112,8 +112,10 @@ class ServiceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.svc.add_area("太近", 25.0401, 121.5101)
         self.svc.add_area("家", 25.00, 121.55)
-        with self.assertRaises(ValueError):  # MAX_AREAS = 2 keeps daily scans within the free budget
-            self.svc.add_area("第三個", 25.10, 121.60)
+        self.svc.add_area("第三個", 25.10, 121.60)
+        self.svc.add_area("第四個", 24.95, 121.45)
+        with self.assertRaises(ValueError):  # MAX_AREAS = 4 keeps 3-day scans within the free budget
+            self.svc.add_area("第五個", 25.15, 121.65)
 
     def test_lazy_scan_runs_once_per_interval(self) -> None:
         self.svc.add_area("公司", AREA["lat"], AREA["lon"])

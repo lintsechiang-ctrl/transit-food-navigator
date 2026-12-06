@@ -37,7 +37,7 @@ SCAN_MIN_INTERVAL_SECONDS = 72 * 3600
 FORCED_SCAN_MIN_INTERVAL_SECONDS = 3600  # scheduler / manual: at most hourly
 # 2 areas x 6 calls = 12 Places calls per daily scan. The rating fields make them
 # Enterprise SKUs, shared with normal food searches (see places_budget.PLACES_SKUS).
-MAX_AREAS = 2
+MAX_AREAS = 4
 CALLS_PER_AREA_SCAN = 6  # 5 grid Nearby searches + 1 "新開幕" Text Search
 SCAN_SKU_CALLS = {"nearby_enterprise": 5, "text_enterprise": 1}
 AREA_RADIUS_M = 800.0
@@ -45,7 +45,7 @@ GRID_OFFSET_M = 300.0
 GRID_POINT_RADIUS_M = 400.0
 SHOP_KEEP_DAYS = 30
 SEEN_MAX_PER_AREA = 3000
-BASELINE_MAX_REVIEWS = 15  # first scan: only "almost no reviews" counts as new
+BASELINE_MAX_REVIEWS = 30  # first scan: recently opened shops with fewer than 30 reviews
 NEW_MAX_REVIEWS = 60  # later scans: a never-seen shop with fewer reviews than this
 TEXT_HIT_MAX_REVIEWS = 80  # "新開幕" text-search hit with fewer reviews than this
 

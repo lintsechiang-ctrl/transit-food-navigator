@@ -11,7 +11,7 @@
 2. Gemini 金鑰應來自「沒綁帳單」的 AI Studio 專案；不要建議使用 AI Pro 的 Cloud 抵免額（需綁帳單、預付）。
 3. 用模擬資料在瀏覽器測試時，店名標「【測試資料】」、地址用「測試路 N 號」，測完清掉 localStorage。
 4. 不要叫使用者在 GCP / Firebase 按「升級」。不要在回覆中重複 `.env` 或部署指令檔裡的金鑰。
-5. 修改前端檔案後，要提高 `frontend/sw.js` 的 `CACHE_NAME` 版本（目前 v46；`styles.css?v=46` 也要一起改）。
+5. 修改前端檔案後，要提高 `frontend/sw.js` 的 `CACHE_NAME` 版本（目前 v47；`styles.css?v=47` 也要一起改）。
 6. 後端要能在 Python 3.12 執行（Docker 用 3.12，本機是 3.14）。
 
 ## 架構
@@ -64,7 +64,7 @@
     收藏快照存每週營業時間，面板顯示營業狀態；沒有 GPS 時距離標「距預設位置」。美食視窗 role=dialog、Esc 關閉、焦點移入／移回，圖示按鈕 40px。
     評估後不做：用美食搜尋結果餵新店偵測（不省額度，還會誤報或漏報新店）；本機快取檔延後寫入（store.json 只有約 117KB，改步行快取後已足夠）。
   - `walking_service.py`：真實步行距離（免費 FOSSGIS OSRM），失敗退回直線估算。
-  - `new_shop_service.py`：關注區域新店偵測（最多 2 區）。
+  - `new_shop_service.py`：關注區域新店偵測（最多 4 區，首次門檻 <30 則評論，支援手動立即掃描）。
   - `geocode_service.py`：地點搜尋（打字預覽只用 Photon，明確搜尋才用 Google）。
   - `alert_service.py`：上車／下車提醒與 Web Push（有效提醒會持久化至 `cache_store`，重啟自動恢復）。
 - `backend/places_budget.py`：每日／每月上限；`backend/google_usage.py`：每 30 分鐘同步 Google 官方用量；

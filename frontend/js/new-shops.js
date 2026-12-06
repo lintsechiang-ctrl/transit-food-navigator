@@ -6,7 +6,7 @@ import { locationIsDefault } from "./location.js";
 import { currentLocationPreset, pickPlace } from "./place-picker.js";
 
 const SEEN_KEY = "twtf_new_shops_seen_at";
-let data = { areas: [], shops: [], max_areas: 2, places_configured: true };
+let data = { areas: [], shops: [], max_areas: 4, places_configured: true };
 
 function getSeenAt() {
   try {
@@ -92,7 +92,8 @@ function shopCardHtml(s, idx) {
 function renderPanel() {
   const bodyEl = document.getElementById("food-modal-body");
   const anchor = getFoodAnchor();
-  const canAdd = data.areas.length < (data.max_areas || 3);
+  const maxAreas = data.max_areas || 4;
+  const canAdd = data.areas.length < maxAreas;
   const lastScan = data.last_scan ? new Date(data.last_scan * 1000).toLocaleString("zh-TW", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "尚未掃描";
 
   let html = "";
@@ -102,7 +103,7 @@ function renderPanel() {
 
   html += `
     <div class="card new-shop-areas">
-      <div class="new-shop-section-title">📌 關注區域（每 3 天自動檢查方圓 800m）</div>
+      <div class="new-shop-section-title">📌 關注區域（${data.areas.length} / ${maxAreas} 區・每 3 天自動檢查 800m）</div>
       ${
         data.areas.length
           ? data.areas
@@ -119,10 +120,17 @@ function renderPanel() {
       ${
         canAdd
           ? `<button id="btn-add-area" class="btn btn-primary new-shop-add-btn" type="button">＋ 新增關注區域</button>
-            <div class="meta-line">可搜尋任何地點（例：捷運市政府站），兩個區域需相距 200m 以上。</div>`
-          : `<div class="meta-line">已達 ${data.max_areas} 個上限。</div>`
+            <div class="meta-line">最多可設 ${maxAreas} 區（空著不會消耗額度），兩區需相距 200m 以上。</div>`
+          : `<div class="meta-line">已達 ${maxAreas} 個上限。</div>`
       }
-      <div class="meta-line">最後掃描：${escapeHtml(lastScan)}</div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;">
+        <span class="meta-line" style="margin:0;">最後掃描：${escapeHtml(lastScan)}</span>
+        ${
+          data.areas.length && data.places_configured
+            ? `<button id="btn-scan-now" class="btn btn-outline btn-sm" type="button">🔄 立即掃描</button>`
+            : ""
+        }
+      </div>
     </div>
   `;
 
@@ -136,6 +144,29 @@ function renderPanel() {
   }
 
   bodyEl.innerHTML = html;
+
+  bodyEl.querySelector("#btn-scan-now")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "⏳ 掃描中...";
+    try {
+      const res = await apiFetch("/api/food/new-shops/scan", { method: "POST" });
+      data = res;
+      updateBadges();
+      renderPanel();
+      if (res.scan_error) {
+        showToast(`⚠️ ${res.scan_error}`, 5000);
+      } else if (res.scanned_now) {
+        showToast(`✅ 掃描完成！共找到 ${res.shops?.length || 0} 家新店`);
+      } else {
+        showToast("⏳ 1 小時內剛掃描過，目前已是最新資料");
+      }
+    } catch (err) {
+      showToast(err.message || "掃描失敗，請稍後再試");
+      btn.disabled = false;
+      btn.textContent = "🔄 立即掃描";
+    }
+  });
 
   bodyEl.querySelector("#btn-add-area")?.addEventListener("click", async (ev) => {
     const btn = ev.currentTarget;
