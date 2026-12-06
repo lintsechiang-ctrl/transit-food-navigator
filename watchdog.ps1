@@ -101,10 +101,6 @@ function Resolve-PythonExe {
     if (Test-Path -LiteralPath $venvPy) {
         return $venvPy
     }
-    $embedPy = "d:\python-3.14.3-embed-amd64\python.exe"
-    if (Test-Path -LiteralPath $embedPy) {
-        return $embedPy
-    }
 
     $candidates = @(
         @{ Exe = "py"; Args = @("-3", "-m", "venv", (Join-Path $BaseDir ".venv")) },
@@ -117,7 +113,7 @@ function Resolve-PythonExe {
                 & $cmd.Source @($cand.Args) | Out-Null
                 if (Test-Path -LiteralPath $venvPy) {
                     & $venvPy -m pip install --upgrade pip | Out-Null
-                    & $venvPy -m pip install flask waitress requests python-dotenv cryptography | Out-Null
+                    & $venvPy -m pip install -r (Join-Path $BaseDir "requirements.txt") | Out-Null
                     return $venvPy
                 }
             } catch {

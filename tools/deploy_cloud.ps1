@@ -188,9 +188,8 @@ if ($Setup) {
     Write-Step "第一次安裝：檢查"
     if (Get-CloudService) { Stop-Deploy "雲端已經有 $service 服務。之後更新請直接執行 deploy_cloud.bat（換金鑰用 -SyncEnv）" }
     $local = Read-DotEnv
-    foreach ($k in @("TDX_CLIENT_ID", "TDX_CLIENT_SECRET", "APP_ACCESS_PIN")) {
-        if (-not $local.Contains($k) -or $local[$k] -eq "") { Stop-Deploy ".env 的 $k 還沒填（說明見 給別人架設的安裝說明.txt）" }
-    }
+    # The PIN keeps strangers from spending this project's free quota; every API key is optional
+    if (-not $local.Contains("APP_ACCESS_PIN") -or $local["APP_ACCESS_PIN"] -eq "") { Stop-Deploy ".env 的 APP_ACCESS_PIN 還沒填（說明見 README.md 第 2 節）" }
     $vars = [ordered]@{}
     foreach ($k in $CloudEnvKeys) { if ($local.Contains($k) -and $local[$k] -ne "") { $vars[$k] = $local[$k] } }
     foreach ($k in $CloudFixed.Keys) { $vars[$k] = $CloudFixed[$k] }

@@ -89,7 +89,7 @@
   `backend/user_sync.py` 的 `merge_items()` 每筆取較新的；同步的 key 只有 `SYNC_KEYS`（外觀、地圖圖層不同步）。
   前端 `sync.js`：`twtf_sync_shadow` 記上次同步內容，和 localStorage 比出變更；第一次同步的本機項目用極小時間（伺服器上較新的編輯／刪除優先）；
   攔 `localStorage.setItem/removeItem` 偵測變更，4 秒後上傳；回到前景超過 60 秒也同步。比較時忽略物件欄位順序（Flask 會排序）。
-- 使用者設定步驟：`設定Google登入與同步.txt`（通用版）。`apiFetch` 的 401 只有 `code` 以 PIN 開頭才跳 PIN 視窗（登入失效是 `LOGIN_EXPIRED`）。
+- 使用者設定步驟：README.md 第 4 節。`apiFetch` 的 401 只有 `code` 以 PIN 開頭才跳 PIN 視窗（登入失效是 `LOGIN_EXPIRED`）。
 
 ## 免費額度設計
 
@@ -146,7 +146,7 @@
   使用者需先各登入一次 `gcloud.cmd auth login`、`npx.cmd firebase-tools login`。
   `-SyncEnv`：比對 `.env` 與雲端（`$CloudEnvKeys`），只列名稱，確認後用 `--env-vars-file`（暫存 YAML，用完刪）整份寫回，其他雲端變數保留；不經命令列傳金鑰（gcloud.cmd 會吃掉 ^ | &）。
   `-Setup`：給別人在自己專案第一次安裝（建 .firebaserc、啟用 API、Firestore、IAM、addfirebase、首次部署帶 .env 金鑰＋USE_FIRESTORE／REQUIRE_PIN，寫回 `.env` 的 GCP_PROJECT_ID／CLOUD_RUN_URL）；服務已存在時拒絕。尚未在全新專案實測。
-  一般部署每次帶 `--update-env-vars GCP_PROJECT_ID=<專案>`（雲端靠它算 CORS 的 web.app 來源）。說明檔 `給別人架設的安裝說明.txt`。
+  一般部署每次帶 `--update-env-vars GCP_PROJECT_ID=<專案>`（雲端靠它算 CORS 的 web.app 來源）。安裝與設定說明都在 README.md。
 - **不綁死擁有者（2026/12/06）**：`CLOUD_RUN_URL`、`GCP_PROJECT_ID` 改由 `.env` 設定（預設空白＝沒有雲端備援／用憑證所屬專案），
   `CORS_ALLOWED_ORIGINS` 留白時自動用 CLOUD_RUN_URL、<專案>.web.app、firebaseapp.com、localhost。
   擁有者的個人文件（`DEPLOY_GCP.*`、`HANDOFF_*`、日期結尾的 `設定*.txt` 等）列在 `.gitignore`，只留在擁有者電腦。

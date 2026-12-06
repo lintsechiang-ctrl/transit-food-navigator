@@ -16,20 +16,14 @@ if exist "%~dp0.venv\Scripts\python.exe" (
     goto :found_py
 )
 
-REM 2. Prefer portable Python on Current/Office PC if present
-if exist "d:\python-3.14.3-embed-amd64\python.exe" (
-    set "PY_EXE=d:\python-3.14.3-embed-amd64\python.exe"
-    goto :found_py
-)
-
-REM 3. Otherwise detect system Python (py launcher or python in PATH) and create .venv automatically
+REM 2. Otherwise detect system Python (py launcher or python in PATH) and create .venv automatically
 where py >nul 2>nul
 if %errorlevel%==0 (
-    echo [首次啟動] 正在為家裡電腦建立獨立虛擬環境 .venv 並安裝套件...
+    echo [首次啟動] 正在建立獨立虛擬環境 .venv 並安裝套件...
     py -3 -m venv "%~dp0.venv"
     if exist "%~dp0.venv\Scripts\python.exe" (
         "%~dp0.venv\Scripts\python.exe" -m pip install --upgrade pip >nul 2>nul
-        "%~dp0.venv\Scripts\python.exe" -m pip install flask waitress requests python-dotenv cryptography
+        "%~dp0.venv\Scripts\python.exe" -m pip install -r "%~dp0requirements.txt"
         set "PY_EXE=%~dp0.venv\Scripts\python.exe"
         goto :found_py
     )
@@ -37,17 +31,17 @@ if %errorlevel%==0 (
 
 where python >nul 2>nul
 if %errorlevel%==0 (
-    echo [首次啟動] 正在為家裡電腦建立獨立虛擬環境 .venv 並安裝套件...
+    echo [首次啟動] 正在建立獨立虛擬環境 .venv 並安裝套件...
     python -m venv "%~dp0.venv"
     if exist "%~dp0.venv\Scripts\python.exe" (
         "%~dp0.venv\Scripts\python.exe" -m pip install --upgrade pip >nul 2>nul
-        "%~dp0.venv\Scripts\python.exe" -m pip install flask waitress requests python-dotenv cryptography
+        "%~dp0.venv\Scripts\python.exe" -m pip install -r "%~dp0requirements.txt"
         set "PY_EXE=%~dp0.venv\Scripts\python.exe"
         goto :found_py
     )
 )
 
-echo [錯誤] 找不到 Python！請先在電腦安裝 Python 3.11+（勾選 Add Python to PATH）後再試。
+echo [錯誤] 找不到 Python！請先在電腦安裝 Python 3.12+（勾選 Add Python to PATH）後再試。
 pause
 exit /b 1
 
