@@ -698,14 +698,14 @@ function extraCardHtml(ex) {
     </div>`;
 }
 
-/** "台北市中正區延平南路 1 號" -> "延平南路 1 號": strip zip, city, district (trad/simp), and village (里). */
+/** Strip Taiwan zip, country, all 22 cities/counties (trad/simp), district/township, and village. */
 function shortAddress(addr) {
   return String(addr || "")
     .replace(/^\d{3,6}\s*/, "")
     .replace(/^(台灣|臺灣)/, "")
-    .replace(/^(台北市|臺北市|新北市)/, "")
-    .replace(/^[^\s區区]{1,4}[區区]/, "")
-    .replace(/^[^\s里]{1,4}里/, "")
+    .replace(/^(?:台北|臺北|新北|桃園|桃园|台中|臺中|台南|臺南|高雄|基隆|新竹|嘉義|嘉义|苗栗|彰化|南投|雲林|云林|屏東|屏东|宜蘭|宜兰|花蓮|花莲|台東|臺東|台东|澎湖|金門|金门|連江|连江)[市縣县]/, "")
+    .replace(/^[^\s區区市鎮镇鄉乡]{1,4}[區区市鎮镇鄉乡]/, "")
+    .replace(/^[^\s里村]{1,4}[里村]/, "")
     .trim();
 }
 

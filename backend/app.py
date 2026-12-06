@@ -28,6 +28,7 @@ from backend.services.geocode_service import search_address_or_shop
 from backend.services.mrt_service import mrt_service
 from backend.services.new_shop_service import new_shop_service
 from backend.services.planner_service import planner_service
+from backend.services.rail_service import rail_service
 
 logging.basicConfig(
     level=logging.INFO,
@@ -496,6 +497,44 @@ def api_mrt_station_detail(system: str, station_uid: str):
     if detail is None:
         return jsonify({"ok": False, "error": f"找不到捷運站 {system}/{station_uid}"}), 404
     return jsonify({"ok": True, **detail})
+
+
+@app.get("/api/rail/stations")
+def api_rail_stations():
+    mode = request.args.get("mode", "THSR")
+    lat, lon, ok = _parse_optional_coords()
+    if not ok:
+        return jsonify({"ok": False, "error": "無效的經緯度"}), 400
+    q = request.args.get("q", "")
+    data = rail_service.list_stations(mode=mode, lat=lat, lon=lon, query=q)
+    return jsonify({"ok": True, **data})
+
+
+@app.get("/api/rail/liveboard/<mode>/<station_id>")
+def api_rail_liveboard(mode: str, station_id: str):
+    detail = rail_service.get_station_liveboard(mode=mode, station_id=station_id)
+    if detail is None:
+        return jsonify({"ok": False, "error": f"找不到車站 {mode}/{station_id}"}), 404
+    return jsonify({"ok": True, **detail})
+
+
+@app.get("/api/rail/timetable")
+def api_rail_timetable():
+    mode = request.args.get("mode", "THSR")
+    origin = request.args.get("origin", "")
+    dest = request.args.get("dest", "")
+    date_str = request.args.get("date", "")
+    show_all = request.args.get("all") == "1"
+    try:
+        data = rail_service.search_timetable(
+            mode=mode, origin_id=origin, dest_id=dest, date_str=date_str, show_all=show_all
+        )
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    except Exception as exc:
+        logger.warning("Rail timetable lookup failed: %s", exc)
+        return jsonify({"ok": False, "error": "高鐵／台鐵時刻表暫時無法取得，請稍後再試"}), 502
+    return jsonify({"ok": True, **data})
 
 
 @app.get("/api/food/nearby")

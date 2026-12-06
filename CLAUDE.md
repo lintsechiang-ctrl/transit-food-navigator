@@ -11,7 +11,7 @@
 2. Gemini 金鑰應來自「沒綁帳單」的 AI Studio 專案；不要建議使用 AI Pro 的 Cloud 抵免額（需綁帳單、預付）。
 3. 用模擬資料在瀏覽器測試時，店名標「【測試資料】」、地址用「測試路 N 號」，測完清掉 localStorage。
 4. 不要叫使用者在 GCP / Firebase 按「升級」。不要在回覆中重複 `.env` 或部署指令檔裡的金鑰。
-5. 修改前端檔案後，要提高 `frontend/sw.js` 的 `CACHE_NAME` 版本（目前 v39；`styles.css?v=39` 也要一起改）。
+5. 修改前端檔案後，要提高 `frontend/sw.js` 的 `CACHE_NAME` 版本（目前 v40；`styles.css?v=40` 也要一起改）。
 6. 後端要能在 Python 3.12 執行（Docker 用 3.12，本機是 3.14）。
 
 ## 架構
@@ -28,7 +28,7 @@
     採用官方捷運站間時間與轉乘步行時間（`backend/data/mrt_travel_times.json`），
     `_bus_reachable_hubs()` 依公車路線自動找轉乘站，`_select_diverse_plans()` 控制顯示多樣性。
     起站即時倒數：班距長的路線（如 660）信任到 min(60, 班距×1.5) 分，超過才視為異常改用班距估；前端在建議路線列顯示「即時 X 分（疑似異常，依班距估約 Y 分）」。
-  - `mrt_service.py` / `tdx_service.py`：捷運（`line_groups` 依路線→兩個方向分組、各方向依到站排序，沒車顯示「暫無進站列車」；TDX，分鐘格式解析＋北捷無進站列車時依官方站間時間與上游即時列車推估各方向到站時間；TDX 429 具單飛鎖與 180 秒舊快取容錯）。
+  - `mrt_service.py` / `rail_service.py` / `tdx_service.py`：捷運（`line_groups` 依路線→兩個方向分組、各方向依到站排序，沒車顯示「暫無進站列車」；TDX，分鐘格式解析＋北捷無進站列車時依官方站間時間與上游即時列車推估各方向到站時間；TDX 429 具單飛鎖與 180 秒舊快取容錯）＋高鐵（12 站起訖時刻表與官方票價）＋台鐵（245 站起訖時刻表與即時誤點 LiveBoard）。
   - `food_service.py`：美食（Google Places → 失敗或額度用完改 OSM）、AI 分析（Gemini；2.5 系列已對新用戶停用，免費方案改用 3.5-flash-lite 只整理 Google 評論、不上網搜尋，`GEMINI_USE_SEARCH=true` 才搜尋）、
     歇業警示、必點摘要、`is_food_place()` 排除非餐飲。Google 每次最多 20 家：一般搜尋用「熱門＋最近」2 次，
     使用者按「掃描周邊更多店家」（`more=1`）才再查周圍 6 個子區域（`_expand_with_tiles`，每區 1 次額度）。搜尋結果快取 1 天；`open_now` 每次讀取依每週營業時間重算，沒有營業時間的店超過 3 小時就不顯示 Google 給的 openNow。
@@ -132,7 +132,7 @@
   ```powershell
   .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"
   ```
-  目前 224 項全過（另有 `frontend/js/sync.js` 純函式可用 Node 匯入測）。
+  目前 227 項全過（另有 `frontend/js/sync.js` 純函式可用 Node 匯入測）。
 - 前端 `food-rank.js` 沒有自動測試，用瀏覽器手動驗證。
 - 工具：`tools/plan_probe.py`（實測路線規劃）。
 - 金鑰只放 `.env`（不進版本控制）。不要在回覆中重複其中的值。

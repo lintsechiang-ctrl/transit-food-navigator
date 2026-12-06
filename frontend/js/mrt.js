@@ -17,7 +17,16 @@ const SYSTEMS = [
   { id: "TMRT", name: "台中捷運" },
   { id: "KRTC", name: "高雄捷運" },
   { id: "KLRT", name: "高雄輕軌" },
+  { id: "THSR", name: "🚄 高鐵" },
+  { id: "TRA", name: "🚆 台鐵" },
 ];
+
+const isRailSystem = (sys) => sys === "THSR" || sys === "TRA";
+const railCatalogCache = { THSR: null, TRA: null };
+const railOdState = {
+  THSR: { origin: "1000", dest: "1040", date: "" }, // 台北 -> 台中
+  TRA: { origin: "1000", dest: "3300", date: "" },  // 台北 -> 台中
+};
 
 let activeSystem = "TRTC";
 let activeStationUid = null;
@@ -76,6 +85,9 @@ function showStationListPane() {
 export async function loadStationList() {
   const listEl = document.getElementById("mrt-station-list");
   const q = document.getElementById("mrt-search-input").value.trim();
+  if (isRailSystem(activeSystem)) {
+    return loadRailListAndOd(activeSystem, q);
+  }
   listEl.innerHTML = '<div class="skeleton"></div>';
 
   try {
@@ -361,5 +373,254 @@ async function loadAndRenderStationDetail(silent) {
     if (!silent) {
       pane.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
     }
+  }
+}
+
+// ---- THSR (高鐵) & TRA (台鐵) OD Timetable + LiveBoard ----
+
+async function ensureRailCatalog(mode) {
+  if (railCatalogCache[mode]) return railCatalogCache[mode];
+  const res = await apiFetch(`/api/rail/stations?mode=${encodeURIComponent(mode)}&limit=300`);
+  railCatalogCache[mode] = res.stations || [];
+  return railCatalogCache[mode];
+}
+
+function taipeiTodayStr(offsetDays = 0) {
+  const dt = new Date(Date.now() + offsetDays * 86400000);
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei" }).format(dt);
+}
+
+async function loadRailListAndOd(mode, q) {
+  const listEl = document.getElementById("mrt-station-list");
+  listEl.innerHTML = '<div class="skeleton"></div>';
+  try {
+    const [nearData, catalog] = await Promise.all([
+      apiFetch(
+        `/api/rail/stations?mode=${encodeURIComponent(mode)}&lat=${state.userLat}&lon=${state.userLon}&q=${encodeURIComponent(q)}`
+      ),
+      ensureRailCatalog(mode),
+    ]);
+    const od = railOdState[mode];
+    if (!od.date) od.date = taipeiTodayStr(0);
+
+    const isThsr = mode === "THSR";
+    const badgeColor = isThsr ? "#ea580c" : "#1d4ed8";
+    const modeLabel = isThsr ? "🚄 台灣高鐵" : "🚆 台灣鐵路（台鐵）";
+    const optionsHtml = (selectedId) =>
+      catalog
+        .map(
+          (s) =>
+            `<option value="${escapeHtml(s.id)}" ${s.id === selectedId ? "selected" : ""}>${escapeHtml(s.name)}${s.city ? `（${escapeHtml(s.city)}）` : ""}</option>`
+        )
+        .join("");
+
+    const odCardHtml = `
+      <div class="card" style="margin-bottom:12px;">
+        <div style="font-weight:800;font-size:15px;margin-bottom:8px;">${modeLabel} 起訖班次查詢${isThsr ? "・含官方票價" : "・含即時誤點"}</div>
+        <div style="display:grid;grid-template-columns:1fr auto 1fr;gap:6px;align-items:center;">
+          <select id="rail-od-origin" class="select-input" style="padding:8px;border-radius:10px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);">
+            ${optionsHtml(od.origin)}
+          </select>
+          <button id="rail-od-swap" class="btn btn-soft btn-sm" type="button" title="起訖互換">⇄</button>
+          <select id="rail-od-dest" class="select-input" style="padding:8px;border-radius:10px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);">
+            ${optionsHtml(od.dest)}
+          </select>
+        </div>
+        <div style="display:flex;gap:8px;margin-top:8px;align-items:center;flex-wrap:wrap;">
+          <input id="rail-od-date" type="date" value="${escapeHtml(od.date)}" style="padding:7px 10px;border-radius:10px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-size:13.5px;" />
+          <button id="rail-od-search" class="btn btn-primary btn-sm" style="flex:1;" type="button">🔍 查詢班次</button>
+        </div>
+        <div id="rail-od-results" style="margin-top:10px;"></div>
+      </div>
+    `;
+
+    const stations = nearData.stations || [];
+    const NEAR_COUNT = 5;
+    const folded = !q && !showAllStations && stations.length > NEAR_COUNT && stations[0]?.distance_m != null;
+    const visible = folded ? stations.slice(0, NEAR_COUNT) : stations;
+
+    const stationsHtml = visible.length
+      ? `<div class="meta-line" style="margin:2px 0 6px;font-weight:700;">📍 ${q ? "搜尋結果" : "附近車站即時看板"}（點進看發車動態＆站旁美食）</div>` +
+        visible
+          .map(
+            (st) => `
+          <div class="card js-open-rail-st" data-mode="${escapeHtml(mode)}" data-id="${escapeHtml(st.id)}" style="margin-bottom:8px;cursor:pointer;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+              <div>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <span class="mrt-code-badge" style="background:${badgeColor};color:#fff;">${isThsr ? "高鐵" : "台鐵"}</span>
+                  <strong style="font-size:16px;">${escapeHtml(st.name)}</strong>
+                </div>
+                ${st.distance_m != null ? `<div class="meta-line">📍 ${st.distance_m >= 1000 ? `${(st.distance_m / 1000).toFixed(1)} 公里` : `${st.distance_m}m`}${st.walk_min <= 25 ? `（走路約 ${st.walk_min} 分）` : ""}</div>` : ""}
+              </div>
+              <span style="color:var(--brand);font-weight:700;">即時看板 ›</span>
+            </div>
+          </div>
+        `
+          )
+          .join("") +
+        (folded
+          ? `<button id="btn-mrt-show-all" class="btn btn-soft" style="width:100%;margin-top:4px;" type="button">顯示更多車站（共 ${stations.length} 站）▾</button>`
+          : "")
+      : `<div class="empty-state">找不到符合條件的${isThsr ? "高鐵" : "台鐵"}車站</div>`;
+
+    listEl.innerHTML = odCardHtml + stationsHtml;
+
+    const originSel = listEl.querySelector("#rail-od-origin");
+    const destSel = listEl.querySelector("#rail-od-dest");
+    const dateInp = listEl.querySelector("#rail-od-date");
+
+    listEl.querySelector("#rail-od-swap")?.addEventListener("click", () => {
+      const tmp = originSel.value;
+      originSel.value = destSel.value;
+      destSel.value = tmp;
+      od.origin = originSel.value;
+      od.dest = destSel.value;
+    });
+
+    const runOd = async (showAll = false) => {
+      od.origin = originSel.value;
+      od.dest = destSel.value;
+      od.date = dateInp.value || taipeiTodayStr(0);
+      const outEl = listEl.querySelector("#rail-od-results");
+      outEl.innerHTML = '<div class="skeleton"></div>';
+      try {
+        const res = await apiFetch(
+          `/api/rail/timetable?mode=${encodeURIComponent(mode)}&origin=${encodeURIComponent(od.origin)}&dest=${encodeURIComponent(od.dest)}&date=${encodeURIComponent(od.date)}${showAll ? "&all=1" : ""}`
+        );
+        const fares = res.fares || {};
+        const fareParts = [];
+        if (fares.standard) fareParts.push(`標準車廂 NT$${fares.standard}`);
+        if (fares.non_reserved) fareParts.push(`自由座 NT$${fares.non_reserved}`);
+        const fareLine = fareParts.length
+          ? `<div class="meta-line" style="margin:4px 0;color:var(--brand-dark);font-weight:700;">🎫 成人單程：${fareParts.join("・")}</div>`
+          : "";
+        const trains = res.trains || [];
+        const rowsHtml = trains.length
+          ? trains
+              .map(
+                (t) => `
+              <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-top:1px solid var(--border);gap:8px;">
+                <div>
+                  <span class="mrt-code-badge" style="background:${badgeColor};color:#fff;">${escapeHtml(t.train_type)}</span>
+                  <strong style="margin-left:4px;">${escapeHtml(t.train_no)}</strong>
+                  <div class="meta-line" style="margin-top:2px;">
+                    <strong style="color:var(--text);font-size:14.5px;">${escapeHtml(t.dep_time)} → ${escapeHtml(t.arr_time)}</strong>
+                    ${t.duration_min != null ? `・車程 ${t.duration_min} 分` : ""}
+                  </div>
+                </div>
+                <span class="eta-pill ${t.delay_min > 0 ? "eta-soon" : "eta-normal"}">${escapeHtml(t.status_label)}</span>
+              </div>
+            `
+              )
+              .join("")
+          : `<div class="empty-state" style="padding:12px;">今日已無後續班次，可點下方「看全日班次」或切換明天日期</div>`;
+
+        outEl.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
+            <strong style="font-size:14px;">${escapeHtml(res.origin.name)} → ${escapeHtml(res.dest.name)}（${escapeHtml(res.date)}）</strong>
+            <button class="btn btn-soft btn-sm js-rail-dest-food" type="button">🍜 ${escapeHtml(res.dest.name)}站旁美食</button>
+          </div>
+          ${fareLine}
+          ${rowsHtml}
+          ${
+            res.is_today && !showAll && res.total_trains > trains.length
+              ? `<button class="btn btn-outline btn-sm js-rail-show-all" style="width:100%;margin-top:8px;" type="button">顯示今日全部 ${res.total_trains} 班次</button>`
+              : ""
+          }
+        `;
+        outEl.querySelector(".js-rail-dest-food")?.addEventListener("click", () => {
+          if (onOpenFoodCb && res.dest) {
+            onOpenFoodCb({ label: `${isThsr ? "🚄 高鐵" : "🚆 台鐵"}${res.dest.name}站周邊`, lat: res.dest.lat, lon: res.dest.lon });
+          }
+        });
+        outEl.querySelector(".js-rail-show-all")?.addEventListener("click", () => runOd(true));
+      } catch (err) {
+        outEl.innerHTML = `<div class="empty-state" style="padding:12px;">${escapeHtml(err.message)}</div>`;
+      }
+    };
+
+    listEl.querySelector("#rail-od-search")?.addEventListener("click", () => runOd(false));
+
+    listEl.querySelectorAll(".js-open-rail-st").forEach((card) => {
+      card.addEventListener("click", () => openRailStationDetail(card.dataset.mode, card.dataset.id));
+    });
+    listEl.querySelector("#btn-mrt-show-all")?.addEventListener("click", () => {
+      showAllStations = true;
+      loadStationList();
+    });
+  } catch (err) {
+    listEl.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function openRailStationDetail(mode, stationId) {
+  stopMrtAutoRefresh();
+  document.getElementById("mrt-list-pane").style.display = "none";
+  document.getElementById("mrt-detail-pane").style.display = "flex";
+  document.getElementById("mrt-back-btn").style.display = "inline-flex";
+  document.getElementById("mrt-system-tabs").style.display = "none";
+
+  const pane = document.getElementById("mrt-detail-pane");
+  pane.innerHTML = '<div class="skeleton"></div>';
+  const isThsr = mode === "THSR";
+  const badgeColor = isThsr ? "#ea580c" : "#1d4ed8";
+
+  try {
+    const data = await apiFetch(`/api/rail/liveboard/${encodeURIComponent(mode)}/${encodeURIComponent(stationId)}`);
+    const st = data.station;
+    const trains = data.trains || [];
+    const trainsHtml = trains.length
+      ? trains
+          .map(
+            (t) => `
+          <div class="arrival-row">
+            <div>
+              <span class="mrt-code-badge" style="background:${badgeColor};color:#fff;">${escapeHtml(t.train_type)}</span>
+              <strong style="margin-left:5px;">${escapeHtml(t.train_no)}</strong>
+              <span class="meta-line" style="margin-left:6px;">${escapeHtml(t.direction_label)} 往 ${escapeHtml(t.ending_station)}</span>
+            </div>
+            <div style="text-align:right;">
+              <strong>${escapeHtml(t.departure_time)}</strong>
+              <span class="eta-pill ${t.is_delayed ? "eta-soon" : "eta-normal"}" style="margin-left:6px;">${escapeHtml(t.status_label)}</span>
+            </div>
+          </div>
+        `
+          )
+          .join("")
+      : `<div class="empty-state">${escapeHtml(data.error || "目前無即將發車的列車資料")}</div>`;
+
+    pane.innerHTML = `
+      <div class="card card-guide">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span class="mrt-code-badge" style="background:${badgeColor};color:#fff;">${isThsr ? "高鐵" : "台鐵"}</span>
+          <h2 style="margin:0;font-size:20px;">${escapeHtml(st.name)}站</h2>
+          <span class="meta-line" style="margin:0;">${escapeHtml(data.now_time || "")} 更新</span>
+        </div>
+        ${st.address ? `<div class="meta-line" style="margin-top:4px;">📍 ${escapeHtml(st.address)}</div>` : ""}
+        <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;">
+          <a class="btn btn-primary btn-sm" href="${buildWalkNavUrl(st.lat, st.lon, st.name + "車站")}" target="_blank" rel="noopener">🧭 導航去車站</a>
+          <button id="btn-rail-food" class="btn btn-soft btn-sm" type="button">🍜 站旁美食</button>
+          <button id="btn-rail-refresh" class="btn btn-outline btn-sm" type="button">↻ 立即更新</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="font-weight:800;margin-bottom:8px;">${isThsr ? "🚄 即將發車班次" : "🚆 即時發車與誤點看板"}</div>
+        ${trainsHtml}
+      </div>
+    `;
+
+    pane.querySelector("#btn-rail-refresh")?.addEventListener("click", () => {
+      openRailStationDetail(mode, stationId);
+      showToast("已更新最新班次與誤點動態");
+    });
+    pane.querySelector("#btn-rail-food")?.addEventListener("click", () => {
+      if (onOpenFoodCb) {
+        onOpenFoodCb({ label: `${isThsr ? "🚄 高鐵" : "🚆 台鐵"}${st.name}站周邊`, lat: st.lat, lon: st.lon });
+      }
+    });
+  } catch (err) {
+    pane.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
   }
 }
