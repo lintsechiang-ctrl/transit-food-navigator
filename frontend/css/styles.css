@@ -2139,6 +2139,17 @@ html, body {
   border-color: var(--border);
 }
 
+:root[data-theme="dark"] .leaflet-popup-content-wrapper,
+:root[data-theme="dark"] .leaflet-popup-tip {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+
+:root[data-theme="dark"] .leaflet-popup-close-button {
+  color: var(--text-muted);
+}
+
 /* 原本寫死的淺色背景 */
 :root[data-theme="dark"] .eta-pill,
 :root[data-theme="dark"] .dir-tab.active,

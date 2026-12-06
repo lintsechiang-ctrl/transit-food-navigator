@@ -464,12 +464,12 @@ async function loadRailListAndOd(mode, q) {
     const odCardHtml = `
       <div class="card" style="margin-bottom:12px;">
         <div style="font-weight:800;font-size:15px;margin-bottom:8px;">${modeLabel} 起訖班次查詢${isThsr ? "・含官方票價＆進市區轉乘" : "・含即時誤點"}</div>
-        <div style="display:grid;grid-template-columns:1fr auto 1fr;gap:6px;align-items:center;">
-          <select id="rail-od-origin" class="select-input" style="padding:8px;border-radius:10px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);">
+        <div style="display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);gap:6px;align-items:center;">
+          <select id="rail-od-origin" class="select-input" style="min-width:0;width:100%;padding:8px;border-radius:10px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-size:14px;">
             ${optionsHtml(od.origin)}
           </select>
           <button id="rail-od-swap" class="btn btn-soft btn-sm" type="button" title="起訖互換">⇄</button>
-          <select id="rail-od-dest" class="select-input" style="padding:8px;border-radius:10px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);">
+          <select id="rail-od-dest" class="select-input" style="min-width:0;width:100%;padding:8px;border-radius:10px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-size:14px;">
             ${optionsHtml(od.dest)}
           </select>
         </div>
@@ -602,7 +602,7 @@ async function loadRailListAndOd(mode, q) {
                   </div>
                 </div>
                 <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
-                  <span class="eta-pill ${t.delay_min > 0 ? "eta-soon" : "eta-normal"}">${escapeHtml(t.status_label)}</span>
+                  <span class="eta-pill ${t.delay_min > 0 ? "arriving" : "eta"}">${escapeHtml(t.status_label)}</span>
                   <button class="btn btn-soft btn-sm js-rail-share" data-share="${escapeHtml(`${isThsr ? "🚄 高鐵" : "🚆 台鐵"} ${t.train_type} #${t.train_no}｜${res.date} ${res.origin.name} ${t.dep_time} → ${res.dest.name} ${t.arr_time}（${t.duration_min ?? "?"}分${fares.standard ? `・標準 NT$${fares.standard}` : ""}）`)}" type="button" title="複製班次給旅伴">📋</button>
                 </div>
               </div>
@@ -697,7 +697,7 @@ async function openRailStationDetail(mode, stationId) {
             </div>
             <div style="text-align:right;">
               <strong>${escapeHtml(t.departure_time)}</strong>
-              <span class="eta-pill ${t.is_delayed ? "eta-soon" : "eta-normal"}" style="margin-left:6px;">${escapeHtml(t.status_label)}</span>
+              <span class="eta-pill ${t.is_delayed ? "arriving" : "eta"}" style="margin-left:6px;">${escapeHtml(t.status_label)}</span>
             </div>
           </div>
         `
