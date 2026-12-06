@@ -71,6 +71,59 @@ def next_counter(
     return allowed, new_doc, bool(used or flush_month or flush_day or created)
 
 
+def calibrate_counter(
+    doc: Optional[dict[str, Any]],
+    *,
+    day: str,
+    month: str,
+    billed_prior: int,
+    billed_today: int,
+    billed_total: int,
+    allow_down: bool,
+) -> tuple[dict[str, Any], bool]:
+    """Pure rule for calibrating a shared counter from BigQuery official billing export.
+
+    - ``billed_prior``: official billed calls for settled days strictly before ``day`` in ``month``.
+    - ``billed_today``: official billed calls already exported for ``day``.
+    - ``allow_down``: True only when ``exported_until`` has passed yesterday 23:59 Taipei time;
+      when True, settled prior days replace inflated legacy seeds while keeping today's real-time
+      calls (``max(cur_day, billed_today)``). When False, only adjusts upward to prevent undercount.
+    Returns ``(new_doc, changed)``.
+    """
+    created = not doc or doc.get("month") != month
+    if created:
+        base: dict[str, Any] = {"month": month, "day": day, "month_count": 0, "day_count": 0, "hosts": {}}
+    elif doc.get("day") != day:
+        base = {**doc, "day": day, "day_count": 0}
+    else:
+        base = dict(doc)
+
+    cur_month = max(0, int(base.get("month_count") or 0))
+    cur_day = max(0, int(base.get("day_count") or 0))
+    new_day = max(cur_day, max(0, int(billed_today)))
+    if allow_down:
+        new_month = max(0, int(billed_prior)) + new_day
+    else:
+        new_month = max(cur_month, max(0, int(billed_total)), new_day)
+
+    changed = created or new_month != cur_month or new_day != cur_day
+    if not changed:
+        return base, False
+
+    now_ts = int(time.time())
+    new_doc = {
+        **base,
+        "month": month,
+        "day": day,
+        "month_count": new_month,
+        "day_count": new_day,
+        "updated_at": now_ts,
+        "calibrated_at": now_ts,
+        "calibrated_billed": max(0, int(billed_total)),
+    }
+    return new_doc, True
+
+
 class SharedCounter:
     def __init__(self) -> None:
         self._client: Any = None
@@ -220,6 +273,49 @@ class SharedCounter:
             return hit[1] if hit else None
         self._read_cache[key] = (time.time(), doc)
         return doc
+
+    def calibrate(
+        self,
+        key: str,
+        *,
+        day: str,
+        month: str,
+        billed_prior: int,
+        billed_today: int,
+        billed_total: int,
+        allow_down: bool,
+    ) -> Optional[tuple[dict[str, Any], bool]]:
+        """Transactionally calibrate a shared counter from BigQuery billing export."""
+        if not self.online():
+            return None
+        client = self._client
+        from google.cloud import firestore  # type: ignore
+
+        ref = client.collection(COLLECTION).document(key)
+
+        @firestore.transactional
+        def _txn(transaction: Any) -> tuple[dict[str, Any], bool]:
+            snap = ref.get(transaction=transaction)
+            new_doc, changed = calibrate_counter(
+                snap.to_dict() if snap.exists else None,
+                day=day,
+                month=month,
+                billed_prior=billed_prior,
+                billed_today=billed_today,
+                billed_total=billed_total,
+                allow_down=allow_down,
+            )
+            if changed:
+                transaction.set(ref, new_doc)
+            return new_doc, changed
+
+        try:
+            doc, changed = self._run(lambda: _txn(client.transaction()))
+        except Exception as exc:
+            self._note_error(exc)
+            return None
+        self._read_cache[key] = (time.time(), doc)
+        return doc, changed
 
 
 shared_counter = SharedCounter()

@@ -181,11 +181,96 @@ def get_billing_usage() -> Optional[dict[str, Any]]:
     return _cached
 
 
+def _parse_exported_until(raw: Any) -> Optional[float]:
+    """Parse BigQuery MAX(export_time) value (epoch float string or ISO string) into Unix seconds."""
+    if raw is None or raw == "":
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        pass
+    try:
+        s = str(raw).strip().replace("Z", "+00:00")
+        return datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return None
+
+
+def calibrate_shared_counters(
+    billing: Optional[dict[str, Any]], *, now: Optional[datetime] = None
+) -> dict[str, dict[str, int]]:
+    """Auto-calibrate Firestore shared Places counters from BigQuery official billing export.
+
+    - Days strictly before today are settled once ``exported_until`` has passed today 00:00 Taipei time;
+      in that case, ``month_count = billed_prior + max(today_counter, billed_today)``.
+    - Before yesterday is fully exported, only adjusts upward (``max(counter, billed_total)``) so
+      recent unexported calls are never lost.
+    """
+    if not billing or billing.get("status") != "ok":
+        return {}
+    from backend.places_budget import PLACES_SKUS
+    from backend.shared_budget import shared_counter
+
+    if not shared_counter.online():
+        return {}
+
+    dt = (now or datetime.now(TAIPEI_TZ)).astimezone(TAIPEI_TZ)
+    today_str = dt.strftime("%Y-%m-%d")
+    month_str = dt.strftime("%Y-%m")
+    today_start_ts = dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+    exported_ts = _parse_exported_until(billing.get("exported_until"))
+    allow_down = exported_ts is not None and exported_ts >= today_start_ts
+
+    days = billing.get("days") or []
+    month_totals = billing.get("month") or {}
+    adjusted: dict[str, dict[str, int]] = {}
+
+    for sku in PLACES_SKUS:
+        billed_prior = 0
+        billed_today = 0
+        for row in days:
+            d = str(row.get("day") or "")
+            if not d.startswith(month_str):
+                continue
+            amt = int(row.get(sku) or 0)
+            if d < today_str:
+                billed_prior += amt
+            elif d == today_str:
+                billed_today += amt
+        billed_total = int((month_totals.get(sku) or {}).get("amount") or (billed_prior + billed_today))
+        res = shared_counter.calibrate(
+            f"places_{sku}",
+            day=today_str,
+            month=month_str,
+            billed_prior=billed_prior,
+            billed_today=billed_today,
+            billed_total=billed_total,
+            allow_down=allow_down,
+        )
+        if res is not None:
+            new_doc, changed = res
+            if changed:
+                adjusted[sku] = {
+                    "month_count": int(new_doc.get("month_count") or 0),
+                    "day_count": int(new_doc.get("day_count") or 0),
+                    "billed_total": billed_total,
+                }
+    if adjusted:
+        logger.info("Auto-calibrated shared Places counters from BigQuery (allow_down=%s): %s", allow_down, adjusted)
+    return adjusted
+
+
 def _refresh() -> None:
     global _cached, _next_refresh
     now = time.time()
     try:
         _cached = _fetch_from_bigquery() if config.IS_CLOUD else _fetch_from_cloud()
+        if config.IS_CLOUD and _cached and _cached.get("status") == "ok":
+            try:
+                calibrate_shared_counters(_cached)
+            except Exception:
+                logger.warning("Could not auto-calibrate shared counters from billing export", exc_info=True)
         _next_refresh = now + REFRESH_SECONDS
     except Exception as exc:
         err = f"{type(exc).__name__}: {str(exc)[:200]}"

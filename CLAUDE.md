@@ -106,7 +106,8 @@
   `gcloud auth application-default login` 的憑證連 Firestore（專案 `GCP_PROJECT_ID`，留白＝憑證所屬專案）；
   沒憑證＝`mode: local`（照舊固定 7:3）；連不上＝`shared_offline`：以最後看到的共用數字＋離線期間用量對照自己的固定份額，恢復後補記。
   共用文件第一次建立時，以「這台本月計數」與「Google 官方該方法本月用量」較大者起算。`SHARED_BUDGET=0` 可關閉。
-- **帳單對帳**：雲端每 6 小時（背景執行緒）查 BigQuery `billing_export.gcp_billing_export_v1_*` 的 Places 各 SKU 本月用量與扣款，
+- **帳單對帳與自動校正**：雲端每 6 小時（背景執行緒）查 BigQuery `billing_export.gcp_billing_export_v1_*` 的 Places 各 SKU 本月用量與扣款，
+  並自動校正 Firestore 共用計數器（`calibrate_shared_counters`：當 `exported_until` 已過今天 00:00 台北時間時，昨天以前採帳單真實值、今天採 `max(即時, 帳單)`；未結算時只單向往上補齊防低估）；
   家裡從雲端 `/api/health` 取得；`reconcile()` 比對共用計數，帳單明顯比計數多就標 ⚠️，有實際扣款也警告。
   （`BILLING_EXPORT=0` 可關閉；設定步驟見 README「帳單對帳」。）
 - Gemini 家裡 30/300、雲端 15/100。
@@ -131,7 +132,7 @@
   ```powershell
   .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"
   ```
-  目前 220 項全過（另有 `frontend/js/sync.js` 純函式可用 Node 匯入測）。
+  目前 223 項全過（另有 `frontend/js/sync.js` 純函式可用 Node 匯入測）。
 - 前端 `food-rank.js` 沒有自動測試，用瀏覽器手動驗證。
 - 工具：`tools/plan_probe.py`（實測路線規劃）。
 - 金鑰只放 `.env`（不進版本控制）。不要在回覆中重複其中的值。

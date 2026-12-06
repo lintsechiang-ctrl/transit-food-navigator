@@ -72,5 +72,84 @@ class ReconcileTests(unittest.TestCase):
         self.assertIsNone(be.reconcile(self._status(0), {"status": "not_enabled"}))
 
 
+class AutoCalibrationTests(unittest.TestCase):
+    def test_calibrate_counter_settled_replaces_prior_but_keeps_today(self) -> None:
+        from backend.shared_budget import calibrate_counter
+
+        # Inflated legacy seed (118) vs settled prior days (8) + today's real-time calls (3) -> 11
+        doc = {"month": "2026-12", "day": "2026-12-06", "month_count": 118, "day_count": 3, "hosts": {}}
+        new_doc, changed = calibrate_counter(
+            doc, day="2026-12-06", month="2026-12", billed_prior=8, billed_today=1, billed_total=9, allow_down=True
+        )
+        self.assertTrue(changed)
+        self.assertEqual(new_doc["month_count"], 11)
+        self.assertEqual(new_doc["day_count"], 3)
+
+        # Undercounted counter (158) vs settled prior days (181) + today (4) -> 185
+        doc2 = {"month": "2026-12", "day": "2026-12-06", "month_count": 158, "day_count": 4, "hosts": {}}
+        new_doc2, changed2 = calibrate_counter(
+            doc2, day="2026-12-06", month="2026-12", billed_prior=181, billed_today=0, billed_total=181, allow_down=True
+        )
+        self.assertTrue(changed2)
+        self.assertEqual(new_doc2["month_count"], 185)
+        self.assertEqual(new_doc2["day_count"], 4)
+
+    def test_calibrate_counter_unsettled_only_adjusts_upward(self) -> None:
+        from backend.shared_budget import calibrate_counter
+
+        # Yesterday not yet fully exported: must NOT drop 118 down to 8
+        doc = {"month": "2026-12", "day": "2026-12-06", "month_count": 118, "day_count": 2, "hosts": {}}
+        new_doc, changed = calibrate_counter(
+            doc, day="2026-12-06", month="2026-12", billed_prior=8, billed_today=0, billed_total=8, allow_down=False
+        )
+        self.assertFalse(changed)
+        self.assertEqual(new_doc["month_count"], 118)
+
+        # But if billed_total > counter, still raises upward to 181
+        doc2 = {"month": "2026-12", "day": "2026-12-06", "month_count": 158, "day_count": 2, "hosts": {}}
+        new_doc2, changed2 = calibrate_counter(
+            doc2, day="2026-12-06", month="2026-12", billed_prior=181, billed_today=0, billed_total=181, allow_down=False
+        )
+        self.assertTrue(changed2)
+        self.assertEqual(new_doc2["month_count"], 181)
+
+    def test_calibrate_shared_counters_uses_exported_until_cutoff(self) -> None:
+        from unittest import mock
+        from backend.shared_budget import shared_counter
+
+        now_dt = datetime(2026, 12, 6, 19, 30, tzinfo=be.TAIPEI_TZ)
+        exported_after_midnight = str(datetime(2026, 12, 6, 17, 0, tzinfo=be.TAIPEI_TZ).timestamp())
+        billing = {
+            "status": "ok",
+            "exported_until": exported_after_midnight,
+            "days": [
+                {"day": "2026-12-05", "nearby_enterprise": 181, "nearby_atmosphere": 8},
+                {"day": "2026-12-06", "text_pro": 1},
+            ],
+            "month": {
+                "nearby_enterprise": {"amount": 181},
+                "nearby_atmosphere": {"amount": 8},
+                "text_pro": {"amount": 9},
+            },
+        }
+        calls: dict[str, dict] = {}
+
+        def fake_cal(key: str, **kw):
+            calls[key] = kw
+            return {"month_count": kw["billed_prior"] + kw["billed_today"], "day_count": kw["billed_today"]}, True
+
+        with (
+            mock.patch.object(shared_counter, "online", return_value=True),
+            mock.patch.object(shared_counter, "calibrate", side_effect=fake_cal),
+        ):
+            out = be.calibrate_shared_counters(billing, now=now_dt)
+
+        self.assertTrue(calls["places_nearby_enterprise"]["allow_down"])
+        self.assertEqual(calls["places_nearby_enterprise"]["billed_prior"], 181)
+        self.assertEqual(calls["places_nearby_enterprise"]["billed_today"], 0)
+        self.assertEqual(calls["places_text_pro"]["billed_today"], 1)
+        self.assertIn("nearby_enterprise", out)
+
+
 if __name__ == "__main__":
     unittest.main()
