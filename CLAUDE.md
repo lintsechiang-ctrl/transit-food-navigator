@@ -11,7 +11,7 @@
 2. Gemini 金鑰應來自「沒綁帳單」的 AI Studio 專案；不要建議使用 AI Pro 的 Cloud 抵免額（需綁帳單、預付）。
 3. 用模擬資料在瀏覽器測試時，店名標「【測試資料】」、地址用「測試路 N 號」，測完清掉 localStorage。
 4. 不要叫使用者在 GCP / Firebase 按「升級」。不要在回覆中重複 `.env` 或部署指令檔裡的金鑰。
-5. 修改前端檔案後，要提高 `frontend/sw.js` 的 `CACHE_NAME` 版本（目前 v35；`styles.css?v=35` 也要一起改）。
+5. 修改前端檔案後，要提高 `frontend/sw.js` 的 `CACHE_NAME` 版本（目前 v36；`styles.css?v=36` 也要一起改）。
 6. 後端要能在 Python 3.12 執行（Docker 用 3.12，本機是 3.14）。
 
 ## 架構

@@ -13,6 +13,6 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$logDir = Join-Path 
 
 if exist "%~dp0logs\stop.flag" del /f /q "%~dp0logs\stop.flag" >nul 2>nul
 
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$conn = Get-NetTCPConnection -LocalPort 8080 -State Listen -ErrorAction SilentlyContinue; if ($conn) { Write-Output '[提示] 偵測到仍有外部或系統管理員視窗開啟的 Python 程式正在監聽 Port 8080，請手動關閉該視窗。' } else { Write-Output '[完成] Port 8080 已無監聽程式，背景服務已完全停止。' }"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$port = 8080; $envFile = Join-Path (Get-Location).Path '.env'; if (Test-Path -LiteralPath $envFile) { $m = Select-String -LiteralPath $envFile -Pattern '^\s*PORT\s*=\s*(\d+)' | Select-Object -First 1; if ($m) { $port = [int]$m.Matches[0].Groups[1].Value } }; $conn = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue; if ($conn) { Write-Output ('[提示] 偵測到仍有外部或系統管理員視窗開啟的 Python 程式正在監聽 Port ' + $port + '，請手動關閉該視窗。') } else { Write-Output ('[完成] Port ' + $port + ' 已無監聽程式，背景服務已完全停止。') }"
 
 if /i not "%~1"=="--no-pause" pause

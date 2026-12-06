@@ -68,10 +68,10 @@ function placesSkuMetersHtml(places, hostLabel, meter) {
   const mode = tight?.mode || "local";
   const intro =
     mode === "shared"
-      ? `🔗 兩台共用即時計數：每個計費項目可用免費額度的八成，家裡電腦和雲端合用同一份。`
+      ? `🔗 共用即時計數：每個計費項目可用免費額度的八成（本機主機和雲端合用同一份；只用雲端時雲端可用整份）。`
       : mode === "shared_offline"
-      ? `⚠️ 共用計數暫時連不上，「${hostLabel}」先用自己的固定份額（家裡 7 成、雲端 3 成），恢復後自動補記。`
-      : `「${hostLabel}」還沒連上共用計數，先用自己的固定份額（家裡 7 成、雲端 3 成）。`;
+      ? `⚠️ 共用計數暫時連不上，「${hostLabel}」先用自己的固定份額（本機 7 成、雲端 3 成），恢復後自動補記。`
+      : `「${hostLabel}」還沒連上共用計數，先用自己的固定份額（本機 7 成、雲端 3 成；雲端有 Firestore 時會自動連上）。`;
   const rows = entries
     .map(([, u]) => {
       const mine = mode === "shared" && u.host_used_month != null ? `<div class="meta-line">這台本月 ${u.host_used_month} 次</div>` : "";
@@ -152,7 +152,7 @@ function usageCardHtml(usage) {
       </div>`;
   };
   const role = state.features?.host_role;
-  const hostLabel = role === "cloud" ? "☁️ 雲端備援主機" : role === "home" ? "🏠 家裡電腦" : "目前主機";
+  const hostLabel = role === "cloud" ? "☁️ 雲端備援主機" : role === "home" ? "💻 本機主機" : "目前主機";
   const g = usage.places?.google;
   const methods = usage.places?.methods;
   const METHOD_LABELS = { SearchNearby: "附近搜尋", SearchText: "關鍵字／地點搜尋", GetPlace: "店家評論" };
@@ -190,7 +190,7 @@ function usageCardHtml(usage) {
           <div class="meta-line">與 GCP Console 指標相同，每 30 分鐘更新（${t}），會比實際用量慢幾分鐘。</div>
         </div>`;
       })()
-    : `<div class="meta-line">尚未取得 Google 官方用量${role === "cloud" ? "（雲端服務帳戶需要 Monitoring 檢視權限）" : "（家裡電腦會向雲端取得）"}，目前以各主機自己的計數為準。</div>`;
+    : `<div class="meta-line">尚未取得 Google 官方用量${role === "cloud" ? "（雲端服務帳戶需要 Monitoring 檢視權限）" : "（本機主機會向雲端取得，需要 .env 的 CLOUD_RUN_URL）"}，目前以各主機自己的計數為準。</div>`;
   const fs = state.features?.firestore;
   const firestoreWarn =
     role === "cloud" && fs && fs.ok === false
@@ -313,7 +313,7 @@ async function renderSettings() {
     const role = f.host_role;
     subEl.textContent =
       role === "home"
-        ? "🏠 目前連線：家裡主力電腦"
+        ? "💻 目前連線：本機主機"
         : role === "cloud"
         ? "☁️ 目前連線：雲端備援主機"
         : "雙北通 PWA";
@@ -387,33 +387,33 @@ async function renderSettings() {
       <summary>⚙️ 進階設定（主機網址、存取密碼）</summary>
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
-        <div style="font-weight:700;">🏠 多主機自動備援（家裡主力 ➔ 備援電腦 ➔ 雲端）</div>
+        <div style="font-weight:700;">🖥️ 自己的主機（選用，只用雲端不必填）</div>
         ${
           !state.primaryApiUrl && !state.secondaryApiUrl
             ? `<span class="dir-badge">☁️ 使用目前網站後端</span>`
             : state.activeBackend === "primary"
-            ? `<span class="dir-badge" style="background:var(--ok-soft);color:var(--ok-text);">🟢 主力電腦連線中</span>`
+            ? `<span class="dir-badge" style="background:var(--ok-soft);color:var(--ok-text);">🟢 主要主機連線中</span>`
             : state.activeBackend === "secondary"
-            ? `<span class="dir-badge" style="background:var(--ok-soft);color:var(--ok-text);">🖥️ 第二備援電腦接手中</span>`
-            : `<span class="dir-badge" style="background:var(--warn-soft);color:var(--warn-text);">🟠 電腦無回應・雲端保底中</span>`
+            ? `<span class="dir-badge" style="background:var(--ok-soft);color:var(--ok-text);">🖥️ 備援主機接手中</span>`
+            : `<span class="dir-badge" style="background:var(--warn-soft);color:var(--warn-text);">🟠 主機無回應・雲端保底中</span>`
         }
       </div>
       <div class="meta-line" style="margin-top:0;margin-bottom:6px;">
-        依序嘗試：<strong>1. 家裡主力電腦</strong> ➔ <strong>2. 第二備援電腦</strong> ➔ <strong>3. 目前開啟網站／Cloud Run</strong>（逾時 3.5 秒自動切換）。
+        有用自己的電腦當主機（例如 Tailscale Funnel 網址）才需要填。依序嘗試：<strong>1. 主要主機</strong> ➔ <strong>2. 備援主機</strong> ➔ <strong>3. 目前開啟網站／Cloud Run</strong>（逾時 3.5 秒自動切換）。
       </div>
       <div class="search-box" style="margin-bottom:6px;">
-        <span>🏠</span>
-        <input id="settings-primary-api" type="url" value="${escapeHtml(state.primaryApiUrl)}" placeholder="1. 家裡主力網址（如 https://home-pc.xxx.ts.net）" />
+        <span>💻</span>
+        <input id="settings-primary-api" type="url" value="${escapeHtml(state.primaryApiUrl)}" placeholder="1. 主要主機網址（如 https://my-pc.xxx.ts.net）" />
       </div>
       <div class="search-box">
         <span>🖥️</span>
-        <input id="settings-secondary-api" type="url" value="${escapeHtml(state.secondaryApiUrl)}" placeholder="2. 第二備援電腦網址（如 https://work-pc.xxx.ts.net）" />
+        <input id="settings-secondary-api" type="url" value="${escapeHtml(state.secondaryApiUrl)}" placeholder="2. 備援主機網址（選填，如 https://other-pc.xxx.ts.net）" />
       </div>
       <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;">
         <button id="btn-save-primary-api" class="btn btn-primary btn-sm" type="button">儲存並測試連線</button>
         ${
           (state.primaryApiUrl || state.secondaryApiUrl) && state.activeBackend !== "primary"
-            ? `<button id="btn-retry-primary-api" class="btn btn-outline btn-sm" type="button">↻ 立即重試主力電腦</button>`
+            ? `<button id="btn-retry-primary-api" class="btn btn-outline btn-sm" type="button">↻ 立即重試主要主機</button>`
             : ""
         }
       </div>
@@ -460,11 +460,11 @@ async function renderSettings() {
       if (!saved1 && !saved2) {
         showToast("已切回目前網站預設後端");
       } else if (state.activeBackend === "primary") {
-        showToast("已連上第 1 順位主力電腦！");
+        showToast("已連上主要主機！");
       } else if (state.activeBackend === "secondary") {
-        showToast("主力未回應，已自動連上第 2 順位備援電腦！");
+        showToast("主要主機未回應，已自動連上備援主機！");
       } else {
-        showToast("自訂電腦暫無回應，目前由網站／雲端保底接手");
+        showToast("自訂主機暫無回應，目前由網站／雲端保底接手");
       }
       renderSettings();
     } catch (err) {
@@ -476,8 +476,8 @@ async function renderSettings() {
     await refreshHealth();
     showToast(
       state.activeBackend === "primary"
-        ? "已成功連回主力電腦！"
-        : "主力電腦仍未回應，維持雲端備援"
+        ? "已成功連回主要主機！"
+        : "主要主機仍未回應，維持雲端備援"
     );
     renderSettings();
   });

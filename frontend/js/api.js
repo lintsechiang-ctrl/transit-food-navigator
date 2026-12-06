@@ -18,7 +18,7 @@ export function normalizePrimaryApiUrl(raw) {
     parsed.protocol === "http:" &&
     (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost");
   if (parsed.protocol !== "https:" && !isLocal) {
-    throw new Error("遠端主力電腦網址必須使用 https://（建議用免費 Tailscale Funnel）");
+    throw new Error("主機網址必須使用 https://（建議用免費 Tailscale Funnel）");
   }
   return parsed.origin;
 }
