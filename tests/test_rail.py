@@ -324,6 +324,32 @@ class GeocodeAndIntercityPlannerTests(unittest.TestCase):
         self.assertIn("TRA", modes)
         self.assertEqual(plans[0]["kind"], "intercity_rail")
 
+    def test_planner_depart_and_arrive_time_modes(self) -> None:
+        from backend.services.planner_service import PlannerService
+
+        svc = PlannerService()
+        # Use intercity pair so it runs fast & deterministically without needing live Taipei bus stops
+        with mock.patch("backend.services.planner_service.bus_service.plan_direct_buses", return_value={"poles": [], "total_direct_routes": 0}):
+            dep_res = svc.plan_trip(
+                25.0478, 121.5170, 24.1369, 120.6850,
+                time_mode="depart", target_time="2026-12-07T08:30",
+            )
+            arr_res = svc.plan_trip(
+                25.0478, 121.5170, 24.1369, 120.6850,
+                time_mode="arrive", target_time="2026-12-07T10:00",
+            )
+        self.assertEqual(dep_res["time_mode"], "depart")
+        self.assertEqual(dep_res["target_date"], "2026-12-07")
+        p_dep = dep_res["plans"][0]
+        self.assertEqual(p_dep["departure_time"], "08:30")
+        self.assertEqual(p_dep["legs"][0]["target_date"], "2026-12-07")
+
+        self.assertEqual(arr_res["time_mode"], "arrive")
+        p_arr = arr_res["plans"][0]
+        self.assertEqual(p_arr["arrival_time"], "10:00")
+        self.assertNotEqual(p_arr["departure_time"], "10:00")
+        self.assertFalse(p_arr["is_past_departure"])
+
 
 if __name__ == "__main__":
     unittest.main()

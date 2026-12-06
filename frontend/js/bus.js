@@ -44,6 +44,7 @@ const DEMO_COMMUTES = [
 ];
 
 let currentMode = "direct"; // "direct" | "route"
+let currentTimeMode = "now"; // "now" | "depart" | "arrive"
 let returnModeFromDetail = "direct";
 let activeRouteKey = null;
 let activeGoBack = "0";
@@ -185,6 +186,52 @@ export function initBusModule({ onLockOnMap, onOpenFood }) {
     btn.addEventListener("click", () => {
       setBusMode(btn.dataset.mode);
     });
+  });
+
+  // Departure / arrival time mode switcher
+  const dateInput = document.getElementById("direct-date-input");
+  const timeInput = document.getElementById("direct-time-input");
+  const pickerRow = document.getElementById("direct-time-picker-row");
+  const tomorrowBtn = document.getElementById("direct-time-tomorrow-btn");
+
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const initDefaultDateTime = () => {
+    if (!dateInput || !timeInput) return;
+    const d = new Date(Date.now() + 15 * 60000);
+    if (!dateInput.value) {
+      dateInput.value = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    }
+    if (!timeInput.value) {
+      timeInput.value = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    }
+  };
+  initDefaultDateTime();
+
+  document.querySelectorAll("#direct-time-mode-chips .chip").forEach((ch) => {
+    ch.addEventListener("click", () => {
+      currentTimeMode = ch.dataset.tmode || "now";
+      document.querySelectorAll("#direct-time-mode-chips .chip").forEach((c) => {
+        c.classList.toggle("active", c === ch);
+      });
+      if (pickerRow) {
+        pickerRow.style.display = currentTimeMode === "now" ? "none" : "flex";
+      }
+      if (currentTimeMode !== "now") initDefaultDateTime();
+      if (directTo) runDirectSearch(false);
+    });
+  });
+
+  [dateInput, timeInput].forEach((el) => {
+    el?.addEventListener("change", () => {
+      if (currentTimeMode !== "now" && directTo) runDirectSearch(false);
+    });
+  });
+
+  tomorrowBtn?.addEventListener("click", () => {
+    const tmr = new Date(Date.now() + 86400000);
+    if (dateInput) dateInput.value = `${tmr.getFullYear()}-${pad2(tmr.getMonth() + 1)}-${pad2(tmr.getDate())}`;
+    if (timeInput) timeInput.value = "08:30";
+    if (directTo) runDirectSearch(false);
   });
 
   // Priority switcher
@@ -563,7 +610,11 @@ async function runDirectSearch(silent = false) {
     resultsEl.innerHTML = '<div class="skeleton"></div><div class="skeleton" style="margin-top:8px;"></div>';
   }
 
-  const queryKey = `${fromLat},${fromLon}->${directTo.lat},${directTo.lon}|${currentPriority}`;
+  const dateVal = document.getElementById("direct-date-input")?.value || "";
+  const timeVal = document.getElementById("direct-time-input")?.value || "";
+  const targetTime = currentTimeMode !== "now" && dateVal && timeVal ? `${dateVal}T${timeVal}` : "";
+
+  const queryKey = `${fromLat},${fromLon}->${directTo.lat},${directTo.lon}|${currentPriority}|${currentTimeMode}|${targetTime}`;
   if (queryKey !== planQueryKey) {
     planQueryKey = queryKey;
     planExpansionInitialized = false;
@@ -572,8 +623,12 @@ async function runDirectSearch(silent = false) {
   }
 
   try {
+    const timeQs =
+      currentTimeMode !== "now" && targetTime
+        ? `&time_mode=${encodeURIComponent(currentTimeMode)}&target_time=${encodeURIComponent(targetTime)}`
+        : "";
     const data = await apiFetch(
-      `/api/transit/plan?from_lat=${fromLat}&from_lon=${fromLon}&to_lat=${directTo.lat}&to_lon=${directTo.lon}&priority=${encodeURIComponent(currentPriority)}`
+      `/api/transit/plan?from_lat=${fromLat}&from_lon=${fromLon}&to_lat=${directTo.lat}&to_lon=${directTo.lon}&priority=${encodeURIComponent(currentPriority)}${timeQs}`
     );
     directHasResult = true;
     if (currentPriority === "bus_only" && !(data.plans && data.plans.length)) {
@@ -707,7 +762,12 @@ function renderMultiModalPlans(data) {
     !directFrom && locationIsDefault()
       ? `<div class="loc-status is-warn">${escapeHtml(locationStatusText())}。起點不是你的實際位置。 ${pickLocationButtonHtml()}</div>`
       : "";
-  const summaryBanner = `${defaultOriginWarning}
+  const tMode = data.time_mode || "now";
+  const timeModeBanner =
+    tMode !== "now" && data.target_label
+      ? `<div class="mrt-exit-hint" style="margin-bottom:8px;">📅 ${tMode === "arrive" ? `設定 <strong>${escapeHtml(data.target_label)} 前抵達</strong>（已反推建議出發時間）` : `設定 <strong>${escapeHtml(data.target_label)} 出發</strong>`}・公車與捷運依一般班距估算</div>`
+      : "";
+  const summaryBanner = `${defaultOriginWarning}${timeModeBanner}
     <div class="plan-results-bar">
       <span><strong>${plans.length}</strong> 套多元方案・${escapeHtml(data.now_time || "")} 更新</span>
       <div class="plan-results-actions">
@@ -743,7 +803,7 @@ function renderMultiModalPlans(data) {
               <div class="plan-leg-mrt">
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
                   <strong>${isThsr ? "🚄" : "🚆"} ${escapeHtml(leg.origin_name)}站 → ${escapeHtml(leg.dest_name)}站（車程約 ${leg.est_ride_min} 分）</strong>
-                  <button class="btn btn-primary btn-sm js-open-intercity-rail" data-mode="${escapeHtml(leg.mode)}" data-orig="${escapeHtml(leg.origin_id)}" data-dest="${escapeHtml(leg.dest_id)}" type="button">${isThsr ? "🚄 查高鐵班次與票價" : "🚆 查台鐵班次與票價"}</button>
+                  <button class="btn btn-primary btn-sm js-open-intercity-rail" data-mode="${escapeHtml(leg.mode)}" data-orig="${escapeHtml(leg.origin_id)}" data-dest="${escapeHtml(leg.dest_id)}" data-date="${escapeHtml(leg.target_date || data.target_date || "")}" type="button">${isThsr ? "🚄 查高鐵班次與票價" : "🚆 查台鐵班次與票價"}</button>
                 </div>
                 <div class="meta-line" style="margin-top:4px;">起點距${escapeHtml(leg.origin_name)}站約 ${((leg.origin_dist_m || 0) / 1000).toFixed(1)} 公里・終點距${escapeHtml(leg.dest_name)}站約 ${((leg.dest_dist_m || 0) / 1000).toFixed(1)} 公里</div>
               </div>
@@ -881,7 +941,13 @@ function renderMultiModalPlans(data) {
             </div>
             <div class="plan-eta-box">
               <div class="plan-total-min">約 ${plan.total_min} 分</div>
-              <div class="plan-arrive-at">${escapeHtml(plan.arrival_time || "")} 抵達</div>
+              ${
+                tMode === "arrive"
+                  ? `<div class="plan-arrive-at" style="${plan.is_past_departure ? "color:var(--danger-text);font-weight:700;" : "font-weight:700;"}">${plan.is_past_departure ? "⚠️ 建議已過" : `建議 ${escapeHtml(plan.departure_time || "")} 出發`}</div><div class="meta-line" style="margin:0;font-size:11px;">${escapeHtml(plan.arrival_time || "")} 抵達</div>`
+                  : tMode === "depart"
+                  ? `<div class="plan-arrive-at">${escapeHtml(plan.departure_time || "")} → ${escapeHtml(plan.arrival_time || "")}${plan.crosses_midnight ? "(隔日)" : ""}</div>`
+                  : `<div class="plan-arrive-at">${escapeHtml(plan.arrival_time || "")} 抵達</div>`
+              }
               <div class="plan-chevron" aria-hidden="true">▾</div>
             </div>
           </div>
@@ -1014,7 +1080,12 @@ function renderMultiModalPlans(data) {
       ev.stopPropagation();
       window.dispatchEvent(
         new CustomEvent("twtf:open-rail", {
-          detail: { mode: btn.dataset.mode, origin: btn.dataset.orig, dest: btn.dataset.dest },
+          detail: {
+            mode: btn.dataset.mode,
+            origin: btn.dataset.orig,
+            dest: btn.dataset.dest,
+            date: btn.dataset.date || "",
+          },
         })
       );
     });

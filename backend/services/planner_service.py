@@ -1292,6 +1292,28 @@ class PlannerService:
                 break
         return selected_plans
 
+    @staticmethod
+    def _parse_target_dt(time_mode: str, target_time: str, now_tpe: datetime) -> tuple[str, datetime]:
+        mode = (time_mode or "now").strip().lower()
+        if mode not in {"now", "depart", "arrive"}:
+            mode = "now"
+        raw = (target_time or "").strip()
+        if mode == "now" or not raw:
+            return "now", now_tpe
+        # Accept "YYYY-MM-DDTHH:MM", "YYYY-MM-DD HH:MM", or "HH:MM"
+        for fmt in ("%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M"):
+            try:
+                parsed = datetime.strptime(raw[:16], fmt).replace(tzinfo=TAIPEI_TZ)
+                return mode, parsed
+            except ValueError:
+                pass
+        try:
+            hh, mm = raw[:5].split(":")
+            parsed = now_tpe.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
+            return mode, parsed
+        except Exception:
+            return "now", now_tpe
+
     def plan_trip(
         self,
         from_lat: float,
@@ -1299,9 +1321,14 @@ class PlannerService:
         to_lat: float,
         to_lon: float,
         priority: str = "fastest",
+        time_mode: str = "now",
+        target_time: str = "",
     ) -> dict[str, Any]:
         prio = priority if priority in {"fastest", "least_walk", "least_transfer", "bus_only"} else "fastest"
-        cache_key = (round(from_lat, 3), round(from_lon, 3), round(to_lat, 3), round(to_lon, 3), prio)
+        now_tpe = datetime.now(TAIPEI_TZ)
+        t_mode, target_dt = self._parse_target_dt(time_mode, target_time, now_tpe)
+        t_key = "" if t_mode == "now" else target_dt.strftime("%Y-%m-%dT%H:%M")
+        cache_key = (round(from_lat, 3), round(from_lon, 3), round(to_lat, 3), round(to_lon, 3), prio, t_mode, t_key)
         now_mono = time.monotonic()
         with self._plan_lock:
             hit = self._plan_cache.get(cache_key)
@@ -1363,10 +1390,27 @@ class PlannerService:
             if straight_m >= 28000.0:
                 plans.extend(self._build_intercity_rail_plans(from_lat, from_lon, to_lat, to_lon, straight_m))
 
-        now_tpe = datetime.now(TAIPEI_TZ)
+        target_date_str = target_dt.strftime("%Y-%m-%d")
         for p in plans:
-            arr_dt = now_tpe + timedelta(minutes=int(p["total_min"]))
+            mins = int(p["total_min"])
+            if t_mode == "arrive":
+                arr_dt = target_dt
+                dep_dt = target_dt - timedelta(minutes=mins)
+            elif t_mode == "depart":
+                dep_dt = target_dt
+                arr_dt = target_dt + timedelta(minutes=mins)
+            else:
+                dep_dt = now_tpe
+                arr_dt = now_tpe + timedelta(minutes=mins)
+            p["departure_time"] = dep_dt.strftime("%H:%M")
             p["arrival_time"] = arr_dt.strftime("%H:%M")
+            p["departure_date"] = dep_dt.strftime("%Y-%m-%d")
+            p["arrival_date"] = arr_dt.strftime("%Y-%m-%d")
+            p["crosses_midnight"] = p["arrival_date"] != p["departure_date"]
+            p["is_past_departure"] = t_mode == "arrive" and dep_dt < now_tpe
+            for leg in p.get("legs") or []:
+                if leg.get("type") == "intercity_rail":
+                    leg["target_date"] = p["departure_date"]
 
         if prio == "least_walk":
             plans.sort(key=lambda p: (p["total_walk_m"] // 120, p["total_min"], p["transfers"]))
@@ -1393,6 +1437,10 @@ class PlannerService:
 
         result = {
             "priority": prio,
+            "time_mode": t_mode,
+            "target_time": target_dt.strftime("%Y-%m-%dT%H:%M") if t_mode != "now" else "",
+            "target_date": target_date_str,
+            "target_label": target_dt.strftime("%m/%d %H:%M") if t_mode != "now" else "",
             "now_time": now_tpe.strftime("%H:%M"),
             "plans": _select_diverse_plans(plans),
             "direct_poles": direct_res.get("poles", []),

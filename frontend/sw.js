@@ -1,8 +1,8 @@
-const CACHE_NAME = "tw-transit-food-v45";
+const CACHE_NAME = "tw-transit-food-v46";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
-  "/css/styles.css?v=45",
+  "/css/styles.css?v=46",
   "/js/api.js",
   "/js/alerts.js",
   "/js/map.js",

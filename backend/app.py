@@ -369,12 +369,16 @@ def api_transit_plan():
     if not _valid_lat_lon(from_lat, from_lon) or not _valid_lat_lon(to_lat, to_lon):
         return jsonify({"ok": False, "error": "請提供有效的起點與終點經緯度"}), 400
     priority = (request.args.get("priority") or "fastest").strip()
+    time_mode = (request.args.get("time_mode") or "now").strip()
+    target_time = (request.args.get("target_time") or "").strip()
     data = planner_service.plan_trip(
         from_lat=from_lat,  # type: ignore[arg-type]
         from_lon=from_lon,  # type: ignore[arg-type]
         to_lat=to_lat,  # type: ignore[arg-type]
         to_lon=to_lon,  # type: ignore[arg-type]
         priority=priority,
+        time_mode=time_mode,
+        target_time=target_time,
     )
     return jsonify({"ok": True, **data})
 

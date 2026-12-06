@@ -101,6 +101,7 @@ export function initMrtModule({ onOpenRoute, onOpenFood }) {
     activeSystem = d.mode;
     if (d.origin) railOdState[d.mode].origin = d.origin;
     if (d.dest) railOdState[d.mode].dest = d.dest;
+    if (d.date) railOdState[d.mode].date = d.date;
     searchInput.value = "";
     tabsEl.querySelectorAll(".system-tab").forEach((b) => b.classList.toggle("active", b.dataset.sys === activeSystem));
     document.querySelector('.nav-btn[data-tab="mrt"]')?.click();
