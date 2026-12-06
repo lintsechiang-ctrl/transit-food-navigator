@@ -1,0 +1,26 @@
+# Files NOT uploaded by `gcloud run deploy --source .` (tools/deploy_cloud.ps1).
+# The Dockerfile only copies backend/ and frontend/, but everything not listed here is
+# uploaded to Cloud Build, so secrets and bulky folders must stay out.
+.gcloudignore
+.git
+.gitignore
+.github
+.claude
+.env
+.firebaserc
+.firebase/
+.venv/
+venv/
+__pycache__/
+*.pyc
+backend/.cache/
+logs/
+tests/
+tools/
+文件/
+*.zip
+*.txt
+*.md
+!requirements.txt
+# 含明文金鑰的檔案
+*金鑰*

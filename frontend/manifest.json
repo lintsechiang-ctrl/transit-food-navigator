@@ -1,0 +1,18 @@
+{
+  "name": "雙北通｜公車捷運＆美食實測",
+  "short_name": "雙北通",
+  "description": "零廣告雙北公車方向防呆、即時捷運轉乘與 Google 評論＋食記菜色推薦",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f4f7f7",
+  "theme_color": "#0b8f83",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

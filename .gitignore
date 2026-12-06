@@ -1,0 +1,26 @@
+.env
+.firebaserc
+__pycache__/
+*.pyc
+backend/.cache/
+.firebase/
+.venv/
+logs/
+
+# 含明文金鑰的部署指令檔
+*金鑰*
+
+# 申請文件（含個人資料，不屬於程式）
+文件/
+
+# 擁有者自己的部署紀錄與說明（含專案 ID、網址；留在本機，不進版本控制）
+CLAUDE.local.md
+DEPLOY_GCP.md
+DEPLOY_GCP.txt
+HANDOFF_*.txt
+設定Google登入與同步_20261205.txt
+設定共用計數與帳單對帳_20261205.txt
+雲端一鍵部署說明_*.txt
+
+# 舊的 GitHub Actions 部署設定（會清掉雲端金鑰，已改用 deploy_cloud.bat；留在本機不分享）
+.github/

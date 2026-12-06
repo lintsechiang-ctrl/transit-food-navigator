@@ -1,0 +1,618 @@
+"""Real-time Bus Boarding & Exact-Plate Alighting Alerts with W3C Web Push (RFC 8291/8292)."""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import os
+import struct
+import threading
+import time
+import uuid
+from typing import Any, Optional
+from urllib.parse import urlparse
+
+import requests
+
+from backend.config import cache_store
+from backend.services.bus_service import bus_service
+
+logger = logging.getLogger(__name__)
+
+VAPID_CACHE_KEY = "vapid_keys:v1"
+VAPID_TTL_SECONDS = 10 * 365 * 86400
+ALERTS_STATE_KEY = "alerts_state:v1"
+ALERTS_STATE_TTL = 4 * 3600
+MAX_ALERTS_TOTAL = 80
+MONITOR_INTERVAL_SECONDS = 20.0
+
+try:
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+    HAS_CRYPTO = True
+except Exception:  # pragma: no cover
+    HAS_CRYPTO = False
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(s: str) -> bytes:
+    pad = "=" * ((4 - len(s) % 4) % 4)
+    return base64.urlsafe_b64decode((s + pad).encode("ascii"))
+
+
+class WebPushSender:
+    """Self-contained RFC 8291 (aes128gcm) + RFC 8292 (VAPID ES256) Web Push sender."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._priv_key: Any = None
+        self._pub_b64: str = ""
+
+    def ensure_keys(self) -> str:
+        if not HAS_CRYPTO:
+            return ""
+        if self._pub_b64 and self._priv_key is not None:
+            return self._pub_b64
+
+        with self._lock:
+            if self._pub_b64 and self._priv_key is not None:
+                return self._pub_b64
+
+            saved = cache_store.get(VAPID_CACHE_KEY)
+            if isinstance(saved, dict) and saved.get("priv_pem") and saved.get("pub_b64"):
+                try:
+                    self._priv_key = serialization.load_pem_private_key(
+                        saved["priv_pem"].encode("ascii"), password=None
+                    )
+                    self._pub_b64 = str(saved["pub_b64"])
+                    return self._pub_b64
+                except Exception:
+                    logger.warning("Regenerating invalid cached VAPID keypair")
+
+            priv = ec.generate_private_key(ec.SECP256R1())
+            pub_bytes = priv.public_key().public_bytes(
+                serialization.Encoding.X962,
+                serialization.PublicFormat.UncompressedPoint,
+            )
+            priv_pem = priv.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            ).decode("ascii")
+            pub_b64 = _b64url_encode(pub_bytes)
+            cache_store.set(VAPID_CACHE_KEY, {"priv_pem": priv_pem, "pub_b64": pub_b64}, VAPID_TTL_SECONDS)
+            self._priv_key = priv
+            self._pub_b64 = pub_b64
+            return self._pub_b64
+
+    def _build_vapid_auth(self, endpoint: str) -> str:
+        parsed = urlparse(endpoint)
+        aud = f"{parsed.scheme}://{parsed.netloc}"
+        header_b64 = _b64url_encode(json.dumps({"typ": "JWT", "alg": "ES256"}, separators=(",", ":")).encode())
+        claims = {
+            "aud": aud,
+            "exp": int(time.time()) + 12 * 3600,
+            "sub": "mailto:alerts@tw-transit-food.local",
+        }
+        claims_b64 = _b64url_encode(json.dumps(claims, separators=(",", ":")).encode())
+        signing_input = f"{header_b64}.{claims_b64}".encode("ascii")
+        der_sig = self._priv_key.sign(signing_input, ec.ECDSA(hashes.SHA256()))
+        r, s = decode_dss_signature(der_sig)
+        raw_sig = r.to_bytes(32, "big") + s.to_bytes(32, "big")
+        jwt_token = f"{header_b64}.{claims_b64}.{_b64url_encode(raw_sig)}"
+        return f"vapid t={jwt_token}, k={self._pub_b64}"
+
+    @staticmethod
+    def encrypt_aes128gcm(plaintext: bytes, p256dh_b64: str, auth_b64: str) -> bytes:
+        ua_pub_bytes = _b64url_decode(p256dh_b64)
+        auth_secret = _b64url_decode(auth_b64)
+        ua_pub_key = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), ua_pub_bytes)
+
+        as_priv = ec.generate_private_key(ec.SECP256R1())
+        as_pub_bytes = as_priv.public_key().public_bytes(
+            serialization.Encoding.X962,
+            serialization.PublicFormat.UncompressedPoint,
+        )
+        shared_secret = as_priv.exchange(ec.ECDH(), ua_pub_key)
+        salt = os.urandom(16)
+
+        ikm_info = b"WebPush: info\x00" + ua_pub_bytes + as_pub_bytes
+        ikm = HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=auth_secret,
+            info=ikm_info,
+        ).derive(shared_secret)
+
+        cek = HKDF(
+            algorithm=hashes.SHA256(),
+            length=16,
+            salt=salt,
+            info=b"Content-Encoding: aes128gcm\x00",
+        ).derive(ikm)
+        nonce = HKDF(
+            algorithm=hashes.SHA256(),
+            length=12,
+            salt=salt,
+            info=b"Content-Encoding: nonce\x00",
+        ).derive(ikm)
+
+        padded = plaintext + b"\x02"
+        ciphertext = AESGCM(cek).encrypt(nonce, padded, None)
+        header = salt + struct.pack(">I", 4096) + bytes([len(as_pub_bytes)]) + as_pub_bytes
+        return header + ciphertext
+
+    def send(self, subscription: Optional[dict[str, Any]], payload: dict[str, Any]) -> bool:
+        if not HAS_CRYPTO or not subscription or not isinstance(subscription, dict):
+            return False
+        endpoint = str(subscription.get("endpoint") or "").strip()
+        keys = subscription.get("keys") or {}
+        p256dh = str(keys.get("p256dh") or "").strip()
+        auth = str(keys.get("auth") or "").strip()
+        if not (endpoint.startswith("https://") and p256dh and auth):
+            return False
+        pub = self.ensure_keys()
+        if not pub:
+            return False
+        try:
+            raw_json = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            body = self.encrypt_aes128gcm(raw_json, p256dh, auth)
+            headers = {
+                "Content-Type": "application/octet-stream",
+                "Content-Encoding": "aes128gcm",
+                "TTL": "180",
+                "Urgency": "high",
+                "Authorization": self._build_vapid_auth(endpoint),
+            }
+            resp = requests.post(endpoint, data=body, headers=headers, timeout=10)
+            return 200 <= resp.status_code < 300
+        except Exception:
+            logger.warning("Web Push delivery failed", exc_info=True)
+            return False
+
+
+class AlertService:
+    """Manages active boarding & exact-bus-plate alighting alerts with background polling."""
+
+    def __init__(self, *, load_persisted: Optional[bool] = None) -> None:
+        self._lock = threading.Lock()
+        self._alerts: dict[str, dict[str, Any]] = {}
+        self._last_eval_at: float = 0.0
+        self._worker_started = False
+        self._force_persist = bool(load_persisted)
+        self.webpush = WebPushSender()
+        should_load = load_persisted if load_persisted is not None else (os.getenv("TESTING") != "1")
+        if should_load:
+            self._load_persisted()
+
+    def _should_persist(self) -> bool:
+        return self._force_persist or os.getenv("TESTING") != "1"
+
+    @staticmethod
+    def _serialize_alert(a: dict[str, Any]) -> dict[str, Any]:
+        out = dict(a)
+        if isinstance(out.get("notified_tokens"), set):
+            out["notified_tokens"] = list(out["notified_tokens"])
+        return out
+
+    @staticmethod
+    def _deserialize_alert(raw: dict[str, Any]) -> dict[str, Any]:
+        out = dict(raw)
+        if out.get("kind") == "board":
+            out["notified_tokens"] = set(out.get("notified_tokens") or [])
+        return out
+
+    def _save_persisted_locked(self) -> None:
+        if not self._should_persist():
+            return
+        now = time.time()
+        payload = [
+            self._serialize_alert(a)
+            for a in self._alerts.values()
+            if not a.get("completed") and a.get("expires_at", 0) > now
+        ]
+        try:
+            cache_store.set(ALERTS_STATE_KEY, payload, ALERTS_STATE_TTL)
+        except Exception:
+            logger.debug("Could not persist active alerts", exc_info=True)
+
+    def _load_persisted(self) -> None:
+        try:
+            saved = cache_store.get(ALERTS_STATE_KEY)
+        except Exception:
+            return
+        if not isinstance(saved, list):
+            return
+        now = time.time()
+        loaded = 0
+        with self._lock:
+            for item in saved:
+                if not isinstance(item, dict) or not item.get("id"):
+                    continue
+                if item.get("completed") or float(item.get("expires_at", 0)) <= now:
+                    continue
+                self._alerts[item["id"]] = self._deserialize_alert(item)
+                loaded += 1
+        if loaded:
+            self._ensure_worker()
+
+    def _ensure_worker(self) -> None:
+        if self._worker_started:
+            return
+        with self._lock:
+            if self._worker_started:
+                return
+            self._worker_started = True
+            threading.Thread(target=self._loop, daemon=True, name="alert-monitor").start()
+
+    def _loop(self) -> None:
+        while True:
+            time.sleep(MONITOR_INTERVAL_SECONDS)
+            try:
+                if self.has_active_alerts():
+                    self.evaluate_all()
+            except Exception:
+                logger.warning("Alert background monitor tick error", exc_info=True)
+
+    def has_active_alerts(self) -> bool:
+        now = time.time()
+        with self._lock:
+            return any(not a["completed"] and a["expires_at"] > now for a in self._alerts.values())
+
+    def _prune_locked(self, now: float) -> None:
+        stale_ids = [
+            aid
+            for aid, a in self._alerts.items()
+            if now > a["expires_at"] + 600 or (a["completed"] and now - a.get("completed_at", now) > 300)
+        ]
+        for aid in stale_ids:
+            self._alerts.pop(aid, None)
+        if len(self._alerts) > MAX_ALERTS_TOTAL:
+            oldest = sorted(self._alerts.items(), key=lambda kv: kv[1]["created_at"])[
+                : len(self._alerts) - MAX_ALERTS_TOTAL
+            ]
+            for aid, _ in oldest:
+                self._alerts.pop(aid, None)
+
+    def create_alight_alert(
+        self,
+        client_id: str,
+        route_key: str,
+        route_name: str,
+        bus_id: str,
+        dest_go_back: str,
+        dest_stop_name: str,
+        dest_pos: Optional[int] = None,
+        dest_lat: Optional[float] = None,
+        dest_lon: Optional[float] = None,
+        lead_stops: int = 2,
+        subscription: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        client_id = (client_id or "").strip()[:64] or "default"
+        bus_id = (bus_id or "").strip().upper()
+        dest_stop_name = (dest_stop_name or "").strip()
+        if not route_key or not bus_id or not dest_stop_name:
+            raise ValueError("請提供路線、車牌號碼與下車站名")
+
+        now = time.time()
+        alert_id = uuid.uuid4().hex[:10]
+        alert = {
+            "id": alert_id,
+            "kind": "alight",
+            "client_id": client_id,
+            "route_key": route_key,
+            "route_name": (route_name or route_key).strip(),
+            "bus_id": bus_id,
+            "dest_go_back": str(dest_go_back or "0"),
+            "dest_stop_name": dest_stop_name,
+            "dest_pos": dest_pos,
+            "dest_lat": dest_lat,
+            "dest_lon": dest_lon,
+            "lead_stops": max(1, min(int(lead_stops or 2), 5)),
+            "subscription": subscription,
+            "created_at": now,
+            "expires_at": now + 2.5 * 3600,
+            "completed": False,
+            "completed_at": 0.0,
+            "pre_notified": False,
+            "arrived_notified": False,
+            "status_text": f"正在鎖定 {route_name} 車號 {bus_id} 往「{dest_stop_name}」...",
+            "stops_remaining": None,
+            "distance_m": None,
+            "events": [],
+        }
+        with self._lock:
+            # Replace any existing alight alert from the same client
+            for aid, existing in list(self._alerts.items()):
+                if existing["client_id"] == client_id and existing["kind"] == "alight":
+                    self._alerts.pop(aid, None)
+            self._prune_locked(now)
+            self._alerts[alert_id] = alert
+            self._save_persisted_locked()
+
+        self._ensure_worker()
+        self._eval_one(alert)
+        with self._lock:
+            self._save_persisted_locked()
+        return self._public_alert(alert)
+
+    def create_board_alert(
+        self,
+        client_id: str,
+        from_lat: float,
+        from_lon: float,
+        from_name: str,
+        to_lat: float,
+        to_lon: float,
+        to_name: str,
+        pole_id: Optional[str] = None,
+        lead_minutes: int = 6,
+        duration_minutes: int = 45,
+        subscription: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        client_id = (client_id or "").strip()[:64] or "default"
+        to_name = (to_name or "目的地").strip()[:40]
+        from_name = (from_name or "目前位置").strip()[:40]
+        lead_minutes = max(2, min(int(lead_minutes or 6), 15))
+        duration_minutes = max(10, min(int(duration_minutes or 45), 120))
+
+        now = time.time()
+        alert_id = uuid.uuid4().hex[:10]
+        alert = {
+            "id": alert_id,
+            "kind": "board",
+            "client_id": client_id,
+            "from_lat": float(from_lat),
+            "from_lon": float(from_lon),
+            "from_name": from_name,
+            "to_lat": float(to_lat),
+            "to_lon": float(to_lon),
+            "to_name": to_name,
+            "pole_id": (pole_id or "").strip() or None,
+            "lead_minutes": lead_minutes,
+            "duration_minutes": duration_minutes,
+            "subscription": subscription,
+            "created_at": now,
+            "expires_at": now + duration_minutes * 60,
+            "completed": False,
+            "completed_at": 0.0,
+            "notified_tokens": set(),
+            "status_text": f"持續監控往「{to_name}」的可搭公車（到站前 {lead_minutes} 分內通知）...",
+            "candidates": [],
+            "events": [],
+        }
+        with self._lock:
+            for aid, existing in list(self._alerts.items()):
+                if existing["client_id"] == client_id and existing["kind"] == "board":
+                    self._alerts.pop(aid, None)
+            self._prune_locked(now)
+            self._alerts[alert_id] = alert
+            self._save_persisted_locked()
+
+        self._ensure_worker()
+        self._eval_one(alert)
+        with self._lock:
+            self._save_persisted_locked()
+        return self._public_alert(alert)
+
+    def cancel_alert(self, alert_id: str, client_id: str = "") -> bool:
+        with self._lock:
+            a = self._alerts.get(alert_id)
+            if not a:
+                return False
+            if client_id and a["client_id"] != client_id:
+                return False
+            self._alerts.pop(alert_id, None)
+            self._save_persisted_locked()
+            return True
+
+    def list_for_client(self, client_id: str) -> list[dict[str, Any]]:
+        cid = (client_id or "").strip()[:64]
+        if not cid:
+            return []
+        now = time.time()
+        if now - self._last_eval_at >= 8.0 and self.has_active_alerts():
+            self.evaluate_all()
+        with self._lock:
+            self._prune_locked(now)
+            items = [self._public_alert(a) for a in self._alerts.values() if a["client_id"] == cid]
+        items.sort(key=lambda x: x["created_at"], reverse=True)
+        return items
+
+    def evaluate_all(self) -> None:
+        now = time.time()
+        self._last_eval_at = now
+        with self._lock:
+            self._prune_locked(now)
+            active = [a for a in self._alerts.values() if not a["completed"] and a["expires_at"] > now]
+        for a in active:
+            try:
+                self._eval_one(a)
+            except Exception:
+                logger.warning("Failed evaluating alert %s", a.get("id"), exc_info=True)
+        if active:
+            with self._lock:
+                self._save_persisted_locked()
+
+    def _emit_event(self, alert: dict[str, Any], title: str, body: str, tag: str, urgent: bool = False) -> None:
+        evt = {
+            "id": uuid.uuid4().hex[:8],
+            "at": int(time.time()),
+            "title": title,
+            "body": body,
+            "tag": tag,
+            "urgent": urgent,
+        }
+        alert["events"].append(evt)
+        alert["events"] = alert["events"][-8:]
+        self.webpush.send(
+            alert.get("subscription"),
+            {"title": title, "body": body, "tag": tag, "urgent": urgent},
+        )
+
+    def _eval_one(self, alert: dict[str, Any]) -> None:
+        now = time.time()
+        if now >= alert["expires_at"]:
+            alert["completed"] = True
+            alert["completed_at"] = now
+            alert["status_text"] = "監控時段已結束"
+            return
+
+        if alert["kind"] == "alight":
+            tr = bus_service.track_bus_for_alighting(
+                route_key=alert["route_key"],
+                bus_id=alert["bus_id"],
+                dest_go_back=alert["dest_go_back"],
+                dest_stop_name=alert["dest_stop_name"],
+                dest_pos=alert["dest_pos"],
+                dest_lat=alert["dest_lat"],
+                dest_lon=alert["dest_lon"],
+            )
+            if not tr.get("found"):
+                alert["status_text"] = f"暫未收到車號 {alert['bus_id']} 訊號（每 20 秒自動重試）"
+                return
+
+            stops_rem = tr.get("stops_remaining")
+            dist_m = tr.get("distance_m")
+            cur_stop = tr.get("current_stop_name") or "行駛中"
+            alert["stops_remaining"] = stops_rem
+            alert["distance_m"] = dist_m
+
+            rem_txt = f"剩 {stops_rem} 站" if stops_rem is not None and stops_rem >= 0 else ""
+            dist_txt = f"約 {dist_m}m" if dist_m is not None else ""
+            sep = "・" if rem_txt and dist_txt else ""
+            alert["status_text"] = (
+                f"{alert['route_name']} [{alert['bus_id']}] 近「{cur_stop}」➔ 下車「{alert['dest_stop_name']}」（{rem_txt}{sep}{dist_txt}）"
+            )
+
+            # Urgent arrival check (<= 0 stops or <= 220m)
+            is_arriving = (stops_rem is not None and stops_rem <= 0) or (dist_m is not None and dist_m <= 220)
+            is_pre = (
+                (stops_rem is not None and 0 < stops_rem <= alert["lead_stops"])
+                or (dist_m is not None and dist_m <= 650)
+            )
+
+            if is_arriving and not alert["arrived_notified"]:
+                alert["arrived_notified"] = True
+                alert["pre_notified"] = True
+                alert["completed"] = True
+                alert["completed_at"] = now
+                title = f"🚨 請準備下車！{alert['route_name']}（{alert['bus_id']}）"
+                body = f"車號 {alert['bus_id']} 即將進站「{alert['dest_stop_name']}」，請記得按下車鈴！"
+                alert["status_text"] = f"✅ 已抵達「{alert['dest_stop_name']}」周邊"
+                self._emit_event(alert, title, body, tag=f"alight-arr-{alert['id']}", urgent=True)
+            elif is_pre and not alert["pre_notified"]:
+                alert["pre_notified"] = True
+                title = f"🔔 快到下車站囉！{alert['route_name']}（{alert['bus_id']}）"
+                body = f"車號 {alert['bus_id']} 距離「{alert['dest_stop_name']}」{rem_txt or dist_txt}，請準備收拾物品！"
+                self._emit_event(alert, title, body, tag=f"alight-pre-{alert['id']}", urgent=True)
+            return
+
+        # kind == "board": monitor all direct routes toward destination
+        direct = bus_service.plan_direct_buses(
+            from_lat=alert["from_lat"],
+            from_lon=alert["from_lon"],
+            to_lat=alert["to_lat"],
+            to_lon=alert["to_lon"],
+            from_radius_m=520.0,
+            to_radius_m=580.0,
+        )
+        poles = direct.get("poles") or []
+        if alert["pole_id"]:
+            poles = [p for p in poles if p["pole_id"] == alert["pole_id"]] or poles[:2]
+        else:
+            poles = poles[:3]
+
+        lead_sec = alert["lead_minutes"] * 60
+        candidates: list[dict[str, Any]] = []
+        soonest_summary = ""
+
+        for pole in poles:
+            walk_sec = pole["walk_min"] * 60
+            for r in pole.get("routes") or []:
+                eta_sec = (r.get("eta") or {}).get("seconds")
+                if eta_sec is None:
+                    continue
+                if not soonest_summary:
+                    soonest_summary = f"最快 {r['route_name']}（{r['eta']['label']}・{pole['name']}）"
+                if eta_sec > lead_sec or eta_sec < max(15, walk_sec - 45):
+                    continue
+                app_bus = r.get("approaching_bus") or {}
+                bid = app_bus.get("bus_id") or ""
+                cand = {
+                    "pole_id": pole["pole_id"],
+                    "pole_name": pole["name"],
+                    "compass": (pole.get("compass") or {}).get("short") or "",
+                    "route_key": r["route_key"],
+                    "route_name": r["route_name"],
+                    "bus_id": bid,
+                    "eta_seconds": eta_sec,
+                    "eta_label": r["eta"]["label"],
+                    "stops_count": r["stops_count"],
+                    "dest_go_back": r.get("dest_go_back") or r["go_back"],
+                    "dest_stop_name": r["dest_stop_name"],
+                    "dest_pos": r.get("dest_pos"),
+                    "dest_lat": r.get("dest_lat"),
+                    "dest_lon": r.get("dest_lon"),
+                }
+                candidates.append(cand)
+
+                # Deduplicate per approaching vehicle (or 8-min bucket if bus_id unknown)
+                token = f"{r['route_key']}:{bid}" if bid else f"{r['route_key']}:{pole['pole_id']}:{int(now // 480)}"
+                if token not in alert["notified_tokens"]:
+                    alert["notified_tokens"].add(token)
+                    plate_txt = f"（車號 {bid}）" if bid else ""
+                    title = f"🚌 {r['route_name']} {r['eta']['label']}進站！可回「{alert['to_name']}」"
+                    body = (
+                        f"{r['route_name']}{plate_txt} 即將抵達「{pole['name']}({cand['compass']})」，"
+                        f"搭 {r['stops_count']} 站直達「{r['dest_stop_name']}」！"
+                    )
+                    self._emit_event(alert, title, body, tag=f"board-{token}", urgent=True)
+
+        candidates.sort(key=lambda c: c["eta_seconds"])
+        alert["candidates"] = candidates[:6]
+        rem_min = max(1, round((alert["expires_at"] - now) / 60))
+        if candidates:
+            top = candidates[0]
+            plate = f" [{top['bus_id']}]" if top["bus_id"] else ""
+            alert["status_text"] = (
+                f"🟢 有車快到！{top['route_name']}{plate} {top['eta_label']}進「{top['pole_name']}」（餘 {rem_min} 分）"
+            )
+        elif soonest_summary:
+            alert["status_text"] = f"監控往「{alert['to_name']}」：{soonest_summary}（餘 {rem_min} 分）"
+        else:
+            alert["status_text"] = f"持續監控往「{alert['to_name']}」班次中（尚無預估進站，餘 {rem_min} 分）"
+
+    @staticmethod
+    def _public_alert(a: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": a["id"],
+            "kind": a["kind"],
+            "route_key": a.get("route_key"),
+            "route_name": a.get("route_name"),
+            "bus_id": a.get("bus_id"),
+            "dest_stop_name": a.get("dest_stop_name"),
+            "to_name": a.get("to_name"),
+            "from_name": a.get("from_name"),
+            "lead_stops": a.get("lead_stops"),
+            "lead_minutes": a.get("lead_minutes"),
+            "created_at": int(a["created_at"]),
+            "expires_at": int(a["expires_at"]),
+            "completed": a["completed"],
+            "status_text": a["status_text"],
+            "stops_remaining": a.get("stops_remaining"),
+            "distance_m": a.get("distance_m"),
+            "candidates": a.get("candidates", []),
+            "events": a.get("events", []),
+        }
+
+
+alert_service = AlertService()

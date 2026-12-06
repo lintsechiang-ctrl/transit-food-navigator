@@ -1,0 +1,270 @@
+"""Tests for turnaround-loop bus boarding, exact-plate alighting alerts, boarding alerts, and Web Push crypto."""
+
+from __future__ import annotations
+
+import base64
+import os
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+os.environ["SKIP_WARMUP"] = "1"
+os.environ["TESTING"] = "1"
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import backend.config as config  # noqa: E402
+from backend.app import app  # noqa: E402
+from backend.services.alert_service import AlertService, WebPushSender  # noqa: E402
+from backend.services.bus_service import BusService  # noqa: E402
+
+
+class WebPushCryptoTests(unittest.TestCase):
+    def test_vapid_and_aes128gcm_encryption(self) -> None:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        sender = WebPushSender()
+        with mock.patch.object(config.cache_store, "get", return_value=None), mock.patch.object(
+            config.cache_store, "set"
+        ):
+            pub = sender.ensure_keys()
+        self.assertTrue(len(pub) >= 80)
+
+        ua_priv = ec.generate_private_key(ec.SECP256R1())
+        ua_pub = ua_priv.public_key().public_bytes(
+            serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
+        )
+        p256dh = base64.urlsafe_b64encode(ua_pub).rstrip(b"=").decode("ascii")
+        auth = base64.urlsafe_b64encode(os.urandom(16)).rstrip(b"=").decode("ascii")
+
+        encrypted = sender.encrypt_aes128gcm("準備下車".encode("utf-8"), p256dh, auth)
+        # 16B salt + 4B rs + 1B idlen + 65B pubkey = 86B header + ciphertext
+        self.assertGreater(len(encrypted), 86)
+        auth_hdr = sender._build_vapid_auth("https://fcm.googleapis.com/fcm/send/abc")
+        self.assertTrue(auth_hdr.startswith("vapid t="))
+
+
+class TurnaroundAndAlertTests(unittest.TestCase):
+    def _build_loop_bus_service(self) -> BusService:
+        svc = BusService()
+        raw_routes = {
+            "TPE": [
+                {
+                    "Id": "15173",
+                    "nameZh": "912",
+                    "departureZh": "深坑",
+                    "destinationZh": "市政府",
+                    "peakHeadway": "1215",
+                    "offPeakHeadway": "1520",
+                }
+            ],
+            "NTPC": [],
+        }
+        # Simulate 912: gb=0 ends at 市政府(市府) -> 捷運市政府站, gb=1 starts 420m away at 消防局(松仁) -> 深坑國小
+        raw_stops = {
+            "TPE": [
+                {"routeId": "15173", "Id": "1", "nameZh": "深坑站", "seqNo": 0, "goBack": "0", "latitude": 25.001, "longitude": 121.618},
+                {"routeId": "15173", "Id": "2", "nameZh": "風動石", "seqNo": 1, "goBack": "0", "latitude": 25.018, "longitude": 121.572},
+                {"routeId": "15173", "Id": "3", "nameZh": "市政府(松壽)", "seqNo": 2, "goBack": "0", "latitude": 25.036, "longitude": 121.564},
+                {"routeId": "15173", "Id": "4", "nameZh": "市政府(市府)", "seqNo": 3, "goBack": "0", "latitude": 25.0375, "longitude": 121.5638},
+                {"routeId": "15173", "Id": "5", "nameZh": "捷運市政府站", "seqNo": 4, "goBack": "0", "latitude": 25.0412, "longitude": 121.5652},
+                {"routeId": "15173", "Id": "6", "nameZh": "消防局(松仁)", "seqNo": 5, "goBack": "1", "latitude": 25.0378, "longitude": 121.5678},
+                {"routeId": "15173", "Id": "7", "nameZh": "興雅國中", "seqNo": 6, "goBack": "1", "latitude": 25.0355, "longitude": 121.5682},
+                {"routeId": "15173", "Id": "8", "nameZh": "萬順寮", "seqNo": 7, "goBack": "1", "latitude": 25.004, "longitude": 121.605},
+                {"routeId": "15173", "Id": "9", "nameZh": "深坑國小", "seqNo": 8, "goBack": "1", "latitude": 25.0020, "longitude": 121.6150},
+            ],
+            "NTPC": [],
+        }
+
+        def fake_fetch(city: str, filename: str):
+            if filename == "GetRoute.gz":
+                return raw_routes[city]
+            if filename == "GetStop.gz":
+                return raw_stops[city]
+            return []
+
+        with mock.patch("backend.services.bus_service._fetch_gz_json", side_effect=fake_fetch):
+            svc._static = svc._build_static_index()
+        svc._eta_by_stop = {"TPE:4": 120, "TPE:5": 180, "TPE:6": 300}
+        svc._buses_by_route_dir = {
+            ("TPE:15173", "0"): [
+                {
+                    "bus_id": "KKA-0955",
+                    "low_floor": True,
+                    "crowd": None,
+                    "nearest_seq": 3,
+                    "nearest_pos": 3,
+                    "nearest_name": "市政府(市府)",
+                    "lat": 25.0375,
+                    "lon": 121.5638,
+                }
+            ],
+            ("TPE:15173", "1"): [],
+        }
+        svc._dynamic_at = 1796170000.0
+        return svc
+
+    def test_turnaround_loop_boards_at_6m_stop_instead_of_walking_450m(self) -> None:
+        svc = self._build_loop_bus_service()
+        with mock.patch.object(svc, "_ensure_ready", return_value=svc._static):
+            res = svc.plan_direct_buses(25.03752, 121.56378, 25.0020, 121.6150)
+
+        self.assertGreaterEqual(len(res["poles"]), 1)
+        first_pole = res["poles"][0]
+        # Must pick 市政府(市府) right next to the user (< 20m), NOT 消防局(松仁) 400m away!
+        self.assertEqual(first_pole["name"], "市政府(市府)")
+        self.assertLess(first_pole["distance_m"], 25)
+        r912 = first_pole["routes"][0]
+        self.assertEqual(r912["route_name"], "912")
+        self.assertTrue(r912["via_turnaround"])
+        self.assertEqual(r912["dest_stop_name"], "深坑國小")
+
+    def test_exact_plate_alighting_alert_tracks_across_turnaround_and_fires(self) -> None:
+        svc = self._build_loop_bus_service()
+        alerts = AlertService()
+        alerts._worker_started = True  # disable background thread in unit test
+
+        with (
+            mock.patch("backend.services.alert_service.bus_service", svc),
+            mock.patch.object(svc, "_ensure_ready", return_value=svc._static),
+        ):
+            created = alerts.create_alight_alert(
+                client_id="u1",
+                route_key="TPE:15173",
+                route_name="912",
+                bus_id="KKA-0955",
+                dest_go_back="1",
+                dest_stop_name="深坑國小",
+                dest_pos=3,
+                dest_lat=25.0020,
+                dest_lon=121.6150,
+                lead_stops=2,
+            )
+            # Still at 市政府(市府) (5 stops remaining across turnaround): no alarm yet
+            self.assertEqual(created["stops_remaining"], 5)
+            self.assertEqual(len(created["events"]), 0)
+
+            # Bus moves onto gb=1 at 萬順寮 (pos=2, 1 stop before 深坑國小 pos=3) -> fires pre-alert!
+            svc._buses_by_route_dir[("TPE:15173", "0")] = []
+            svc._buses_by_route_dir[("TPE:15173", "1")] = [
+                {
+                    "bus_id": "KKA-0955",
+                    "low_floor": True,
+                    "crowd": None,
+                    "nearest_seq": 7,
+                    "nearest_pos": 2,
+                    "nearest_name": "萬順寮",
+                    "lat": 25.004,
+                    "lon": 121.605,
+                }
+            ]
+            alerts.evaluate_all()
+            mid = alerts.list_for_client("u1")[0]
+            self.assertEqual(len(mid["events"]), 1)
+            self.assertIn("KKA-0955", mid["events"][0]["title"])
+            self.assertFalse(mid["completed"])
+
+            # Bus reaches 深坑國小 (pos=3) -> fires arrival alert & marks completed!
+            svc._buses_by_route_dir[("TPE:15173", "1")][0].update(
+                {"nearest_pos": 3, "nearest_name": "深坑國小", "lat": 25.0020, "lon": 121.6150}
+            )
+            alerts.evaluate_all()
+            done = alerts.list_for_client("u1")[0]
+            self.assertTrue(done["completed"])
+            self.assertEqual(len(done["events"]), 2)
+
+    def test_boarding_alert_notifies_each_distinct_approaching_bus(self) -> None:
+        svc = self._build_loop_bus_service()
+        alerts = AlertService()
+        alerts._worker_started = True
+
+        with (
+            mock.patch("backend.services.alert_service.bus_service", svc),
+            mock.patch.object(svc, "_ensure_ready", return_value=svc._static),
+        ):
+            b = alerts.create_board_alert(
+                client_id="u2",
+                from_lat=25.03752,
+                from_lon=121.56378,
+                from_name="市政府",
+                to_lat=25.0020,
+                to_lon=121.6150,
+                to_name="深坑國小",
+                lead_minutes=6,
+                duration_minutes=45,
+            )
+            # First bus KKA-0955 is 2 min away -> 1 event fired!
+            self.assertEqual(len(b["events"]), 1)
+            self.assertIn("912", b["events"][0]["title"])
+
+            # Re-evaluating with same KKA-0955 must NOT spam duplicate notifications
+            alerts.evaluate_all()
+            b2 = alerts.list_for_client("u2")[0]
+            self.assertEqual(len(b2["events"]), 1)
+
+            # Next bus FAA-8888 enters window -> fires a 2nd notification!
+            svc._buses_by_route_dir[("TPE:15173", "0")][0]["bus_id"] = "FAA-8888"
+            alerts.evaluate_all()
+            b3 = alerts.list_for_client("u2")[0]
+            self.assertEqual(len(b3["events"]), 2)
+
+    def test_alerts_api_endpoints(self) -> None:
+        with mock.patch.object(config, "APP_ACCESS_PIN", ""):
+            with app.test_client() as client:
+                vk = client.get("/api/alerts/vapid-public-key").get_json()
+                self.assertTrue(vk["ok"])
+                self.assertTrue(vk["webpush_supported"])
+
+    def test_active_alerts_persist_and_reload(self) -> None:
+        svc = self._build_loop_bus_service()
+        mem: dict[str, object] = {}
+
+        def fake_get(k: str):
+            return mem.get(k)
+
+        def fake_set(k: str, v: object, _ttl: int):
+            mem[k] = v
+
+        with (
+            mock.patch("backend.services.alert_service.cache_store.get", side_effect=fake_get),
+            mock.patch("backend.services.alert_service.cache_store.set", side_effect=fake_set),
+            mock.patch("backend.services.alert_service.bus_service", svc),
+            mock.patch.object(svc, "_ensure_ready", return_value=svc._static),
+        ):
+            alerts1 = AlertService(load_persisted=True)
+            alerts1._worker_started = True
+            created = alerts1.create_board_alert(
+                client_id="persist-u",
+                from_lat=25.03752,
+                from_lon=121.56378,
+                from_name="市政府",
+                to_lat=25.0020,
+                to_lon=121.6150,
+                to_name="深坑國小",
+                lead_minutes=6,
+                duration_minutes=45,
+            )
+            self.assertEqual(len(created["events"]), 1)
+
+            # Simulate process restart: new AlertService instance reloads active alert with set restored
+            alerts2 = AlertService(load_persisted=True)
+            alerts2._worker_started = True
+            with alerts2._lock:
+                reloaded_raw = alerts2._alerts.get(created["id"])
+                self.assertIsNotNone(reloaded_raw)
+                self.assertIsInstance(reloaded_raw["notified_tokens"], set)
+            reloaded = alerts2.list_for_client("persist-u")
+            self.assertEqual(len(reloaded), 1)
+            self.assertEqual(reloaded[0]["id"], created["id"])
+
+            # Expired entries are ignored on reload
+            mem["alerts_state:v1"][0]["expires_at"] = 1.0  # type: ignore[index]
+            alerts3 = AlertService(load_persisted=True)
+            self.assertEqual(alerts3.list_for_client("persist-u"), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

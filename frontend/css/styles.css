@@ -1,0 +1,2544 @@
+:root {
+  --brand: #0b8f83;
+  --brand-dark: #0a6f7f;
+  --brand-grad: linear-gradient(135deg, #0b8f83 0%, #0d6f8b 100%);
+  --brand-soft: #e6f6f3;
+  --bg: #f3f6f7;
+  --surface: #ffffff;
+  --surface-2: #f8fafb;
+  --border: #e3eaec;
+  --text: #16242b;
+  --text-muted: #5e7078;
+  --danger: #dc3545;
+  --danger-soft: #fdecee;
+  --warn: #d97706;
+  --warn-soft: #fef6e6;
+  --ok: #0b8f5e;
+  --ok-soft: #e8f8f0;
+  --shadow-sm: 0 2px 8px rgba(13, 45, 58, 0.06);
+  --shadow-md: 0 8px 24px rgba(13, 45, 58, 0.12);
+  --ok-text: #0b6b46;
+  --warn-text: #925207;
+  --danger-text: #9b1c28;
+  --nav-h: 64px;
+  --radius: 16px;
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+  font-family: -apple-system, BlinkMacSystemFont, "Noto Sans TC", "Segoe UI", Roboto, sans-serif;
+  background: #e7eef0;
+  color: var(--text);
+  font-size: 15px;
+  line-height: 1.45;
+}
+
+.app-shell {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  max-width: 560px;
+  margin: 0 auto;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  box-shadow: 0 0 40px rgba(0, 0, 0, 0.08);
+  overflow: hidden;
+}
+
+.views-container {
+  flex: 1 1 0%;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+}
+
+.view {
+  position: absolute;
+  inset: 0;
+  display: none;
+  flex-direction: column;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-bottom: 18px;
+}
+
+.view.active {
+  display: flex;
+}
+
+.view-map.active {
+  overflow: hidden;
+  padding-bottom: 0;
+}
+
+/* Header */
+.top-header {
+  background: var(--brand-grad);
+  color: #fff;
+  padding: calc(12px + env(safe-area-inset-top)) 16px 12px;
+  flex-shrink: 0;
+  box-shadow: var(--shadow-sm);
+}
+
+.top-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.top-header h1 {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+}
+
+.header-sub {
+  font-size: 12px;
+  opacity: 0.88;
+  margin-top: 2px;
+}
+
+/* Search inputs & chips */
+.search-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 8px 12px;
+  box-shadow: var(--shadow-sm);
+}
+
+.search-box input {
+  flex: 1;
+  border: none;
+  outline: none;
+  font-size: 16px;
+  background: transparent;
+  color: var(--text);
+  min-width: 0;
+}
+
+.btn {
+  border: none;
+  border-radius: 12px;
+  padding: 9px 14px;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  text-decoration: none;
+  transition: transform 0.08s ease, opacity 0.15s ease;
+}
+
+.btn:active {
+  transform: scale(0.97);
+}
+
+.btn-primary {
+  background: var(--brand);
+  color: #fff;
+}
+
+.btn-dark {
+  background: #17343f;
+  color: #fff;
+}
+
+.btn-outline {
+  background: var(--surface);
+  color: var(--brand-dark);
+  border: 1px solid #bfe3dc;
+}
+
+.btn-soft {
+  background: var(--brand-soft);
+  color: var(--brand-dark);
+}
+
+.btn-warn {
+  background: var(--warn-soft);
+  color: #9a5104;
+}
+
+.btn-sm {
+  padding: 6px 10px;
+  font-size: 12.5px;
+  border-radius: 10px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.chips-row {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 6px 0;
+  scrollbar-width: none;
+}
+
+.chips-row::-webkit-scrollbar {
+  display: none;
+}
+
+.chip {
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.chip.active {
+  background: var(--brand);
+  color: #fff;
+  border-color: var(--brand);
+}
+
+/* Map View */
+.map-stage {
+  position: relative;
+  flex: 1;
+  min-height: 44%;
+}
+
+#leaflet-map {
+  width: 100%;
+  height: 100%;
+  z-index: 1;
+}
+
+.map-overlay-top {
+  position: absolute;
+  top: calc(10px + env(safe-area-inset-top));
+  left: 12px;
+  right: 12px;
+  z-index: 560;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.map-overlay-top > * {
+  pointer-events: auto;
+}
+
+.map-lock-banner {
+  background: rgba(15, 42, 52, 0.94);
+  color: #fff;
+  border-radius: 14px;
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  box-shadow: var(--shadow-md);
+}
+
+.map-fabs {
+  position: absolute;
+  right: 12px;
+  bottom: 14px;
+  z-index: 500;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fab {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  border: none;
+  background: var(--surface);
+  color: var(--brand-dark);
+  box-shadow: var(--shadow-md);
+  font-size: 18px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.map-sheet {
+  height: 46%;
+  background: var(--surface);
+  border-top-left-radius: 22px;
+  border-top-right-radius: 22px;
+  box-shadow: 0 -6px 24px rgba(10, 35, 45, 0.12);
+  display: flex;
+  flex-direction: column;
+  z-index: 400;
+  overflow: hidden;
+  transition: height 0.2s ease;
+}
+
+.map-sheet.expanded {
+  height: 68%;
+}
+
+.sheet-handle-bar {
+  padding: 8px 16px 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.sheet-pill {
+  width: 38px;
+  height: 4px;
+  border-radius: 99px;
+  background: #cdd7db;
+  margin: 0 auto 4px;
+}
+
+.sheet-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px 14px 16px;
+}
+
+/* Custom Leaflet Markers */
+.stop-pin {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: #334e5a;
+  color: #fff;
+  border: 2.5px solid #fff;
+  box-shadow: 0 3px 8px rgba(0, 0, 0, 0.28);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.stop-pin.selected {
+  background: var(--brand);
+  transform: scale(1.18);
+  box-shadow: 0 0 0 4px rgba(11, 143, 131, 0.28);
+}
+
+.stop-pin.opposite {
+  background: #b93844;
+  opacity: 0.88;
+}
+
+.stop-pin.target-ok {
+  background: #0b8f5e;
+  width: 36px;
+  height: 36px;
+  font-size: 15px;
+  box-shadow: 0 0 0 6px rgba(11, 143, 94, 0.28);
+}
+
+.user-loc {
+  position: relative;
+  width: 64px;
+  height: 64px;
+  pointer-events: none;
+}
+
+.user-dot {
+  position: absolute;
+  left: 23px;
+  top: 23px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #2563eb;
+  border: 3px solid #fff;
+  box-shadow: 0 0 0 5px rgba(37, 99, 235, 0.25);
+}
+
+/* Facing / walking direction: a cone rotated around the dot's centre */
+.user-cone {
+  display: none;
+  position: absolute;
+  inset: 0;
+  transform-origin: 50% 50%;
+  transition: transform 0.25s linear;
+  background: conic-gradient(from -28deg at 50% 50%, rgba(37, 99, 235, 0.55) 0deg 56deg, transparent 56deg 360deg);
+  border-radius: 50%;
+  -webkit-mask: radial-gradient(circle at 50% 50%, transparent 9px, #000 10px);
+  mask: radial-gradient(circle at 50% 50%, transparent 9px, #000 10px);
+}
+
+/* Direction from GPS movement (not compass): a bit lighter */
+.user-cone.is-gps {
+  opacity: 0.7;
+}
+
+.lock-guidance {
+  margin-top: 4px;
+  font-size: 13px;
+  font-weight: 800;
+  border-radius: 8px;
+  padding: 3px 8px;
+  display: inline-block;
+}
+
+.lock-guidance:empty {
+  display: none;
+}
+
+.lock-guidance.is-ok {
+  background: rgba(11, 143, 94, 0.85);
+}
+
+.lock-guidance.is-warn {
+  background: rgba(217, 119, 6, 0.9);
+}
+
+/* Cards & Lists */
+.section-pad {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 13px 14px;
+  box-shadow: var(--shadow-sm);
+}
+
+.card-guide {
+  border: 2px solid var(--brand);
+  background: linear-gradient(180deg, #effaf7 0%, #ffffff 42%);
+}
+
+.stop-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.stop-title {
+  font-size: 16px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.dir-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  background: var(--brand-soft);
+  color: var(--brand-dark);
+}
+
+.opposite-badge {
+  background: var(--danger-soft);
+  color: #a71d2a;
+}
+
+.meta-line {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  margin-top: 3px;
+}
+
+/* ETA Pills */
+.eta-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 72px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 700;
+  border: 1.5px solid #cfd8dc;
+  color: #37474f;
+  background: #fff;
+  flex-shrink: 0;
+}
+
+.eta-pill.arriving {
+  border-color: #e53935;
+  color: #d32f2f;
+  background: #fff5f5;
+  animation: pulseEta 1.5s infinite;
+}
+
+.eta-pill.soon {
+  border-color: #0b8f83;
+  color: #0b8f83;
+  background: #effaf8;
+}
+
+.eta-pill.eta {
+  border-color: #90a4ae;
+  color: #263238;
+}
+
+.eta-pill.not_departed,
+.eta-pill.no_stop,
+.eta-pill.last_passed,
+.eta-pill.not_operating,
+.eta-pill.unknown {
+  border-color: #e0e5e7;
+  color: #8a99a0;
+  background: #f8fafa;
+  font-weight: 500;
+}
+
+@keyframes pulseEta {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(229, 57, 53, 0.25); }
+  50% { box-shadow: 0 0 0 4px rgba(229, 57, 53, 0); }
+}
+
+.route-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 0;
+  border-top: 1px solid #eef3f4;
+  cursor: pointer;
+}
+
+.route-num {
+  font-size: 16px;
+  font-weight: 800;
+  color: var(--brand-dark);
+  min-width: 58px;
+}
+
+/* Route Detail Timeline */
+.dir-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  background: rgba(255, 255, 255, 0.16);
+  padding: 4px;
+  border-radius: 12px;
+  margin-top: 10px;
+}
+
+.dir-tab {
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.85);
+  padding: 8px 6px;
+  border-radius: 9px;
+  font-size: 13.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dir-tab.active {
+  background: #fff;
+  color: var(--brand-dark);
+  box-shadow: var(--shadow-sm);
+}
+
+.timeline-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 4px;
+  border-bottom: 1px solid #edf2f4;
+  position: relative;
+}
+
+.timeline-item.is-nearest {
+  background: #edf9f6;
+  border-radius: 12px;
+  padding: 10px 8px;
+  border-bottom: none;
+  margin: 4px 0;
+}
+
+.bus-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: #17343f;
+  color: #fff;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 8px;
+  margin-top: 4px;
+}
+
+/* MRT badges */
+.mrt-code-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 36px;
+  padding: 3px 7px;
+  border-radius: 8px;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.system-tabs {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  margin-top: 8px;
+  scrollbar-width: none;
+}
+
+.system-tabs::-webkit-scrollbar { display: none; }
+
+.system-tab {
+  flex-shrink: 0;
+  border: none;
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.system-tab.active {
+  background: #fff;
+  color: var(--brand-dark);
+}
+
+/* Food Cards & Modal */
+.status-banner {
+  border-radius: 12px;
+  padding: 10px 12px;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.status-banner.verified {
+  background: var(--ok-soft);
+  color: #0b6b46;
+  border: 1px solid #b8ead1;
+}
+
+.status-banner.warning {
+  background: var(--warn-soft);
+  color: #925207;
+  border: 1px solid #f7d99c;
+}
+
+.status-banner.closed_risk {
+  background: var(--danger-soft);
+  color: #9b1c28;
+  border: 1px solid #f5b8bf;
+}
+
+.dish-item {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 12px;
+  margin-top: 8px;
+}
+
+.dish-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+}
+
+.price-tag {
+  background: var(--brand-soft);
+  color: var(--brand-dark);
+  padding: 2px 8px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(11, 25, 32, 0.54);
+  z-index: 1200;
+  display: none;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.modal-backdrop.open {
+  display: flex;
+  animation: backdrop-in 0.18s ease-out;
+}
+
+.modal-backdrop.open .modal-sheet {
+  animation: sheet-up 0.26s cubic-bezier(0.2, 0.8, 0.25, 1);
+}
+
+@keyframes backdrop-in {
+  from { background: rgba(11, 25, 32, 0); }
+}
+
+@keyframes sheet-up {
+  from { transform: translateY(40px); opacity: 0.4; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .modal-backdrop.open,
+  .modal-backdrop.open .modal-sheet {
+    animation: none;
+  }
+}
+
+.modal-sheet {
+  width: 100%;
+  max-width: 560px;
+  max-height: 90dvh;
+  background: var(--surface);
+  border-top-left-radius: 22px;
+  border-top-right-radius: 22px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: 0 -10px 36px rgba(0, 0, 0, 0.25);
+}
+
+.modal-head {
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.modal-body {
+  padding: 14px 16px 26px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* Bottom Navigation */
+.bottom-nav {
+  height: calc(var(--nav-h) + env(safe-area-inset-bottom));
+  padding-bottom: env(safe-area-inset-bottom);
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  flex-shrink: 0;
+  z-index: 900;
+}
+
+.nav-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.nav-btn .nav-ico {
+  font-size: 19px;
+  line-height: 1;
+}
+
+.nav-btn.active {
+  color: var(--brand);
+}
+
+.empty-state {
+  text-align: center;
+  padding: 28px 16px;
+  color: var(--text-muted);
+  font-size: 14px;
+}
+
+.toast {
+  position: fixed;
+  bottom: calc(var(--nav-h) + 18px);
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(18, 36, 44, 0.94);
+  color: #fff;
+  padding: 9px 16px;
+  border-radius: 999px;
+  font-size: 13px;
+  z-index: 1500;
+  display: none;
+  max-width: 90%;
+  text-align: center;
+}
+
+.toast.show {
+  display: block;
+}
+
+.skeleton {
+  background: linear-gradient(90deg, #eef3f5 25%, #f7fafb 50%, #eef3f5 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.2s infinite;
+  border-radius: 12px;
+  height: 70px;
+}
+
+@keyframes shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+/* Bus Sequence Number & Real-time Vehicle + Crowd Badge */
+.seq-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 7px;
+  background: #8c969c;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.timeline-item.is-nearest .seq-badge {
+  background: var(--brand);
+}
+
+.bus-vehicle-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: #2c6a98;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 4px 9px;
+  border-radius: 9px;
+  margin-top: 5px;
+  margin-right: 5px;
+  box-shadow: 0 2px 6px rgba(24, 70, 107, 0.18);
+}
+
+.crowd-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.crowd-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 1.5px;
+}
+
+.crowd-dot {
+  width: 6px;
+  height: 10px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.3);
+}
+
+.crowd-comfortable .crowd-dot.on { background: #4ade80; }
+.crowd-normal .crowd-dot.on { background: #fbbf24; }
+.crowd-crowded .crowd-dot.on { background: #f87171; }
+
+.crowd-text-comfortable { color: #86efac; }
+.crowd-text-normal { color: #fde68a; }
+.crowd-text-crowded { color: #fca5a5; }
+
+/* Segmented Mode Switch in Bus Header */
+.mode-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+  background: rgba(255, 255, 255, 0.16);
+  padding: 4px;
+  border-radius: 12px;
+  margin-top: 9px;
+}
+
+.mode-btn {
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.88);
+  padding: 7px 8px;
+  border-radius: 9px;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.mode-btn.active {
+  background: #fff;
+  color: var(--brand-dark);
+  box-shadow: var(--shadow-sm);
+}
+
+/* Direct Point-to-Point Planner */
+.trip-planner {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px;
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.suggest-wrap {
+  position: relative;
+}
+
+.suggest-list {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 4px);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow-md);
+  max-height: 220px;
+  overflow-y: auto;
+  z-index: 650;
+  display: none;
+}
+
+.suggest-list.open {
+  display: block;
+}
+
+.suggest-item {
+  padding: 9px 12px;
+  border-bottom: 1px solid #f0f4f5;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.suggest-item:last-child {
+  border-bottom: none;
+}
+
+.suggest-item:hover {
+  background: var(--brand-soft);
+}
+
+.pole-direct-card {
+  background: var(--surface);
+  border: 1.5px solid #bfe3dc;
+  border-radius: var(--radius);
+  overflow: hidden;
+  box-shadow: var(--shadow-sm);
+  margin-bottom: 10px;
+}
+
+.pole-direct-head {
+  background: linear-gradient(135deg, #effaf7 0%, #f7fbfc 100%);
+  padding: 11px 13px;
+  border-bottom: 1px solid #dfefec;
+}
+
+.pole-direct-body {
+  padding: 2px 13px 10px;
+}
+
+.eta-pill.not_departed {
+  border-color: #f0ad4e;
+  color: #b56607;
+  background: #fff8eb;
+  font-weight: 600;
+}
+
+/* Food: dining-scenario mode chips */
+.food-mode-row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+
+.food-mode-chip {
+  border: 1.5px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 12px;
+  padding: 9px 4px;
+  font-size: 14px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.food-mode-chip.active {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+  color: var(--brand-dark);
+}
+
+.food-mode-hint {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  margin-top: 6px;
+}
+
+/* Location status + 🏠/🏢 shortcuts */
+.loc-status {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  margin: 4px 2px 0;
+}
+
+.loc-status:empty {
+  display: none;
+}
+
+.loc-status.is-warn {
+  color: #925207;
+  background: var(--warn-soft);
+  border-radius: 8px;
+  padding: 5px 8px;
+  margin: 6px 0;
+}
+
+.place-shortcuts {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.place-chip-wrap {
+  display: inline-flex;
+  align-items: stretch;
+}
+
+.place-chip {
+  border: 1.5px solid var(--brand);
+  background: var(--brand-soft);
+  color: var(--brand-dark);
+  font-weight: 800;
+  font-size: 14px;
+  border-radius: 12px;
+  padding: 8px 14px;
+  cursor: pointer;
+}
+
+.place-chip-wrap .place-chip {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.place-chip.is-unset {
+  border-style: dashed;
+  background: var(--surface);
+  color: var(--text-muted);
+  font-weight: 700;
+}
+
+.place-chip-edit {
+  border: 1.5px solid var(--brand);
+  border-left: none;
+  background: var(--surface);
+  color: var(--text-muted);
+  border-radius: 0 12px 12px 0;
+  padding: 0 10px;
+  cursor: pointer;
+}
+
+/* Settings: free-quota meters */
+.usage-row {
+  margin: 8px 0;
+}
+
+.usage-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.usage-bar {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  margin-top: 4px;
+}
+
+.usage-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--ok);
+}
+
+.usage-bar.is-high > span {
+  background: var(--warn);
+}
+
+.usage-bar.is-full > span {
+  background: var(--danger);
+}
+
+/* Food: new-shop discovery */
+.food-new-shops-bar {
+  width: 100%;
+  margin-top: 8px;
+  padding: 9px 12px;
+  border: 1px solid #bfe3dc;
+  border-radius: 12px;
+  background: var(--brand-soft);
+  color: var(--brand-dark);
+  font-size: 13.5px;
+  font-weight: 700;
+  text-align: left;
+  cursor: pointer;
+}
+
+.dish-recency {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.dish-recency.is-stale {
+  color: #925207;
+  font-weight: 700;
+}
+
+.dish-item.is-stale {
+  opacity: 0.75;
+}
+
+.complaints-card {
+  padding: 11px 12px;
+}
+
+.complaint-item {
+  border-top: 1px solid var(--border);
+  padding: 7px 0;
+}
+
+.complaint-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 13.5px;
+}
+
+.complaint-badge {
+  font-size: 11.5px;
+  font-weight: 700;
+  border-radius: 999px;
+  padding: 1px 7px;
+}
+
+.complaint-badge.is-recent {
+  background: var(--danger-soft);
+  color: #9b1c28;
+}
+
+.complaint-badge.is-old {
+  background: var(--ok-soft);
+  color: #0b6b46;
+}
+
+.food-filter-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 13px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.food-hide-extra {
+  width: 100%;
+  margin-top: 6px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 7px 10px;
+  font-size: 13px;
+  box-sizing: border-box;
+}
+
+.food-filter-toggle input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--brand);
+}
+
+.plan-xfer-food {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--text-muted);
+  padding-top: 4px;
+  border-top: 1px dashed var(--border);
+}
+
+.food-new-shops-bar.is-personal {
+  margin-top: 6px;
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.fav-star {
+  color: #e0a100;
+  font-size: 16px;
+}
+
+.new-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--danger);
+  color: #fff;
+  font-size: 11.5px;
+  font-weight: 800;
+}
+
+.nav-btn {
+  position: relative;
+}
+
+.nav-dot {
+  position: absolute;
+  top: 6px;
+  right: calc(50% - 18px);
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--danger);
+  border: 2px solid var(--surface);
+}
+
+.new-shop-section-title {
+  font-weight: 800;
+  margin-bottom: 6px;
+}
+
+.new-shop-area-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+  font-weight: 700;
+}
+
+.new-shop-add {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.new-shop-add input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 6px 10px;
+  font-size: 14px;
+}
+
+/* Food: place cards */
+.food-card {
+  margin-bottom: 10px;
+}
+
+.food-card.is-mismatch {
+  opacity: 0.88;
+}
+
+.food-card-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.food-card-name {
+  font-weight: 800;
+  font-size: 15.5px;
+}
+
+.open-badge {
+  font-size: 12px;
+  font-weight: 700;
+  border-radius: 999px;
+  padding: 2px 8px;
+  background: #eef2f4;
+  color: var(--text-muted);
+}
+
+.open-badge.is-open {
+  background: var(--ok-soft);
+  color: #0b6b46;
+}
+
+.open-badge.is-closing {
+  background: var(--warn-soft);
+  color: #925207;
+}
+
+.open-badge.is-closed {
+  background: #eef2f4;
+  color: var(--text-muted);
+}
+
+.food-facts {
+  margin-top: 5px;
+  font-size: 13.5px;
+  color: var(--text);
+}
+
+.food-dot {
+  color: var(--text-muted);
+}
+
+.food-fact {
+  white-space: nowrap;
+}
+
+.food-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.food-tag {
+  font-size: 12px;
+  font-weight: 700;
+  border-radius: 8px;
+  padding: 2px 7px;
+  background: var(--brand-soft);
+  color: var(--brand-dark);
+}
+
+.food-tag.is-reason {
+  background: var(--warn-soft);
+  color: #925207;
+}
+
+.food-dishes {
+  margin-top: 6px;
+  font-size: 13px;
+  color: var(--text);
+  line-height: 1.5;
+}
+
+.food-complaint {
+  margin-top: 4px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.food-dishes .dish-price {
+  color: var(--brand-dark);
+  font-weight: 700;
+  font-size: 12px;
+}
+
+.closure-warning {
+  margin-top: 6px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #925207;
+  background: var(--warn-soft);
+  border-radius: 8px;
+  padding: 5px 8px;
+}
+
+.closure-warning.is-closed {
+  color: #9b1c28;
+  background: var(--danger-soft);
+}
+
+.closure-evidence {
+  border: 1px solid #f7d99c;
+  background: var(--warn-soft);
+  color: #7a4405;
+  border-radius: 12px;
+  padding: 10px 12px;
+  font-size: 13px;
+}
+
+.closure-evidence.is-closed {
+  border-color: #f5b8bf;
+  background: var(--danger-soft);
+  color: #7a1520;
+}
+
+.closure-evidence.is-superseded {
+  border-color: var(--border);
+  background: var(--surface-2);
+  color: var(--text-muted);
+}
+
+.closure-evidence-title {
+  font-weight: 800;
+  margin-bottom: 4px;
+}
+
+.closure-evidence-item {
+  padding: 4px 0;
+  border-top: 1px solid rgba(0, 0, 0, 0.06);
+}
+
+.closure-evidence-when {
+  font-weight: 700;
+  margin-right: 4px;
+}
+
+.closure-evidence-note {
+  margin-top: 4px;
+  font-size: 11.5px;
+  opacity: 0.8;
+}
+
+.food-card-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+  flex-wrap: wrap;
+}
+
+.food-others-toggle {
+  width: 100%;
+  margin: 4px 0 10px;
+  padding: 10px;
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+  background: var(--surface-2);
+  color: var(--brand-dark);
+  font-weight: 700;
+  font-size: 13.5px;
+  cursor: pointer;
+}
+
+.food-others {
+  display: none;
+}
+
+.food-others.is-open {
+  display: block;
+}
+
+/* Food search: loading / empty / error notices */
+.food-loading {
+  font-size: 13px;
+  color: var(--text-muted);
+  margin-bottom: 8px;
+}
+
+.food-source-note {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  margin: 2px 2px 8px;
+}
+
+.food-notice {
+  border-radius: 12px;
+  padding: 14px;
+  text-align: center;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.food-notice.error {
+  background: var(--danger-soft);
+  border-color: #f5b8bf;
+  color: #9b1c28;
+}
+
+.food-notice-title {
+  font-weight: 800;
+  font-size: 15px;
+}
+
+.food-notice-detail {
+  font-size: 13px;
+  margin-top: 4px;
+  color: inherit;
+  opacity: 0.85;
+}
+
+.food-notice-actions {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+
+/* Multi-modal Plan Cards */
+.plan-card {
+  background: var(--surface);
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  box-shadow: var(--shadow-sm);
+  margin-bottom: 12px;
+}
+
+.plan-card.is-best {
+  border-color: var(--brand);
+  box-shadow: var(--shadow-md);
+}
+
+.plan-card-head {
+  padding: 12px 14px;
+  background: linear-gradient(135deg, #f3fbf9 0%, #ffffff 100%);
+  border-bottom: 1px solid #e6f1ef;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.plan-eta-box {
+  text-align: right;
+  flex-shrink: 0;
+}
+
+.plan-total-min {
+  font-size: 20px;
+  font-weight: 800;
+  color: var(--brand-dark);
+  line-height: 1.1;
+}
+
+.plan-arrive-at {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ok);
+  margin-top: 2px;
+}
+
+.plan-legs {
+  padding: 10px 14px 12px;
+  display: none;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* Collapsible plan cards: header is the toggle, body only shows when open */
+.plan-card.is-open .plan-legs {
+  display: flex;
+}
+
+.plan-card-head.js-plan-toggle {
+  cursor: pointer;
+  user-select: none;
+}
+
+.plan-card:not(.is-open) .plan-card-head {
+  border-bottom: none;
+}
+
+.plan-card-head:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: -2px;
+}
+
+.plan-head-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.plan-head-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 15.5px;
+}
+
+.plan-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+  font-size: 13.5px;
+  font-weight: 700;
+}
+
+.plan-strip .mrt-code-badge {
+  min-width: 28px;
+  padding: 1px 6px;
+  font-size: 12px;
+}
+
+.strip-walk {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.strip-bus {
+  color: var(--brand-dark);
+}
+
+.strip-sep {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.plan-chevron {
+  margin-top: 4px;
+  color: var(--text-muted);
+  font-size: 13px;
+  transition: transform 0.15s ease;
+}
+
+.plan-card.is-open .plan-chevron {
+  transform: rotate(180deg);
+}
+
+.plan-summary-line {
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.plan-results-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  font-size: 13.5px;
+  color: var(--text-muted);
+}
+
+.plan-results-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.plan-route-list .route-extra {
+  display: none;
+}
+
+.plan-route-list.show-all .route-extra {
+  display: flex;
+}
+
+.plan-more-routes {
+  width: 100%;
+  margin: 4px 0 6px;
+  padding: 8px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--brand-dark);
+  font-weight: 700;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.plan-best-route-tag {
+  font-size: 11.5px;
+  font-weight: 800;
+  color: #fff;
+  background: var(--ok);
+  border-radius: 999px;
+  padding: 1px 7px;
+}
+
+.plan-leg-walk {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-muted);
+  background: var(--surface-2);
+  padding: 7px 10px;
+  border-radius: 10px;
+}
+
+.plan-leg-mrt {
+  border: 1px solid #d7e7ea;
+  border-radius: 12px;
+  padding: 10px 12px;
+  background: #f9fcfd;
+}
+
+.plan-leg-bus {
+  border: 1px solid #cde8e2;
+  border-radius: 12px;
+  padding: 10px 12px 4px;
+  background: #ffffff;
+}
+
+.mrt-seg-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  font-size: 13.5px;
+}
+
+/* Floating Active Boarding / Alighting Alert Bar */
+.active-alert-bar {
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px;
+  background: #102a32;
+  color: #fff;
+  border-top: 2px solid var(--brand);
+  z-index: 620;
+}
+
+.alert-bar-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.alert-bar-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12.5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.alert-bar-text strong {
+  color: #6ee7b7;
+  font-size: 13px;
+}
+
+.alert-bar-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+
+/* ===== 美食頁：可收合的篩選條件 ===== */
+.food-filters {
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-2);
+}
+
+.food-filters > summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  font-size: 13px;
+  min-height: 40px;
+}
+
+.food-filters > summary::-webkit-details-marker {
+  display: none;
+}
+
+.food-filters > summary::after {
+  content: "▾";
+  margin-left: auto;
+  color: var(--text-muted);
+  transition: transform 0.18s;
+}
+
+.food-filters[open] > summary::after {
+  transform: rotate(180deg);
+}
+
+.food-filters-title {
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.food-filters-summary {
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.food-filters-body {
+  padding: 0 10px 10px;
+}
+
+/* 倒數秒數、步行分鐘更新時不左右跳動 */
+.eta-pill,
+.bus-vehicle-pill,
+.food-facts,
+.food-fact,
+.open-badge,
+.usage-head {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ===== 深色模式（data-theme 由 index.html / js/theme.js 設定）===== */
+/* "Scan more shops" under the food list */
+.food-scan-more {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  width: 100%;
+  margin-top: 12px;
+}
+.food-scan-cost {
+  font-size: 0.75rem;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+.food-scan-done {
+  margin-top: 12px;
+  text-align: center;
+}
+
+/* Food list: count + sort bar, compact cards */
+.food-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 4px 0 10px;
+}
+.food-toolbar-count {
+  font-size: 14px;
+  color: var(--text);
+}
+.food-toolbar-sub {
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+.food-sort {
+  display: inline-flex;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px;
+}
+.food-sort-chip {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 700;
+  padding: 6px 11px;
+  border-radius: 999px;
+  cursor: pointer;
+  min-height: 32px;
+}
+.food-sort-chip.active {
+  background: var(--brand);
+  color: #fff;
+}
+.food-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.food-card-head .food-card-title {
+  flex: 1;
+  min-width: 0;
+}
+.food-card-icons {
+  display: flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.food-icon-btn {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.food-icon-btn.is-on {
+  background: var(--warn-soft);
+  border-color: transparent;
+  color: #b7791f;
+}
+.food-card-type {
+  margin-top: 2px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.food-fact-sub {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.food-card-actions .food-act-main {
+  flex: 1;
+}
+.food-others-toggle {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+.food-others-why {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+/* Touch & density pass: thumb-sized targets, more results on screen */
+.chip {
+  min-height: 40px;
+}
+.btn-sm {
+  min-height: 38px;
+}
+.crowd-pill {
+  font-size: 12px;
+}
+.food-mode-hint {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.food-quick-grid {
+  margin-top: 6px;
+}
+.food-quick-grid .food-new-shops-bar {
+  margin-top: 0;
+  padding: 8px 10px;
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#view-food .top-header {
+  padding-bottom: 10px;
+}
+
+/* Route planner: buses that leave before you reach the stop; readable MRT strip */
+.route-row.is-missed {
+  opacity: 0.6;
+}
+.dir-badge.is-missed {
+  background: var(--surface-2);
+  color: var(--text-muted);
+  border: 1px dashed var(--border);
+}
+.strip-mrt-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.strip-mrt {
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+/* Place picker (設定家／公司, new-shop areas): sits above other sheets */
+.modal-backdrop.place-picker {
+  z-index: 1300;
+}
+.place-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.place-picker-list:empty {
+  display: none;
+}
+.place-picker-row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  min-height: 48px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.place-picker-row:active {
+  background: var(--brand-soft);
+}
+.place-picker-name {
+  font-weight: 700;
+  font-size: 14.5px;
+}
+.place-picker-sub {
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+.new-shop-add-btn {
+  width: 100%;
+  margin-top: 8px;
+  min-height: 44px;
+}
+
+/* Settings: host URLs and PIN folded away */
+.settings-advanced { margin-top: 4px; }
+.settings-advanced > summary { cursor: pointer; list-style: none; padding: 12px 4px; font-weight: 700; color: var(--text-muted); }
+.settings-advanced > summary::-webkit-details-marker { display: none; }
+.settings-advanced > summary::after { content: " ▾"; }
+.settings-advanced[open] > summary::after { content: " ▴"; }
+
+/* Folded route / pole lists ("另 N 條今日已收班") */
+.routes-fold { margin-top: 6px; }
+.routes-fold > summary { cursor: pointer; list-style: none; padding: 8px 4px; font-size: 13px; font-weight: 700; color: var(--brand); }
+.routes-fold > summary::-webkit-details-marker { display: none; }
+.routes-fold > summary::after { content: " ▾"; }
+.routes-fold[open] > summary::after { content: " ▴"; }
+.routes-fold.is-closed > summary { color: var(--text-muted); }
+
+/* MRT arrivals grouped by line and direction */
+.mrt-line-group { border-top: 1px solid var(--border); padding: 4px 0; }
+.mrt-line-group:first-child { border-top: none; }
+.mrt-dir-row { display: flex; align-items: center; gap: 10px; padding: 7px 0; }
+.mrt-dir-main { min-width: 0; flex: 1; }
+.mrt-dir-label { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mrt-dir-etas { display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; flex-shrink: 0; max-width: 52%; }
+.eta-outlier-note { color: var(--warn-text); margin-top: 2px; }
+
+.usage-head.is-warn {
+  color: var(--warn-text);
+  font-weight: 600;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --brand: #2bb5a6;
+  --brand-dark: #4cc6b8;
+  --brand-grad: linear-gradient(135deg, #0b6f67 0%, #0c4f66 100%);
+  --brand-soft: #123532;
+  --bg: #0f171b;
+  --surface: #172228;
+  --surface-2: #1c2a31;
+  --border: #2a3a42;
+  --text: #e3ebee;
+  --text-muted: #94a7af;
+  --danger: #f0606d;
+  --danger-soft: #3a1c22;
+  --warn: #f0a63a;
+  --warn-soft: #3a2b13;
+  --ok: #34c08a;
+  --ok-soft: #12312a;
+  --ok-text: #6fd9a8;
+  --warn-text: #f3bd66;
+  --danger-text: #f59aa3;
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.5);
+}
+
+:root[data-theme="dark"] body {
+  background: #0a1114;
+}
+
+:root[data-theme="dark"] .app-shell {
+  box-shadow: none;
+}
+
+/* 地圖圖磚調暗、反相（站牌標記不受影響） */
+:root[data-theme="dark"] .leaflet-tile-pane {
+  filter: invert(1) hue-rotate(180deg) brightness(0.92) contrast(0.88) saturate(0.8);
+}
+
+:root[data-theme="dark"] .leaflet-container {
+  background: #1b252a;
+}
+
+:root[data-theme="dark"] .leaflet-control-zoom a,
+:root[data-theme="dark"] .leaflet-control-attribution {
+  background: var(--surface);
+  color: var(--text-muted);
+  border-color: var(--border);
+}
+
+/* 原本寫死的淺色背景 */
+:root[data-theme="dark"] .eta-pill,
+:root[data-theme="dark"] .dir-tab.active,
+:root[data-theme="dark"] .system-tab.active,
+:root[data-theme="dark"] .mode-btn.active,
+:root[data-theme="dark"] .plan-leg-bus {
+  background: var(--surface);
+}
+
+:root[data-theme="dark"] .card-guide,
+:root[data-theme="dark"] .pole-direct-head,
+:root[data-theme="dark"] .plan-card-head,
+:root[data-theme="dark"] .timeline-item.is-nearest,
+:root[data-theme="dark"] .eta-pill.soon {
+  background: var(--brand-soft);
+}
+
+:root[data-theme="dark"] .eta-pill.unknown,
+:root[data-theme="dark"] .open-badge,
+:root[data-theme="dark"] .open-badge.is-closed,
+:root[data-theme="dark"] .plan-leg-mrt {
+  background: var(--surface-2);
+}
+
+:root[data-theme="dark"] .eta-pill.arriving { background: var(--danger-soft); }
+:root[data-theme="dark"] .eta-pill.not_departed { background: var(--warn-soft); }
+:root[data-theme="dark"] .sheet-pill { background: #3a4a52; }
+
+:root[data-theme="dark"] .skeleton {
+  background: linear-gradient(90deg, #1c2a31 25%, #24343c 50%, #1c2a31 75%);
+  background-size: 200% 100%;
+}
+
+/* 原本寫死的淺色框線 */
+:root[data-theme="dark"] .btn-outline,
+:root[data-theme="dark"] .eta-pill,
+:root[data-theme="dark"] .eta-pill.eta,
+:root[data-theme="dark"] .eta-pill.unknown,
+:root[data-theme="dark"] .route-row,
+:root[data-theme="dark"] .timeline-item,
+:root[data-theme="dark"] .suggest-item,
+:root[data-theme="dark"] .pole-direct-card,
+:root[data-theme="dark"] .pole-direct-head,
+:root[data-theme="dark"] .food-new-shops-bar,
+:root[data-theme="dark"] .plan-card-head,
+:root[data-theme="dark"] .plan-leg-mrt,
+:root[data-theme="dark"] .plan-leg-bus,
+:root[data-theme="dark"] .closure-evidence-item {
+  border-color: var(--border);
+}
+
+/* 原本寫死的深色文字 */
+:root[data-theme="dark"] .eta-pill,
+:root[data-theme="dark"] .eta-pill.eta {
+  color: var(--text);
+}
+
+:root[data-theme="dark"] .eta-pill.unknown {
+  color: var(--text-muted);
+}
+
+:root[data-theme="dark"] .eta-pill.soon {
+  color: var(--brand-dark);
+  border-color: var(--brand);
+}
+
+:root[data-theme="dark"] .status-banner.verified,
+:root[data-theme="dark"] .complaint-badge.is-old,
+:root[data-theme="dark"] .open-badge.is-open {
+  color: var(--ok-text);
+}
+
+:root[data-theme="dark"] .btn-warn,
+:root[data-theme="dark"] .status-banner.warning,
+:root[data-theme="dark"] .eta-pill.not_departed,
+:root[data-theme="dark"] .loc-status.is-warn,
+:root[data-theme="dark"] .dish-recency.is-stale,
+:root[data-theme="dark"] .open-badge.is-closing,
+:root[data-theme="dark"] .food-tag.is-reason,
+:root[data-theme="dark"] .closure-warning,
+:root[data-theme="dark"] .closure-evidence {
+  color: var(--warn-text);
+}
+
+:root[data-theme="dark"] .opposite-badge,
+:root[data-theme="dark"] .eta-pill.arriving,
+:root[data-theme="dark"] .status-banner.closed_risk,
+:root[data-theme="dark"] .complaint-badge.is-recent,
+:root[data-theme="dark"] .closure-warning.is-closed,
+:root[data-theme="dark"] .closure-evidence.is-closed,
+:root[data-theme="dark"] .food-notice.error {
+  color: var(--danger-text);
+}
+
+:root[data-theme="dark"] .status-banner.verified { border-color: #1f5a44; }
+:root[data-theme="dark"] .status-banner.warning,
+:root[data-theme="dark"] .closure-evidence,
+:root[data-theme="dark"] .eta-pill.not_departed { border-color: #6b4f1d; }
+:root[data-theme="dark"] .status-banner.closed_risk,
+:root[data-theme="dark"] .closure-evidence.is-closed,
+:root[data-theme="dark"] .food-notice.error,
+:root[data-theme="dark"] .eta-pill.arriving { border-color: #6e2a33; }
+
+:root[data-theme="dark"] input,
+:root[data-theme="dark"] textarea,
+:root[data-theme="dark"] select {
+  color: var(--text);
+}
+
+
+/* ===== v17 UI & Layout Upgrades ===== */
+.bottom-nav {
+  background: var(--surface);
+  box-shadow: 0 -2px 10px rgba(13, 45, 58, 0.06);
+  height: auto;
+  min-height: calc(var(--nav-h) + env(safe-area-inset-bottom));
+  padding: 6px 0 calc(6px + env(safe-area-inset-bottom));
+}
+
+:root[data-theme="dark"] .bottom-nav {
+  background: var(--surface);
+  box-shadow: 0 -2px 12px rgba(0, 0, 0, 0.35);
+}
+
+.nav-ico-wrap {
+  width: 44px;
+  height: 28px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.18s ease, transform 0.15s ease;
+}
+
+.nav-svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.nav-btn.active .nav-ico-wrap {
+  background: var(--brand-soft);
+  transform: translateY(-1px);
+}
+
+.food-quick-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.food-quick-grid .food-new-shops-bar {
+  margin-top: 0;
+  width: 100%;
+  justify-content: center;
+  text-align: center;
+  padding: 8px 8px;
+  font-size: 12.5px;
+}
+
+.planner-endpoints {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.planner-endpoints-inputs {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.swap-fab {
+  width: 38px;
+  height: 38px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--brand-dark);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: var(--shadow-sm);
+  transition: transform 0.15s ease, background 0.15s ease;
+}
+
+.swap-fab:active {
+  transform: rotate(180deg) scale(0.95);
+}
+
+.map-sheet.collapsed {
+  height: 52px;
+}
+
+.map-sheet.collapsed .sheet-body {
+  display: none;
+  overflow: hidden;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+.map-sheet.expanded {
+  height: 72%;
+}
+
+.sheet-chev {
+  font-size: 14px;
+  color: var(--text-muted);
+  transition: transform 0.2s ease;
+  display: inline-block;
+}
+
+.map-sheet.expanded .sheet-chev {
+  transform: rotate(180deg);
+}
+
+.food-personal-note {
+  margin-top: 6px;
+  padding: 6px 9px;
+  border-radius: 9px;
+  font-size: 12.5px;
+  background: var(--brand-soft);
+  color: var(--brand-dark);
+  border: 1px solid var(--border);
+  line-height: 1.4;
+}
+
+.food-personal-note.is-avoid {
+  background: var(--danger-soft);
+  color: var(--danger-text);
+  border-color: rgba(220, 53, 69, 0.35);
+}
+
+.note-editor-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.note-editor-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.note-avoid-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--danger-text, var(--danger));
+  cursor: pointer;
+}
+
+.backup-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+@media (min-width: 960px) {
+  .app-shell {
+    position: fixed;
+    inset: 0;
+    max-width: 1100px;
+    margin: 0 auto;
+  }
+
+  .view:not(.view-map) .section-pad {
+    max-width: 720px;
+    width: 100%;
+    margin: 0 auto;
+  }
+
+  .view-map.active {
+    flex-direction: row-reverse;
+  }
+
+  .view-map.active .map-stage {
+    flex: 1;
+    height: 100%;
+    min-height: 0;
+  }
+
+  .view-map.active .map-sheet,
+  .view-map.active .map-sheet.expanded,
+  .view-map.active .map-sheet.collapsed {
+    width: 390px;
+    height: 100% !important;
+    border-radius: 0;
+    border-right: 1px solid var(--border);
+    box-shadow: none;
+  }
+
+  .view-map.active .map-sheet .sheet-body,
+  .view-map.active .map-sheet.collapsed .sheet-body {
+    display: block;
+    overflow-y: auto;
+    padding: 10px 14px 16px;
+  }
+
+  .view-map.active .sheet-pill,
+  .view-map.active .sheet-chev {
+    display: none;
+  }
+}
+
+/* Food list in dark mode */
+:root[data-theme="dark"] .food-icon-btn.is-on {
+  color: #f6c453;
+}
+
+/* ===== v21 UX Polish: inputs, timeline, mobile planner, tablet width ===== */
+#direct-from-input::-webkit-search-cancel-button,
+#direct-to-input::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
+}
+
+.timeline-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+}
+
+.timeline-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.timeline-stop-name {
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.timeline-actions {
+  display: flex;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 480px) {
+  .timeline-item {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+
+  .timeline-actions {
+    justify-content: flex-end;
+    padding-left: 82px;
+  }
+
+  .timeline-actions .btn-sm {
+    min-height: 34px;
+    padding: 5px 10px;
+  }
+}
+
+@media (max-width: 639px) {
+  #bus-direct-pane.section-pad {
+    padding: 10px 12px;
+    gap: 8px;
+  }
+
+  .trip-planner {
+    padding: 10px 11px;
+    gap: 7px;
+  }
+
+  .planner-endpoints-inputs {
+    gap: 6px;
+  }
+
+  .trip-planner .search-box {
+    padding: 6px 10px;
+  }
+}
+
+@media (min-width: 640px) and (max-width: 959px) {
+  .app-shell {
+    max-width: 760px;
+  }
+}
