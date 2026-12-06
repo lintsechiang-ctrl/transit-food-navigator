@@ -25,7 +25,7 @@ if os.getenv("TESTING") != "1":
 
 def _default_cache_dir() -> Path:
     """Local cache (incl. free-quota counters) lives OUTSIDE the project folder, so
-    unzipping a new version into a fresh folder doesn't reset this month's usage."""
+    re-cloning or moving the project folder doesn't reset this month's usage."""
     if os.getenv("TWTF_DATA_DIR"):
         return Path(os.getenv("TWTF_DATA_DIR", "")).expanduser() / "cache"
     if os.getenv("TESTING") == "1":
@@ -58,7 +58,7 @@ GEMINI_FALLBACK_MODEL: str = (
 )
 GEMINI_USE_SEARCH: bool = _env_bool("GEMINI_USE_SEARCH", False)
 # Free web-search APIs that feed blog/food-review snippets to the AI (no card on file: when the
-# free credit runs out they just refuse). Apify is kept in .env but unused: too slow (>60 s).
+# free credit runs out they just refuse).
 EXA_API_KEY: str = os.getenv("EXA_API_KEY", "").strip()
 TAVILY_API_KEY: str = os.getenv("TAVILY_API_KEY", "").strip()
 APP_ACCESS_PIN: str = os.getenv("APP_ACCESS_PIN", "").strip()
@@ -162,7 +162,7 @@ TAVILY_MONTHLY_LIMIT: int = _env_int("TAVILY_MONTHLY_LIMIT", _TAVILY_DEFAULTS[HO
 # error, never charge). These caps are a second safety net in case it doesn't.
 GEMINI_DAILY_LIMIT: int = _env_int("GEMINI_DAILY_LIMIT", _GEMINI_DEFAULTS[HOST_ROLE][0])
 GEMINI_MONTHLY_LIMIT: int = _env_int("GEMINI_MONTHLY_LIMIT", _GEMINI_DEFAULTS[HOST_ROLE][1])
-# The separate mail-digest Apps Script (信件整理通知) shares the same Gemini key. It asks
+# An external program (e.g. an Apps Script) may share the same Gemini key. It asks
 # POST /api/usage/gemini-external before every call, so its usage is counted here too. It has
 # its OWN allowance (both hosts together, on the shared Firestore counter), so it never eats
 # into the food-analysis budget above. The per-host split is only used when Firestore is down.

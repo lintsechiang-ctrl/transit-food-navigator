@@ -148,7 +148,7 @@ def api_health():
                 "billing": billing,
                 "billing_check": reconcile(places, billing),
                 "gemini": gemini_budget.status(),
-                "gemini_mail": gemini_mail_budget.status(),
+                "gemini_mail": gemini_mail_budget.status() if config.EXTERNAL_USAGE_TOKEN else None,
                 "exa": exa_budget.status(),
                 "tavily": tavily_budget.status(),
             },

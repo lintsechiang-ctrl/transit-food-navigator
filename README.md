@@ -17,20 +17,72 @@
 
 ## 目錄
 
+0. [安裝軟體與下載程式](#0-安裝軟體與下載程式)
 1. [先在自己電腦試用](#1-先在自己電腦試用)
 2. [金鑰與設定](#2-金鑰與設定)
 3. [架到雲端（手機隨時能用）](#3-架到雲端手機隨時能用)
 4. [Google 登入與多裝置同步（選用）](#4-google-登入與多裝置同步選用)
 5. [日常維護](#5-日常維護)
 6. [用自己的電腦當主機（進階）](#6-用自己的電腦當主機進階)
-7. [常見問題](#7-常見問題)
-8. [開發](#8-開發)
+7. [檔案與資料放在哪裡](#7-檔案與資料放在哪裡)
+8. [常見問題](#8-常見問題)
+9. [開發](#9-開發)
+
+---
+
+## 0. 安裝軟體與下載程式
+
+以下以 **Windows 10／11** 為例。指令都在 **PowerShell** 裡執行
+（開始選單搜尋「PowerShell」→ 開啟「Windows PowerShell」）。
+
+### 0-1. 需要的軟體
+
+| 軟體 | 什麼時候需要 | 安裝方式 |
+|---|---|---|
+| Python 3.12 以上 | **一定要** | `winget install --id Python.Python.3.12`，或到 [python.org](https://www.python.org/downloads/) 下載安裝檔，安裝第一個畫面**務必勾選「Add python.exe to PATH」** |
+| Git | 用 `git clone` 下載程式時（也可以改用下載 ZIP，不必裝） | `winget install --id Git.Git`，或 [git-scm.com](https://git-scm.com/download/win) |
+| Node.js（LTS 版） | 架到雲端時（部署前端用） | `winget install --id OpenJS.NodeJS.LTS`，或 [nodejs.org](https://nodejs.org/) |
+| Google Cloud SDK | 架到雲端時（部署後端用） | `winget install --id Google.CloudSDK`，或 [官方安裝檔](https://cloud.google.com/sdk/docs/install)（全部用預設選項即可） |
+
+`winget` 是 Windows 內建的安裝工具；若顯示找不到，請到 Microsoft Store 更新「應用程式安裝程式」，或改用表格裡的網站下載。
+
+**裝完軟體後，關掉 PowerShell 再開一個新的**，新的視窗才找得到剛裝的指令。確認是否裝好：
+
+```powershell
+py --version
+node --version
+gcloud.cmd --version
+```
+
+> Windows PowerShell 預設會擋 `.ps1` 腳本，所以本說明一律打 `gcloud.cmd`、`npx.cmd`（不是 `gcloud`、`npx`）。
+
+### 0-2. 下載程式
+
+建議放在**路徑簡單、沒有空格**的資料夾，例如 `C:\transit-food-navigator`（以下都用這個路徑舉例）。
+
+方法 A：用 Git
+
+```powershell
+cd C:\
+git clone https://github.com/lintsechiang-ctrl/transit-food-navigator.git
+cd C:\transit-food-navigator
+```
+
+方法 B：不裝 Git — 在 GitHub 頁面按綠色「Code」→「Download ZIP」，
+把 ZIP 解壓縮到 `C:\`，再把資料夾改名成 `transit-food-navigator`，然後：
+
+```powershell
+cd C:\transit-food-navigator
+```
+
+> 之後所有指令都要**先 `cd` 到這個資料夾**再執行。
+> 也可以在檔案總管打開資料夾，在上方網址列輸入 `powershell` 按 Enter，就會在這個資料夾開啟 PowerShell。
 
 ---
 
 ## 1. 先在自己電腦試用
 
-需要 Windows、[Python 3.12 以上](https://www.python.org/downloads/)。在專案資料夾開 PowerShell：
+在 `C:\transit-food-navigator` 執行：
 
 ```powershell
 py -m venv .venv
@@ -39,14 +91,20 @@ copy .env.example .env
 .\start_local.bat
 ```
 
-瀏覽器打開 http://localhost:8080 。**不填任何金鑰也能用公車、轉乘規劃與 OpenStreetMap 美食**；
-想要更多功能再照下一節申請金鑰。
+- 第 1～2 行：建立這個專案專用的 Python 環境（資料夾 `.venv`）並安裝套件，約 1～3 分鐘。
+- 第 3 行：建立設定檔 `.env`（之後金鑰填在這裡）。
+- 第 4 行：啟動，會自動打開瀏覽器 http://localhost:8080 。要停止就關掉那個黑色視窗。
+
+> 直接點兩下 `start_local.bat` 也可以：第一次會自動建立 `.venv` 並安裝套件。
+
+**不填任何金鑰也能用公車、轉乘規劃與 OpenStreetMap 美食**；想要更多功能再照下一節申請金鑰。
 
 ---
 
 ## 2. 金鑰與設定
 
-金鑰都填在 `.env`（不會進版本控制，**不要給任何人**）。全部都是選填：
+金鑰都填在專案資料夾裡的 `.env`（例如 `C:\transit-food-navigator\.env`；不會進版本控制，**不要給任何人**）。
+用記事本打開：在專案資料夾執行 `notepad .env`，填在 `=` 後面、存檔即可。全部都是選填：
 
 | 設定 | 用途 | 沒填時 | 申請方式 |
 |---|---|---|---|
@@ -74,13 +132,15 @@ copy .env.example .env
 
 ### 3-1. 準備
 
-1. 安裝 [Node.js（LTS）](https://nodejs.org/) 和 [Google Cloud SDK](https://cloud.google.com/sdk/docs/install)。
+1. 確認已裝好 Node.js 和 Google Cloud SDK（見[第 0 節](#0-安裝軟體與下載程式)）。
 2. 到 [Google Cloud Console](https://console.cloud.google.com/) 建立新專案，記下「專案 ID」（例如 `my-transit-123456`）。
 3. 專案要綁定帳單帳戶（Cloud Run 和 Google 地圖 API 是 Google 規定要綁），本程式只用免費額度。
    建議到「帳單 → 預算與快訊」設一個小額預算（例如 NT$30）當提醒。
 4. `.env` 至少填好 `APP_ACCESS_PIN`，其他金鑰照需要填。
 
 ### 3-2. 登入（只要做一次）
+
+在專案資料夾執行，各會開瀏覽器，用你的 Google 帳號登入並按「允許」：
 
 ```powershell
 gcloud.cmd auth login
@@ -160,31 +220,82 @@ App →「設定」→「👤 Google 帳號同步」→「使用 Google 帳戶�
 一般部署沿用雲端現有的金鑰，不會讀取或顯示 `.env`。
 App 的「設定」頁可以看到各項免費額度用了多少。
 
+### 5-1. 帳單對帳（選用）
+
+讓雲端每 6 小時讀一次 Google 帳單，在設定頁對照「程式計數」與「帳單次數」，並顯示本月實際扣款（應該是 0）。
+不做也不影響使用（設定頁會顯示「帳單匯出尚未開啟」）。費用：BigQuery 每次查詢不到 1 MB，免費額度每月 1 TB。
+
+1. 打開 [Google Cloud Console](https://console.cloud.google.com/)，右上角按「啟用 Cloud Shell」，貼上（把 `<專案ID>` 換成你的）：
+
+   ```bash
+   P=<專案ID>
+   gcloud config set project $P
+   gcloud services enable bigquery.googleapis.com
+   bq --location=US mk --dataset $P:billing_export
+   SA="$(gcloud projects describe $P --format='value(projectNumber)')-compute@developer.gserviceaccount.com"
+   gcloud projects add-iam-policy-binding $P --member="serviceAccount:$SA" --role="roles/bigquery.jobUser" --condition=None
+   gcloud projects add-iam-policy-binding $P --member="serviceAccount:$SA" --role="roles/bigquery.dataViewer" --condition=None
+   ```
+
+2. 打開 [帳單](https://console.cloud.google.com/billing) → 點專案用的帳單帳戶 → 左邊「帳單匯出」→「BigQuery 匯出」分頁 →
+   「標準用量費用」按「編輯設定」→ 專案選你的專案、資料集選 `billing_export` →「儲存」。
+   （「詳細用量費用」和「定價」不用開；這只是匯出設定，不會改變帳單方案。）
+3. 等幾個小時到一天，設定頁的「🧾 Google 帳單對帳」就會出現資料。
+
 ---
 
 ## 6. 用自己的電腦當主機（進階）
 
 自己電腦開著時當主力（較快），雲端當備援：
 
-1. `install_autostart.bat`：開機自動啟動，並每 5 分鐘巡檢、當機自動重啟（停止用 `stop_server.bat`，移除用 `uninstall_autostart.bat`）。
-2. 用 [Tailscale Funnel](https://tailscale.com/kb/1223/funnel) 把 8080 埠開成 https 網址。
-3. App「設定 → 進階設定」填入那個網址。
+1. 在專案資料夾執行 `.\install_autostart.bat`：開機自動啟動，並每 5 分鐘巡檢、當機自動重啟。
+   - 會建立開機捷徑（`shell:startup` 資料夾裡的「雙北通背景自動啟動」）和工作排程器任務 `TwTransitFoodWatchdog`。
+   - 停止：`.\stop_server.bat`；完全移除：`.\uninstall_autostart.bat`。
+2. 安裝 Tailscale：`winget install --id Tailscale.Tailscale`，登入後執行
+   `tailscale funnel --bg 8080`，把本機 8080 埠開成一個 https 網址
+   （第一次會要你到 Tailscale 網頁後台開啟 Funnel；說明見 [Tailscale Funnel](https://tailscale.com/kb/1223/funnel)）。
+3. 手機打開 App →「設定 → 進階設定」，填入那個 https 網址，按「儲存測試」。
 4. `.env` 填 `GCP_PROJECT_ID`、`CLOUD_RUN_URL`，額度用完時會自動改用雲端；
    兩台共用額度需要這台電腦執行一次 `gcloud.cmd auth application-default login`。
 
 ---
 
-## 7. 常見問題
+## 7. 檔案與資料放在哪裡
+
+以專案資料夾 `C:\transit-food-navigator` 為例：
+
+| 位置 | 內容 |
+|---|---|
+| `C:\transit-food-navigator\.env` | 你的金鑰與設定（不要分享） |
+| `C:\transit-food-navigator\.venv\` | 專案專用的 Python 環境（刪掉後重跑第 1 節即可重建） |
+| `C:\transit-food-navigator\logs\` | 背景服務紀錄：`watchdog.log`、`server.err.log` |
+| `%LOCALAPPDATA%\tw-transit-food\cache\` | 本機快取與本月額度計數（換新版程式資料夾也會保留；可用 `.env` 的 `TWTF_DATA_DIR` 改位置） |
+| `C:\transit-food-navigator\.firebaserc` | 你的 GCP 專案 ID（`-Setup` 自動建立） |
+| `firebase.json` | 雲端服務名稱與區域（預設 `tw-transit-food`、`us-west1`） |
+| `backend\` | 後端程式（Flask） |
+| `frontend\` | 前端網頁（PWA） |
+| `tools\deploy_cloud.ps1` | `deploy_cloud.bat` 實際執行的部署腳本 |
+| `tests\` | 自動測試 |
+
+雲端部分：後端在 Cloud Run（`https://…run.app`，網址存在 `.env` 的 `CLOUD_RUN_URL`），前端在 `https://<你的專案ID>.web.app`，
+雲端的快取與同步資料在你專案的 Firestore。
+
+---
+
+## 8. 常見問題
 
 - **`deploy_cloud.bat` 停在「還沒登入」**：照畫面提示執行 `gcloud.cmd auth login` 或 `npx.cmd firebase-tools login`。
 - **測試沒過、不部署**：畫面上會列出失敗的測試，修好再部署。
 - **登入出現 `origin_mismatch`**：第 4-1 節第 4 點少加了你正在用的網址。
 - **登入出現「存取遭封鎖」**：該 Gmail 不在「測試使用者」名單。
+- **輸入 `py`、`node` 或 `gcloud.cmd` 顯示找不到**：軟體沒裝好，或裝完沒有重開 PowerShell；Python 安裝時要勾「Add python.exe to PATH」。
+- **`.\.venv\Scripts\python.exe` 找不到**：還沒做第 1 節，或不是在專案資料夾裡執行（先 `cd C:\transit-food-navigator`）。
+- **8080 埠被占用**：`.env` 的 `PORT=` 改成別的數字（例如 8081），網址也跟著改。
 - **美食只有 OpenStreetMap 資料**：沒填 `GOOGLE_PLACES_API_KEY`，或本月免費額度已用完（設定頁可看）。
 
 ---
 
-## 8. 開發
+## 9. 開發
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"

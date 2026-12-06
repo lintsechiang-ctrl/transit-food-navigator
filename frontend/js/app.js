@@ -90,7 +90,7 @@ function placesSkuMetersHtml(places, hostLabel, meter) {
 function billingCheckHtml(billing, check) {
   if (!billing) return "";
   if (billing.status === "not_enabled") {
-    return `<div class="meta-line">🧾 帳單對帳：Google 帳單匯出尚未開啟（照「設定共用計數與帳單對帳」txt 的步驟做一次即可）。</div>`;
+    return `<div class="meta-line">🧾 帳單對帳（選用）：Google 帳單匯出尚未開啟（步驟見 GitHub README「帳單對帳」一節）。</div>`;
   }
   if (billing.status === "waiting") {
     return `<div class="meta-line">🧾 帳單對帳：帳單匯出已開啟，正在等 Google 匯入第一批資料（通常幾小時到一天）。</div>`;
@@ -122,20 +122,20 @@ function billingCheckHtml(billing, check) {
         ${unexpected}
         ${rows}
         <div class="meta-line">帳單通常比實際慢幾小時到一天，所以「計數」比「帳單」多是正常的；帳單明顯比計數多（⚠️）代表有查詢算錯項目。</div>
-        ${flagged ? `<div class="loc-status is-warn">⚠️ 有項目的帳單次數比計數器多，請告訴 Claude 檢查是哪個功能算錯項目。</div>` : ""}
+        ${flagged ? `<div class="loc-status is-warn">⚠️ 有項目的帳單次數比計數器多，可能有功能算錯計費項目，請到 GitHub 回報問題（issue）。</div>` : ""}
       </details>`;
 }
 
 /** Gemini calls of the mail-digest Apps Script (same key, own allowance) and the total. */
 function geminiMailHtml(food, mail, meter) {
   if (!mail || (!mail.used_month && !mail.used_today)) {
-    return mail ? `<div class="meta-line">✉️ AI 信件整理：本月還沒有回報（信件整理設定好之後會出現在這裡）。</div>` : "";
+    return mail ? `<div class="meta-line">✉️ 外部程式（共用 Gemini 金鑰）：本月還沒有回報。</div>` : "";
   }
   const shared = mail.mode === "shared" ? "兩台合計" : "這台";
   const foodToday = food?.used_today ?? 0;
   return `
-      ${meter(`AI 信件整理（${shared}）`, mail)}
-      <div class="meta-line">同一把 Gemini 金鑰今天：美食（這台）${foodToday} 次＋信件整理（${shared}）${mail.used_today} 次＝${foodToday + mail.used_today} 次（兩者各有自己的上限）。</div>`;
+      ${meter(`外部程式（${shared}）`, mail)}
+      <div class="meta-line">同一把 Gemini 金鑰今天：美食（這台）${foodToday} 次＋外部程式（${shared}）${mail.used_today} 次＝${foodToday + mail.used_today} 次（兩者各有自己的上限）。</div>`;
 }
 
 /** Free-quota meters: how much of today's / this month's safe budget is used. */
@@ -180,9 +180,9 @@ function usageCardHtml(usage) {
     ? (() => {
         const t = new Date(g.as_of * 1000).toLocaleTimeString("zh-TW", { hour: "2-digit", minute: "2-digit" });
         // Without the per-method split, compare against the smallest method cap (safe side)
-        const capM = methods ? Math.min(...Object.values(methods).map((c) => c.monthly_limit)) : usage.places.total_monthly_limit || 850;
+        const capM = methods ? Math.min(...Object.values(methods).map((c) => c.monthly_limit)) : usage.places.total_monthly_limit;
         const capD = methods ? Math.min(...Object.values(methods).map((c) => c.daily_limit)) : usage.places.total_daily_limit;
-        const pct = Math.min(100, Math.round((g.month / capM) * 100));
+        const pct = capM ? Math.min(100, Math.round((g.month / capM) * 100)) : 0;
         return `
         <div class="usage-row">
           <div class="usage-head"><span>✅ Google 官方統計（兩台合計${methods ? "，雲端更新後會分項顯示" : ""}）</span><span>今天 ${g.today}/${capD}・本月 ${g.month}/${capM}</span></div>
@@ -279,7 +279,7 @@ function accountCardHtml(f) {
     return `
     <div class="card">
       <div style="font-weight:700;margin-bottom:4px;">👤 Google 帳號同步</div>
-      <div class="meta-line" style="margin-top:0;">這台主機還沒設定 Google 登入（照「設定Google登入與同步」txt 的步驟做一次即可）。</div>
+      <div class="meta-line" style="margin-top:0;">這台主機還沒設定 Google 登入（選用，步驟見 GitHub README 第 4 節）。</div>
     </div>`;
   }
   if (user) {

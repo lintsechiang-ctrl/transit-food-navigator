@@ -49,7 +49,7 @@ class ExternalUsageTests(unittest.TestCase):
         self.assertTrue(self.post().get_json()["allowed"])
         spent = self.post().get_json()
         self.assertFalse(spent["allowed"])
-        self.assertIn("AI 信件整理", spent["message"])
+        self.assertIn("外部程式", spent["message"])
         # Food analysis keeps its own, untouched allowance
         self.assertEqual(pb.gemini_budget.status()["used_today"], 0)
 

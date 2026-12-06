@@ -523,7 +523,7 @@ gemini_mail_budget = SharedApiBudget(
     "gemini_mail_budget:v1",
     lambda: config.gemini_mail_host_limits()[0],
     lambda: config.gemini_mail_host_limits()[1],
-    "AI 信件整理",
+    "外部程式（共用 Gemini 金鑰）",
     shared_key="gemini_mail",
     shared_total=lambda: (config.GEMINI_MAIL_DAILY_LIMIT, config.GEMINI_MAIL_MONTHLY_LIMIT),
     method_usage=lambda: None,

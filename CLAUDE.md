@@ -1,6 +1,6 @@
 # 雙北通（大眾運輸與美食導航）— 給 Claude / AI 助手的專案說明
 
-個人自用的 PWA：雙北公車（方向防呆、站牌分側）、捷運、公車＋捷運多元轉乘規劃、周邊美食（含 AI 食記分析）。
+雙北通勤與覓食用的 PWA：雙北公車（方向防呆、站牌分側）、捷運、公車＋捷運多元轉乘規劃、周邊美食（含 AI 食記分析）。
 使用者以繁體中文溝通，回覆請用繁體中文。擁有者個人的部署狀態、網址與偏好在 `CLAUDE.local.md`（不進版本控制，可能不存在）。
 
 ## 必守規則
@@ -11,7 +11,7 @@
 2. Gemini 金鑰應來自「沒綁帳單」的 AI Studio 專案；不要建議使用 AI Pro 的 Cloud 抵免額（需綁帳單、預付）。
 3. 用模擬資料在瀏覽器測試時，店名標「【測試資料】」、地址用「測試路 N 號」，測完清掉 localStorage。
 4. 不要叫使用者在 GCP / Firebase 按「升級」。不要在回覆中重複 `.env` 或部署指令檔裡的金鑰。
-5. 修改前端檔案後，要提高 `frontend/sw.js` 的 `CACHE_NAME` 版本（目前 v34；`styles.css?v=34` 也要一起改）。
+5. 修改前端檔案後，要提高 `frontend/sw.js` 的 `CACHE_NAME` 版本（目前 v35；`styles.css?v=35` 也要一起改）。
 6. 後端要能在 Python 3.12 執行（Docker 用 3.12，本機是 3.14）。
 
 ## 架構
@@ -108,13 +108,13 @@
   共用文件第一次建立時，以「這台本月計數」與「Google 官方該方法本月用量」較大者起算。`SHARED_BUDGET=0` 可關閉。
 - **帳單對帳**：雲端每 6 小時（背景執行緒）查 BigQuery `billing_export.gcp_billing_export_v1_*` 的 Places 各 SKU 本月用量與扣款，
   家裡從雲端 `/api/health` 取得；`reconcile()` 比對共用計數，帳單明顯比計數多就標 ⚠️，有實際扣款也警告。
-  （`BILLING_EXPORT=0` 可關閉；擁有者的設定步驟檔見 CLAUDE.local.md。）
+  （`BILLING_EXPORT=0` 可關閉；設定步驟見 README「帳單對帳」。）
 - Gemini 家裡 30/300、雲端 15/100。
-- **外部程式共用 Gemini 金鑰（例：擁有者的「信件整理通知」Apps Script）**：
+- **外部程式共用 Gemini 金鑰（例如自己的 Apps Script）**：
   每次叫 Gemini 前 POST `/api/usage/gemini-external`（標頭 `X-Usage-Token` ＝ `.env` 的 `EXTERNAL_USAGE_TOKEN`，不經 PIN 閘門），
   記在 `gemini_mail_budget`（`SharedApiBudget`，Firestore 文件 `gemini_mail`）：自己的份額兩台合計 15/天、450/月
-  （`GEMINI_MAIL_*`；共用計數連不上時家裡 10/300、雲端 5/150），不吃美食 AI 分析的份額。設定頁顯示「AI 信件整理」與當天合計。
-  雙北通都連不上時 Apps Script 照樣呼叫（金鑰沒綁帳單），總覽註明「沒有同步」。
+  （`GEMINI_MAIL_*`；共用計數連不上時家裡 10/300、雲端 5/150），不吃美食 AI 分析的份額。設定頁顯示「外部程式」與當天合計；沒設 `EXTERNAL_USAGE_TOKEN` 時 `/api/health` 的 `gemini_mail` 為 null、設定頁不顯示。
+  雙北通都連不上時外部程式照樣呼叫（金鑰沒綁帳單）。
 - 額度用完自動改用另一台：某台自己的份額用完（但兩台合計還有剩）時，`/api/food/nearby`、`/api/food/analyze` 回傳 `quota_exhausted_here: true`，前端 `api.js` 只把這次請求改送另一台（家裡的另一台是 `PEER_API_URL`，預設 Cloud Run）。
 - 環境變數可調低：`PLACES_DAILY_LIMIT`、`PLACES_MONTHLY_LIMIT`（套用到每個 Places 項目的額外上限，留白＝不另設）、`GEMINI_*`。`PLACES_TOTAL_*` 已移除。
 - 其他開關：`WALKING_ROUTES=0`、`GOOGLE_USAGE_SYNC=0`、`TWTF_DATA_DIR`、`TRUSTED_PROXY_HOPS`。
@@ -133,13 +133,12 @@
   ```
   目前 218 項全過（另有 `frontend/js/sync.js` 純函式可用 Node 匯入測）。
 - 前端 `food-rank.js` 沒有自動測試，用瀏覽器手動驗證。
-- 工具：`tools/make_packages.py`（產生雲端包／家裡電腦包 ZIP；雲端包已不需要，部署改用 `deploy_cloud.bat`，輸出到上一層資料夾；檔名含「金鑰」的檔案和 `文件\` 不打包）、`tools/plan_probe.py`（實測路線規劃）。
-- `文件\`：臺北捷運 API 申請文件（.odt），不屬於程式。
+- 工具：`tools/plan_probe.py`（實測路線規劃）。
 - 金鑰只放 `.env`（不進版本控制）。不要在回覆中重複其中的值。
 
 ## 部署
 
-- 部署步驟給使用者看時請用 `.txt`。版本控制用 git；commit 前先問使用者。
+- 安裝與設定說明都在 README.md（給一般使用者看，步驟要完整、含路徑）。
 - **一鍵部署（2026/12/06）**：`deploy_cloud.bat` → `tools/deploy_cloud.ps1`（檢查登入→測試→確認 Y→`gcloud run deploy --source .`→`npx firebase-tools deploy --only hosting`→比對雲端 sw.js 版本）。
   不帶環境變數，沿用 Cloud Run 現有金鑰；專案 ID 讀 `.firebaserc`、服務與區域讀 `firebase.json` 的 `/api/**` 轉址（不綁死專案，之後給別人架也能用）。
   上傳排除清單在 `.gcloudignore`（排除 `.env`、含「金鑰」檔、tests、tools、`*.txt` 等）。`-Check` 只檢查不部署。
@@ -149,6 +148,3 @@
   一般部署每次帶 `--update-env-vars GCP_PROJECT_ID=<專案>`（雲端靠它算 CORS 的 web.app 來源）。安裝與設定說明都在 README.md。
 - **不綁死擁有者（2026/12/06）**：`CLOUD_RUN_URL`、`GCP_PROJECT_ID` 改由 `.env` 設定（預設空白＝沒有雲端備援／用憑證所屬專案），
   `CORS_ALLOWED_ORIGINS` 留白時自動用 CLOUD_RUN_URL、<專案>.web.app、firebaseapp.com、localhost。
-  擁有者的個人文件（`DEPLOY_GCP.*`、`HANDOFF_*`、日期結尾的 `設定*.txt` 等）列在 `.gitignore`，只留在擁有者電腦。
-  舊的 `.github/workflows/deploy-gcp.yml`（`--set-env-vars` 會清掉雲端金鑰）已移出版本控制，只留擁有者本機。
-- **GitHub**：公開 repo `lintsechiang-ctrl/transit-food-navigator`（MIT 授權，2026/12/06 由 shuang-bei-tong 改名），推的是「單一 commit 的乾淨快照」（`git commit-tree HEAD^{tree}`），本機 `main` 保留完整歷史；更新時：`git commit-tree HEAD^{tree} -p public -m 訊息` → `git branch -f public <新 commit>` → `git push`（`remote.origin.push` 已設成只推 `public:main`，接在上一版之後、不用強制推送）。不要直接推本機 `main`（舊歷史含個人文件）。

@@ -298,6 +298,6 @@ if ($doFrontend) { $ok = (Test-Version "Firebase" "https://$project.web.app") -a
 Write-Host ""
 if ($setupDone) {
     Write-Host "第一次安裝完成。手機打開 https://$project.web.app 即可使用；之後更新只要點兩下 deploy_cloud.bat。" -ForegroundColor Green
-    Write-Host "（要用 Google 登入同步，請把上面兩個網址加進 OAuth 用戶端的「已授權的 JavaScript 來源」）"
+    Write-Host "（要用 Google 登入同步，請把這兩個網址加進 OAuth 用戶端的「已授權的 JavaScript 來源」：https://$project.web.app 、$url ）"
 }
 if ($ok) { Write-Host "部署完成。" -ForegroundColor Green } else { Write-Host "部署指令跑完了，但驗證有問題，請看上面的訊息。" -ForegroundColor Yellow; exit 1 }
