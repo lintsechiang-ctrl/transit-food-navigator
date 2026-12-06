@@ -1360,6 +1360,9 @@ class PlannerService:
                 plans.extend(self._build_bus_to_mrt_plans(from_lat, from_lon, to_lat, to_lon))
                 plans.extend(self._build_mrt_to_bus_plans(from_lat, from_lon, to_lat, to_lon))
 
+            if straight_m >= 28000.0:
+                plans.extend(self._build_intercity_rail_plans(from_lat, from_lon, to_lat, to_lon, straight_m))
+
         now_tpe = datetime.now(TAIPEI_TZ)
         for p in plans:
             arr_dt = now_tpe + timedelta(minutes=int(p["total_min"]))
@@ -1401,6 +1404,60 @@ class PlannerService:
                 self._plan_cache.clear()
             self._plan_cache[cache_key] = (time.monotonic() + 20.0, result)
         return result
+
+    @staticmethod
+    def _build_intercity_rail_plans(
+        from_lat: float, from_lon: float, to_lat: float, to_lon: float, straight_m: float
+    ) -> list[dict[str, Any]]:
+        """Suggest THSR & TRA intercity travel plans when origin and destination are >= 28 km apart."""
+        from backend.services.rail_service import rail_service
+
+        out: list[dict[str, Any]] = []
+        km = straight_m / 1000.0
+        for mode, icon, label, speed_kmh, overhead_min in (
+            ("THSR", "🚄", "台灣高鐵", 185.0, 22),
+            ("TRA", "🚆", "台灣鐵路（台鐵）", 82.0, 18),
+        ):
+            orig_list = rail_service.list_stations(mode=mode, lat=from_lat, lon=from_lon, limit=1).get("stations") or []
+            dest_list = rail_service.list_stations(mode=mode, lat=to_lat, lon=to_lon, limit=1).get("stations") or []
+            if not orig_list or not dest_list:
+                continue
+            o_st, d_st = orig_list[0], dest_list[0]
+            if o_st["id"] == d_st["id"]:
+                continue
+            # Skip THSR if nearest station is > 35km away (e.g. Hualien / Taitung)
+            if mode == "THSR" and ((o_st.get("distance_m") or 0) > 35000 or (d_st.get("distance_m") or 0) > 35000):
+                continue
+            rail_km = haversine_m(o_st["lat"], o_st["lon"], d_st["lat"], d_st["lon"]) / 1000.0
+            est_ride = max(15, round(rail_km / speed_kmh * 60))
+            access_min = min(35, max(5, round(((o_st.get("distance_m") or 0) + (d_st.get("distance_m") or 0)) / 500.0)))
+            total_min = est_ride + overhead_min + access_min
+            out.append(
+                {
+                    "id": f"intercity:{mode}:{o_st['id']}:{d_st['id']}",
+                    "kind": "intercity_rail",
+                    "kind_label": f"{icon} 跨縣市{label}",
+                    "total_min": total_min,
+                    "transfers": 1,
+                    "total_walk_m": 600,
+                    "summary_text": f"從「{o_st['name']}站」搭{label}至「{d_st['name']}站」（車程約 {est_ride} 分・跨縣市約 {round(km)} 公里）",
+                    "legs": [
+                        {
+                            "type": "intercity_rail",
+                            "mode": mode,
+                            "label": label,
+                            "origin_id": o_st["id"],
+                            "origin_name": o_st["name"],
+                            "origin_dist_m": o_st.get("distance_m"),
+                            "dest_id": d_st["id"],
+                            "dest_name": d_st["name"],
+                            "dest_dist_m": d_st.get("distance_m"),
+                            "est_ride_min": est_ride,
+                        }
+                    ],
+                }
+            )
+        return out
 
 
 planner_service = PlannerService()

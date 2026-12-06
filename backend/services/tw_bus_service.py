@@ -1,23 +1,50 @@
-"""Nationwide Taiwan city bus real-time stops & ETAs via TDX spatial APIs (for outside Greater Taipei)."""
+"""Nationwide Taiwan city bus real-time stops & ETAs via TDX spatial APIs (for outside Greater Taipei & borders)."""
 
 from __future__ import annotations
 
 import logging
 import threading
 import time
-from typing import Any
+from typing import Any, Optional
 
-import requests
-
+from backend.config import cache_store
 from backend.geo import estimate_walk_minutes, haversine_m
 from backend.services.bus_service import format_eta
-from backend.services.tdx_service import tdx_service
+from backend.services.tdx_service import TdxRateLimitError, tdx_service
 
 logger = logging.getLogger(__name__)
 
 TDX_NEARBY_STOPS_URL = "https://tdx.transportdata.tw/api/advanced/v2/Bus/Stop/NearBy"
 TDX_NEARBY_ETA_URL = "https://tdx.transportdata.tw/api/advanced/v2/Bus/EstimatedTimeOfArrival/NearBy"
-CACHE_TTL_SEC = 25.0
+TDX_CITY_ROUTES_URL = "https://tdx.transportdata.tw/api/basic/v2/Bus/Route/City/{city}"
+ETA_CACHE_TTL_SEC = 25.0
+ETA_STALE_DISK_TTL_SEC = 1800  # Keep last known ETA for 30 min as rate-limit fallback
+STOPS_DISK_TTL_SEC = 24 * 3600  # Static stop positions cached 24h -> saves 50% of TDX quota!
+ROUTES_DISK_TTL_SEC = 24 * 3600  # Static route headsigns cached 24h per city -> adds "往 XX"
+
+# TDX 3-letter StopUID/RouteUID prefix -> TDX City API path name
+TDX_PREFIX_TO_CITY: dict[str, str] = {
+    "KEE": "Keelung",
+    "TAO": "Taoyuan",
+    "HSZ": "Hsinchu",
+    "HSQ": "HsinchuCounty",
+    "MIA": "MiaoliCounty",
+    "TXG": "Taichung",
+    "CHA": "ChanghuaCounty",
+    "NAN": "NantouCounty",
+    "YUN": "YunlinCounty",
+    "CYI": "Chiayi",
+    "CYQ": "ChiayiCounty",
+    "TNN": "Tainan",
+    "KHH": "Kaohsiung",
+    "PIF": "PingtungCounty",
+    "ILA": "YilanCounty",
+    "HUA": "HualienCounty",
+    "TTT": "TaitungCounty",
+    "KIN": "KinmenCounty",
+    "PEN": "PenghuCounty",
+    "LIE": "LienchiangCounty",
+}
 
 BEARING_TO_COMPASS: dict[str, dict[str, str]] = {
     "N": {"label": "往北", "short": "北", "arrow": "↑"},
@@ -52,53 +79,82 @@ def _tdx_status_to_eta(row: dict[str, Any]) -> dict[str, Any]:
 
 
 class NationwideBusService:
-    """On-demand TDX spatial bus lookup for all 20 Taiwan counties/cities outside Greater Taipei."""
+    """On-demand TDX spatial bus lookup for all 20 Taiwan counties/cities & Taipei border areas."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        # ck -> (fetched_at, expires_at, poles)
+        self._cache: dict[str, tuple[float, float, list[dict[str, Any]]]] = {}
+        # city_prefix -> (expires_at, {RouteUID: (dep_zh, dest_zh)})
+        self._route_headsigns: dict[str, tuple[float, dict[str, tuple[str, str]]]] = {}
 
-    def get_nearby_physical_stops(
-        self, lat: float, lon: float, radius_m: float = 450.0, limit: int = 18
-    ) -> list[dict[str, Any]]:
-        if not tdx_service.is_configured:
-            return []
-
-        rad = int(max(150, min(float(radius_m), 800)))
-        ck = f"twbus:{round(lat, 3)}:{round(lon, 3)}:{rad}"
+    def _get_city_route_headsigns(self, prefix: str) -> dict[str, tuple[str, str]]:
+        """Fetch & cache route departure/destination stop names per city for 24h to render '往 XX'."""
+        code = (prefix or "").strip().upper()[:3]
+        city_name = TDX_PREFIX_TO_CITY.get(code)
+        if not city_name:
+            return {}
         now = time.time()
         with self._lock:
-            hit = self._cache.get(ck)
+            hit = self._route_headsigns.get(code)
             if hit and now < hit[0]:
-                return hit[1][:limit]
+                return hit[1]
+        disk_key = f"twbus_routes:v1:{code}"
+        cached = cache_store.get(disk_key)
+        if isinstance(cached, dict) and cached:
+            parsed = {str(k): (str(v[0]), str(v[1])) for k, v in cached.items() if isinstance(v, (list, tuple)) and len(v) >= 2}
+            with self._lock:
+                self._route_headsigns[code] = (now + 3600, parsed)
+            return parsed
 
         try:
-            token = tdx_service._get_access_token()
-            hdr = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
-            spatial = f"nearby({lat:.5f},{lon:.5f},{rad})"
-
-            r_stops = requests.get(
-                TDX_NEARBY_STOPS_URL,
-                params={"$spatialFilter": spatial, "$top": 120, "$format": "JSON"},
-                headers=hdr,
+            rows = tdx_service.request_json(
+                TDX_CITY_ROUTES_URL.format(city=city_name),
+                params={"$select": "RouteUID,DepartureStopNameZh,DestinationStopNameZh"},
                 timeout=10,
-            )
-            r_stops.raise_for_status()
-            stops_raw = r_stops.json() or []
-
-            r_eta = requests.get(
-                TDX_NEARBY_ETA_URL,
-                params={"$spatialFilter": spatial, "$top": 200, "$format": "JSON"},
-                headers=hdr,
-                timeout=10,
-            )
-            r_eta.raise_for_status()
-            eta_raw = r_eta.json() or []
+                priority=1,
+                max_wait=1.5,
+            ) or []
+            mapping: dict[str, tuple[str, str]] = {}
+            for r in rows:
+                ruid = str(r.get("RouteUID") or "").strip()
+                dep = str(r.get("DepartureStopNameZh") or "").strip()
+                dest = str(r.get("DestinationStopNameZh") or "").strip()
+                if ruid and (dep or dest):
+                    mapping[ruid] = (dep, dest)
+            if mapping:
+                with self._lock:
+                    self._route_headsigns[code] = (now + ROUTES_DISK_TTL_SEC, mapping)
+                try:
+                    cache_store.set(disk_key, {k: [v[0], v[1]] for k, v in mapping.items()}, ROUTES_DISK_TTL_SEC)
+                except Exception:
+                    pass
+            return mapping
         except Exception as exc:
-            logger.warning("Nationwide TDX bus lookup failed: %s", exc)
-            return hit[1][:limit] if hit else []
+            logger.debug("City route headsigns skipped for %s: %s", code, exc)
+            # Short negative cache so we don't keep retrying under rate limit
+            with self._lock:
+                self._route_headsigns[code] = (now + 60.0, {})
+            return {}
 
-        # Index stop metadata by StopUID
+    def _get_nearby_stops_cached(self, lat: float, lon: float, rad: int) -> dict[str, dict[str, Any]]:
+        """Cache static stop metadata for 24h per ~200m grid cell so live refreshes only make 1 TDX call."""
+        glat = round(lat * 500) / 500
+        glon = round(lon * 500) / 500
+        disk_key = f"twbus_stops:v1:{glat:.3f}:{glon:.3f}:{rad}"
+        cached = cache_store.get(disk_key)
+        if isinstance(cached, dict) and cached:
+            return cached
+
+        spatial = f"nearby({glat:.5f},{glon:.5f},{min(800, rad + 120)})"
+        stops_raw = tdx_service.request_json(
+            TDX_NEARBY_STOPS_URL,
+            params={"$spatialFilter": spatial, "$top": 120},
+            timeout=10,
+            priority=0,
+            max_wait=10.0,
+        ) or []
+
         stop_meta: dict[str, dict[str, Any]] = {}
         for s in stops_raw:
             uid = str(s.get("StopUID") or "").strip()
@@ -115,8 +171,73 @@ class NationwideBusService:
                 "bearing": str(s.get("Bearing") or "").strip().upper(),
                 "authority": str(s.get("AuthorityID") or "TW").strip(),
             }
+        if stop_meta:
+            try:
+                cache_store.set(disk_key, stop_meta, STOPS_DISK_TTL_SEC)
+            except Exception:
+                pass
+        return stop_meta
 
-        # Group routes into physical poles (name + bearing + ~35m cluster)
+    def _stale_fallback(
+        self,
+        ck: str,
+        mem_hit: Optional[tuple[float, float, list[dict[str, Any]]]],
+        limit: int,
+        base_msg: str,
+    ) -> tuple[list[dict[str, Any]], str]:
+        now = time.time()
+        if mem_hit and mem_hit[2]:
+            mins = max(1, round((now - mem_hit[0]) / 60))
+            return mem_hit[2][:limit], f"{base_msg}（目前顯示約 {mins} 分鐘前的資料）"
+        disk = cache_store.get(f"twbus_stale:{ck}")
+        if isinstance(disk, dict) and isinstance(disk.get("poles"), list) and disk["poles"]:
+            ts = float(disk.get("ts") or now)
+            mins = max(1, round((now - ts) / 60))
+            return disk["poles"][:limit], f"{base_msg}（目前顯示約 {mins} 分鐘前的資料）"
+        return [], base_msg
+
+    def get_nearby_with_status(
+        self, lat: float, lon: float, radius_m: float = 450.0, limit: int = 18
+    ) -> tuple[list[dict[str, Any]], Optional[str]]:
+        """Return (poles, warning_message) with stale-cache fallback on TDX 429 rate limits."""
+        if not tdx_service.is_configured:
+            return [], None
+
+        rad = int(max(150, min(float(radius_m), 800)))
+        ck = f"twbus:{round(lat, 3)}:{round(lon, 3)}:{rad}"
+        now = time.time()
+        with self._lock:
+            hit = self._cache.get(ck)
+            if hit and now < hit[1]:
+                return hit[2][:limit], None
+
+        try:
+            stop_meta = self._get_nearby_stops_cached(lat, lon, rad)
+            spatial = f"nearby({lat:.5f},{lon:.5f},{rad})"
+            eta_raw = tdx_service.request_json(
+                TDX_NEARBY_ETA_URL,
+                params={"$spatialFilter": spatial, "$top": 200},
+                timeout=10,
+                priority=0,
+                max_wait=12.0,
+            ) or []
+        except TdxRateLimitError:
+            logger.warning("Nationwide TDX bus rate-limited")
+            return self._stale_fallback(ck, hit, limit, "查詢太頻繁，稍等一下")
+        except Exception as exc:
+            logger.warning("Nationwide TDX bus lookup failed: %s", exc)
+            return self._stale_fallback(ck, hit, limit, "外縣市公車即時資料暫時無法取得，請稍後再試")
+
+        # Resolve route headsigns ("往 XX") per observed city prefix (cached 24h; never blocks ETA)
+        observed_prefixes = {
+            str(row.get("RouteUID") or "")[:3].upper()
+            for row in eta_raw
+            if str(row.get("RouteUID") or "")[:3].upper() in TDX_PREFIX_TO_CITY
+        }
+        headsign_map: dict[str, tuple[str, str]] = {}
+        for pfx in sorted(observed_prefixes)[:2]:
+            headsign_map.update(self._get_city_route_headsigns(pfx))
+
         poles_map: dict[tuple[str, str, int, int], dict[str, Any]] = {}
         for row in eta_raw:
             uid = str(row.get("StopUID") or "").strip()
@@ -124,6 +245,7 @@ class NationwideBusService:
             if not meta:
                 continue
             rname = (row.get("RouteName") or {}).get("Zh_tw", "").strip()
+            sub_name = (row.get("SubRouteName") or {}).get("Zh_tw", "").strip()
             ruid = str(row.get("RouteUID") or rname).strip()
             if not rname:
                 continue
@@ -156,7 +278,6 @@ class NationwideBusService:
             r_dedup = (ruid, direction)
             eta = _tdx_status_to_eta(row)
             if r_dedup in pole["_seen_routes"]:
-                # Keep sooner ETA if duplicate sub-route entry
                 for existing in pole["routes"]:
                     if existing["route_key"] == f"TDX:{ruid}" and existing["go_back"] == direction:
                         if eta["sort_key"] < existing["eta"]["sort_key"]:
@@ -167,7 +288,16 @@ class NationwideBusService:
                 continue
 
             pole["_seen_routes"].add(r_dedup)
-            dir_text = "去程" if direction == "0" else "返程"
+            hs = headsign_map.get(ruid)
+            target_term = (hs[1] if direction == "0" else hs[0]) if hs else ""
+            if target_term:
+                dir_text = f"往 {target_term}"
+            else:
+                dir_text = "去程" if direction == "0" else "返程"
+                if sub_name and sub_name != rname:
+                    dir_text = f"{sub_name}（{dir_text}）"
+                elif meta["bearing"] in BEARING_TO_COMPASS:
+                    dir_text = f"{BEARING_TO_COMPASS[meta['bearing']]['label']}（{dir_text}）"
             pole["routes"].append(
                 {
                     "route_key": f"TDX:{ruid}",
@@ -193,8 +323,19 @@ class NationwideBusService:
         with self._lock:
             if len(self._cache) > 100:
                 self._cache.clear()
-            self._cache[ck] = (now + CACHE_TTL_SEC, out)
-        return out[:limit]
+            self._cache[ck] = (now, now + ETA_CACHE_TTL_SEC, out)
+        if out:
+            try:
+                cache_store.set(f"twbus_stale:{ck}", {"ts": now, "poles": out}, ETA_STALE_DISK_TTL_SEC)
+            except Exception:
+                pass
+        return out[:limit], None
+
+    def get_nearby_physical_stops(
+        self, lat: float, lon: float, radius_m: float = 450.0, limit: int = 18
+    ) -> list[dict[str, Any]]:
+        poles, _ = self.get_nearby_with_status(lat, lon, radius_m=radius_m, limit=limit)
+        return poles
 
 
 tw_bus_service = NationwideBusService()

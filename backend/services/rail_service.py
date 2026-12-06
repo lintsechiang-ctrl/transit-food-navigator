@@ -1,4 +1,13 @@
-"""Taiwan High Speed Rail (THSR) and Taiwan Railways (TRA) timetable, fare & liveboard service via TDX."""
+"""Taiwan High Speed Rail (THSR) and Taiwan Railways (TRA) timetable, transfer, fare & liveboard service.
+
+Architecture to minimize TDX quota usage (free key: 5 req/min):
+- TRA timetables: fetched once per day from official TRA ODS open data (keyless, 0 TDX calls)
+  and computed locally, including 1-transfer itineraries (e.g. 台北 → 瑞芳 → 平溪).
+- THSR timetables: fetched once per day via TDX DailyTimetable/TrainDate/{date} (1 TDX call/day)
+  and computed locally for both OD queries and station liveboards.
+- Fares (THSR & TRA): cached on disk for 7 days; never block timetable results if rate-limited.
+- TRA live delays: shared 90s cache with stale fallback.
+"""
 
 from __future__ import annotations
 
@@ -14,23 +23,60 @@ import requests
 
 from backend.config import DATA_DIR, cache_store
 from backend.geo import estimate_walk_minutes, haversine_m
-from backend.services.tdx_service import tdx_service
+from backend.services.tdx_service import TdxRateLimitError, tdx_service
 
 logger = logging.getLogger(__name__)
 
 TAIPEI_TZ = timezone(timedelta(hours=8))
 
+THSR_DAILY_TIMETABLE_URL = "https://tdx.transportdata.tw/api/basic/v2/Rail/THSR/DailyTimetable/TrainDate/{date}"
 THSR_OD_TIMETABLE_URL = "https://tdx.transportdata.tw/api/basic/v2/Rail/THSR/DailyTimetable/OD/{origin}/to/{dest}/{date}"
 THSR_STATION_TIMETABLE_URL = "https://tdx.transportdata.tw/api/basic/v2/Rail/THSR/DailyTimetable/Station/{station}/{date}"
 THSR_OD_FARE_URL = "https://tdx.transportdata.tw/api/basic/v2/Rail/THSR/ODFare/{origin}/to/{dest}"
 
+TRA_ODS_BASE = "https://ods.railway.gov.tw"
+TRA_ODS_LIST_URL = "https://ods.railway.gov.tw/tra-ods-web/ods/download/dataResource/railway_schedule/JSON/list"
 TRA_OD_TIMETABLE_URL = "https://tdx.transportdata.tw/api/basic/v3/Rail/TRA/DailyTrainTimetable/OD/{origin}/to/{dest}/{date}"
+TRA_OD_FARE_URL = "https://tdx.transportdata.tw/api/basic/v3/Rail/TRA/ODFare/{origin}/to/{dest}"
 TRA_LIVEBOARD_URL = "https://tdx.transportdata.tw/api/basic/v3/Rail/TRA/StationLiveBoard/Station/{station}"
 
-LIVEBOARD_TTL_SEC = 25
+LIVEBOARD_TTL_SEC = 90
+LIVEBOARD_STALE_MAX_SEC = 600
+DAILY_SCHEDULE_TTL_SEC = 24 * 3600
+ODS_LIST_TTL_SEC = 6 * 3600
 TIMETABLE_TTL_SEC = 1800
-STATION_TT_TTL_SEC = 600
 FARE_TTL_SEC = 7 * 86400
+
+TRA_CAR_CLASS_MAP: dict[str, str] = {
+    "1101": "太魯閣",
+    "1102": "太魯閣",
+    "1106": "觀光列車",
+    "1107": "普悠瑪",
+    "110G": "新自強(3000)",
+    "110H": "新自強(3000)",
+    "110K": "新自強(3000)",
+    "110M": "新自強(3000)",
+    "1130": "區間車",
+    "1131": "區間車",
+    "1132": "區間快",
+}
+
+
+def _car_class_to_label(code: str) -> str:
+    c = str(code or "").strip().upper()
+    if c in TRA_CAR_CLASS_MAP:
+        return TRA_CAR_CLASS_MAP[c]
+    if c.startswith("110"):
+        return "自強號"
+    if c.startswith("111"):
+        return "莒光號"
+    if c.startswith("112"):
+        return "復興號"
+    if c.startswith("113"):
+        return "區間車"
+    if c.startswith("114") or c.startswith("115"):
+        return "普快／觀光"
+    return "台鐵列車"
 
 
 def _clean_tra_type(raw: str) -> str:
@@ -89,48 +135,337 @@ class RailService:
             for st in stations:
                 self._index[(mode, str(st["id"]))] = st
         self._mem_lock = threading.Lock()
-        self._mem_cache: dict[str, tuple[float, Any]] = {}
+        self._mem_cache: dict[str, tuple[float, float, Any]] = {}
+        self._daily_locks: dict[str, threading.Lock] = {}
 
-    def _tdx_get(self, url: str, cache_key: str, ttl: int, use_disk_cache: bool = False) -> Any:
+    def _get_daily_lock(self, key: str) -> threading.Lock:
+        with self._mem_lock:
+            return self._daily_locks.setdefault(key, threading.Lock())
+
+    def _tdx_get(
+        self,
+        url: str,
+        cache_key: str,
+        ttl: int,
+        use_disk_cache: bool = False,
+        *,
+        priority: int = 1,
+        max_wait: float = 10.0,
+    ) -> Any:
         now = time.time()
         with self._mem_lock:
             hit = self._mem_cache.get(cache_key)
-            if hit and now < hit[0]:
-                return hit[1]
+            if hit and now < hit[1]:
+                return hit[2]
         if use_disk_cache:
             disk = cache_store.get(cache_key)
             if disk is not None:
                 with self._mem_lock:
-                    self._mem_cache[cache_key] = (now + min(ttl, 600), disk)
+                    self._mem_cache[cache_key] = (now, now + min(ttl, 3600), disk)
                 return disk
 
         if not tdx_service.is_configured:
             raise RuntimeError("尚未設定 TDX 憑證，無法查詢高鐵／台鐵即時時刻表")
 
-        token = tdx_service._get_access_token()
-        for attempt in range(2):
-            resp = requests.get(
-                url,
-                params={"$format": "JSON"},
-                headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-                timeout=15,
-            )
-            if resp.status_code == 429 and attempt == 0:
-                time.sleep(1.2)
-                continue
-            resp.raise_for_status()
-            break
-        data = resp.json()
+        data = tdx_service.request_json(url, timeout=15, priority=priority, max_wait=max_wait)
         with self._mem_lock:
             if len(self._mem_cache) > 250:
                 self._mem_cache.clear()
-            self._mem_cache[cache_key] = (now + ttl, data)
+            self._mem_cache[cache_key] = (now, now + ttl, data)
         if use_disk_cache:
             try:
                 cache_store.set(cache_key, data, ttl)
             except Exception:
                 pass
         return data
+
+    def _get_tra_ods_date_urls(self) -> dict[str, str]:
+        """Fetch and cache the TRA official ODS JSON schedule index (keyless, 0 TDX calls)."""
+        ck = "tra_ods_index:v1"
+        now = time.time()
+        with self._mem_lock:
+            hit = self._mem_cache.get(ck)
+            if hit and now < hit[1]:
+                return hit[2]
+        disk = cache_store.get(ck)
+        if isinstance(disk, dict) and disk:
+            with self._mem_lock:
+                self._mem_cache[ck] = (now, now + 1800, disk)
+            return disk
+
+        resp = requests.get(TRA_ODS_LIST_URL, timeout=12)
+        resp.raise_for_status()
+        mapping: dict[str, str] = {}
+        for href, ymd in re.findall(r'href="(/tra-ods-web/ods/download/dataResource/[^"]+)"[^>]*>(\d{8})\.json<', resp.text):
+            iso = f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:8]}"
+            mapping[iso] = f"{TRA_ODS_BASE}{href}"
+        if mapping:
+            with self._mem_lock:
+                self._mem_cache[ck] = (now, now + ODS_LIST_TTL_SEC, mapping)
+            try:
+                cache_store.set(ck, mapping, ODS_LIST_TTL_SEC)
+            except Exception:
+                pass
+        return mapping
+
+    def _get_tra_daily_schedule(self, target_date: str) -> Optional[list[dict[str, Any]]]:
+        """Download & cache compact full-day TRA timetable from official ODS (keyless, 0 TDX calls)."""
+        ck = f"tra_ods_daily:v1:{target_date}"
+        now = time.time()
+        with self._mem_lock:
+            hit = self._mem_cache.get(ck)
+            if hit and now < hit[1]:
+                return hit[2]
+        disk = cache_store.get(ck)
+        if isinstance(disk, list) and disk:
+            with self._mem_lock:
+                self._mem_cache[ck] = (now, now + 3600, disk)
+            return disk
+
+        lock = self._get_daily_lock(ck)
+        with lock:
+            now = time.time()
+            with self._mem_lock:
+                hit = self._mem_cache.get(ck)
+                if hit and now < hit[1]:
+                    return hit[2]
+            disk = cache_store.get(ck)
+            if isinstance(disk, list) and disk:
+                with self._mem_lock:
+                    self._mem_cache[ck] = (now, now + 3600, disk)
+                return disk
+
+            try:
+                url_map = self._get_tra_ods_date_urls()
+                dl_url = url_map.get(target_date)
+                if not dl_url:
+                    return None
+                resp = requests.get(dl_url, timeout=20)
+                resp.raise_for_status()
+                raw = resp.json()
+                infos = raw.get("TrainInfos") or []
+                compact: list[dict[str, Any]] = []
+                for info in infos:
+                    tno = str(info.get("Train") or "").strip()
+                    ttype = _car_class_to_label(info.get("CarClass") or "")
+                    tinfos = info.get("TimeInfos") or []
+                    if not tno or len(tinfos) < 2:
+                        continue
+                    stops = []
+                    for st in tinfos:
+                        sid = str(st.get("Station") or "").strip()
+                        arr = str(st.get("ARRTime") or "")[:5]
+                        dep = str(st.get("DEPTime") or "")[:5]
+                        if sid and (arr or dep):
+                            stops.append([sid, arr or dep, dep or arr])
+                    if len(stops) >= 2:
+                        compact.append({"no": tno, "type": ttype, "stops": stops})
+                if compact:
+                    with self._mem_lock:
+                        self._mem_cache[ck] = (now, now + DAILY_SCHEDULE_TTL_SEC, compact)
+                    try:
+                        cache_store.set(ck, compact, DAILY_SCHEDULE_TTL_SEC)
+                    except Exception:
+                        pass
+                    return compact
+            except Exception as exc:
+                logger.warning("TRA ODS daily schedule fetch failed for %s: %s", target_date, exc)
+            return None
+
+    def _get_thsr_daily_schedule(self, target_date: str) -> Optional[list[dict[str, Any]]]:
+        """Fetch full-day THSR timetable once per day via TDX (1 call/day) and compute all OD/station queries locally."""
+        ck = f"thsr_daily:v1:{target_date}"
+        now = time.time()
+        with self._mem_lock:
+            hit = self._mem_cache.get(ck)
+            if hit and now < hit[1]:
+                return hit[2]
+        disk = cache_store.get(ck)
+        if isinstance(disk, list) and disk:
+            with self._mem_lock:
+                self._mem_cache[ck] = (now, now + 3600, disk)
+            return disk
+
+        if not tdx_service.is_configured:
+            return None
+
+        lock = self._get_daily_lock(ck)
+        with lock:
+            now = time.time()
+            with self._mem_lock:
+                hit = self._mem_cache.get(ck)
+                if hit and now < hit[1]:
+                    return hit[2]
+            disk = cache_store.get(ck)
+            if isinstance(disk, list) and disk:
+                with self._mem_lock:
+                    self._mem_cache[ck] = (now, now + 3600, disk)
+                return disk
+
+            raw = tdx_service.request_json(
+                THSR_DAILY_TIMETABLE_URL.format(date=target_date),
+                timeout=15,
+                priority=0,
+                max_wait=12.0,
+            )
+            compact: list[dict[str, Any]] = []
+            for row in raw or []:
+                info = row.get("DailyTrainInfo") or {}
+                tno = str(info.get("TrainNo") or "").strip()
+                direction = int(info.get("Direction") or 0)
+                end_name = (info.get("EndingStationName") or {}).get("Zh_tw", "").strip()
+                st_list = row.get("StopTimes") or []
+                stops = []
+                for st in st_list:
+                    sid = str(st.get("StationID") or "").strip()
+                    arr = str(st.get("ArrivalTime") or "")[:5]
+                    dep = str(st.get("DepartureTime") or "")[:5]
+                    if sid and (arr or dep):
+                        stops.append([sid, arr or dep, dep or arr])
+                if tno and len(stops) >= 2:
+                    compact.append({"no": tno, "dir": direction, "end": end_name, "stops": stops})
+            if compact:
+                with self._mem_lock:
+                    self._mem_cache[ck] = (now, now + DAILY_SCHEDULE_TTL_SEC, compact)
+                try:
+                    cache_store.set(ck, compact, DAILY_SCHEDULE_TTL_SEC)
+                except Exception:
+                    pass
+                return compact
+            return None
+
+    def _find_tra_transfers(
+        self,
+        daily_trains: list[dict[str, Any]],
+        origin_id: str,
+        dest_id: str,
+        target_date: str,
+        today: str,
+        now_min: int,
+        *,
+        show_all: bool = False,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Compute best 1-transfer TRA itineraries locally (e.g. 台北 → 瑞芳 → 平溪)."""
+        leg1_by_mid: dict[str, list[tuple[dict[str, Any], str, str, int, int]]] = {}
+        leg2_by_mid: dict[str, list[tuple[dict[str, Any], str, str, int, int]]] = {}
+
+        for tr in daily_trains:
+            stops = tr["stops"]
+            o_idx = -1
+            d_idx = -1
+            for i, s in enumerate(stops):
+                if s[0] == origin_id:
+                    o_idx = i
+                if s[0] == dest_id:
+                    d_idx = i
+            if o_idx >= 0 and o_idx < len(stops) - 1:
+                dep1 = stops[o_idx][2]
+                dep1_m = _hhmm_to_min(dep1)
+                if dep1_m is not None:
+                    for s in stops[o_idx + 1 :]:
+                        mid = s[0]
+                        if mid == origin_id or mid == dest_id:
+                            continue
+                        arr_m = _hhmm_to_min(s[1])
+                        if arr_m is not None:
+                            leg1_by_mid.setdefault(mid, []).append((tr, dep1, s[1], dep1_m, arr_m))
+            if d_idx > 0:
+                arr2 = stops[d_idx][1]
+                arr2_m = _hhmm_to_min(arr2)
+                if arr2_m is not None:
+                    for s in stops[:d_idx]:
+                        mid = s[0]
+                        if mid == origin_id or mid == dest_id:
+                            continue
+                        dep_m = _hhmm_to_min(s[2])
+                        if dep_m is not None:
+                            leg2_by_mid.setdefault(mid, []).append((tr, s[2], arr2, dep_m, arr2_m))
+
+        common_mids = set(leg1_by_mid.keys()) & set(leg2_by_mid.keys())
+        if not common_mids:
+            return [], 0
+
+        # For each leg1 train, keep the fastest arrival combination across all transfer stations
+        best_by_leg1: dict[tuple[str, str], dict[str, Any]] = {}
+        for mid in common_mids:
+            mid_st = self._index.get(("TRA", mid))
+            mid_name = mid_st["name"] if mid_st else mid
+            l2_list = sorted(leg2_by_mid[mid], key=lambda x: x[3])
+            for tr1, dep1, arr_mid, dep1_m, arr_mid_m in leg1_by_mid[mid]:
+                # Find earliest feasible leg2 at this transfer station (5–75 min transfer buffer)
+                chosen = None
+                for tr2, dep_mid, arr2, dep_mid_m, arr2_m in l2_list:
+                    if tr2["no"] == tr1["no"]:
+                        continue
+                    wait = dep_mid_m - arr_mid_m
+                    if 5 <= wait <= 75:
+                        chosen = (tr2, dep_mid, arr2, dep_mid_m, arr2_m, wait)
+                        break
+                if not chosen:
+                    continue
+                tr2, dep_mid, arr2, dep_mid_m, arr2_m, wait = chosen
+                d1 = arr_mid_m - dep1_m
+                if d1 < 0:
+                    d1 += 1440
+                d2 = arr2_m - dep_mid_m
+                if d2 < 0:
+                    d2 += 1440
+                total_min = d1 + wait + d2
+                if total_min <= 0 or total_min > 720:
+                    continue
+                key = (tr1["no"], dep1)
+                prev = best_by_leg1.get(key)
+                # Prefer strictly shorter total time; on tie, prefer riding leg1 further (e.g. transfer at 瑞芳 instead of 暖暖)
+                if prev is None or total_min < prev["total_min"] or (
+                    total_min == prev["total_min"] and d1 > prev["leg1"]["duration_min"]
+                ):
+                    departed = target_date == today and dep1_m < now_min
+                    best_by_leg1[key] = {
+                        "dep_time": dep1,
+                        "arr_time": arr2,
+                        "total_min": total_min,
+                        "wait_min": wait,
+                        "departed": departed,
+                        "transfer_station": {"id": mid, "name": mid_name},
+                        "leg1": {
+                            "train_no": tr1["no"],
+                            "train_type": tr1["type"],
+                            "dep_time": dep1,
+                            "arr_time": arr_mid,
+                            "duration_min": d1,
+                        },
+                        "leg2": {
+                            "train_no": tr2["no"],
+                            "train_type": tr2["type"],
+                            "dep_time": dep_mid,
+                            "arr_time": arr2,
+                            "duration_min": d2,
+                        },
+                    }
+
+        all_xfers = sorted(best_by_leg1.values(), key=lambda x: (_hhmm_to_min(x["dep_time"]) or 9999, x["total_min"]))
+        # Prune dominated itineraries (departs earlier or same time yet arrives strictly later than another option)
+        pruned: list[dict[str, Any]] = []
+        for cand in all_xfers:
+            cand_arr = (_hhmm_to_min(cand["dep_time"]) or 0) + cand["total_min"]
+            dominated = False
+            for other in all_xfers:
+                if other is cand:
+                    continue
+                o_dep = _hhmm_to_min(other["dep_time"]) or 0
+                c_dep = _hhmm_to_min(cand["dep_time"]) or 0
+                o_arr = o_dep + other["total_min"]
+                if o_dep >= c_dep and o_arr < cand_arr and (o_dep - c_dep) <= 20:
+                    dominated = True
+                    break
+            if not dominated:
+                pruned.append(cand)
+
+        total_count = len(pruned)
+        if target_date == today and not show_all:
+            upcoming = [x for x in pruned if (_hhmm_to_min(x["dep_time"]) or 0) >= now_min - 10]
+            return upcoming[:15], total_count
+        return pruned, total_count
 
     def list_stations(
         self,
@@ -194,12 +529,28 @@ class RailService:
         error: Optional[str] = None
 
         if m == "TRA":
+            ck = f"tra_lb:{sid}"
+            raw = None
             try:
                 raw = self._tdx_get(
                     TRA_LIVEBOARD_URL.format(station=sid),
-                    cache_key=f"tra_lb:{sid}",
+                    cache_key=ck,
                     ttl=LIVEBOARD_TTL_SEC,
+                    priority=0,
+                    max_wait=6.0,
                 )
+            except Exception as exc:
+                with self._mem_lock:
+                    stale = self._mem_cache.get(ck)
+                if stale and (time.time() - stale[0]) <= LIVEBOARD_STALE_MAX_SEC:
+                    raw = stale[2]
+                    mins_ago = max(1, round((time.time() - stale[0]) / 60))
+                    error = f"查詢太頻繁，稍等一下（目前顯示約 {mins_ago} 分鐘前的資料）"
+                else:
+                    logger.warning("TRA liveboard failed for %s: %s", sid, exc)
+                    error = str(exc) if isinstance(exc, TdxRateLimitError) else "台鐵即時看板暫時無法取得，請稍後再試"
+
+            if raw is not None:
                 rows = raw.get("StationLiveBoards", raw) if isinstance(raw, dict) else raw
                 for row in rows or []:
                     dep = str(
@@ -227,41 +578,40 @@ class RailService:
                         }
                     )
                 trains.sort(key=lambda x: (_hhmm_to_min(x["departure_time"]) or 9999))
-            except Exception as exc:
-                logger.warning("TRA liveboard failed for %s: %s", sid, exc)
-                error = "台鐵即時看板暫時無法取得，請稍後再試"
-        else:  # THSR
+        else:  # THSR — compute locally from the 1x/day full timetable (0 extra TDX calls!)
             try:
-                rows = self._tdx_get(
-                    THSR_STATION_TIMETABLE_URL.format(station=sid, date=today),
-                    cache_key=f"thsr_st:{sid}:{today}",
-                    ttl=STATION_TT_TTL_SEC,
-                )
-                for row in rows or []:
-                    dep = str(row.get("DepartureTime") or "")[:5]
-                    d_min = _hhmm_to_min(dep)
-                    if d_min is None or d_min < now_min - 5:
-                        continue
-                    direction = int(row.get("Direction") or 0)
-                    end_name = (row.get("EndingStationName") or {}).get("Zh_tw", "").strip()
-                    trains.append(
-                        {
-                            "train_no": str(row.get("TrainNo") or ""),
-                            "train_type": "台灣高鐵",
-                            "direction": direction,
-                            "direction_label": "南下" if direction == 0 else "北上",
-                            "ending_station": end_name,
-                            "departure_time": dep,
-                            "delay_min": 0,
-                            "status_label": "表定發車",
-                            "is_delayed": False,
-                        }
-                    )
-                trains.sort(key=lambda x: (_hhmm_to_min(x["departure_time"]) or 9999))
-                trains = trains[:16]
+                daily = self._get_thsr_daily_schedule(today)
+                if daily is not None:
+                    for tr in daily:
+                        for s in tr["stops"]:
+                            if s[0] != sid:
+                                continue
+                            dep = s[2]
+                            d_min = _hhmm_to_min(dep)
+                            if d_min is None or d_min < now_min - 5:
+                                continue
+                            direction = int(tr.get("dir") or 0)
+                            trains.append(
+                                {
+                                    "train_no": tr["no"],
+                                    "train_type": "台灣高鐵",
+                                    "direction": direction,
+                                    "direction_label": "南下" if direction == 0 else "北上",
+                                    "ending_station": tr.get("end") or "",
+                                    "departure_time": dep,
+                                    "delay_min": 0,
+                                    "status_label": "表定發車",
+                                    "is_delayed": False,
+                                }
+                            )
+                            break
+                    trains.sort(key=lambda x: (_hhmm_to_min(x["departure_time"]) or 9999))
+                    trains = trains[:16]
+                else:
+                    error = "尚未設定 TDX 憑證，無法取得高鐵時刻表"
             except Exception as exc:
                 logger.warning("THSR station timetable failed for %s: %s", sid, exc)
-                error = "高鐵站別時刻表暫時無法取得，請稍後再試"
+                error = str(exc) if isinstance(exc, TdxRateLimitError) else "高鐵站別時刻表暫時無法取得，請稍後再試"
 
         return {
             "mode": m,
@@ -278,6 +628,8 @@ class RailService:
                 cache_key=f"thsr_fare:{origin_id}:{dest_id}",
                 ttl=FARE_TTL_SEC,
                 use_disk_cache=True,
+                priority=1,
+                max_wait=2.5,
             )
             fares: dict[str, int] = {}
             rows = raw if isinstance(raw, list) else []
@@ -297,6 +649,37 @@ class RailService:
         except Exception:
             return {}
 
+    def _get_tra_fares(self, origin_id: str, dest_id: str) -> dict[str, int]:
+        """Fetch TRA adult fares (自強 / 莒光 / 區間) cached for 7 days; never fails the timetable."""
+        try:
+            raw = self._tdx_get(
+                TRA_OD_FARE_URL.format(origin=origin_id, dest=dest_id),
+                cache_key=f"tra_fare:{origin_id}:{dest_id}",
+                ttl=FARE_TTL_SEC,
+                use_disk_cache=True,
+                priority=1,
+                max_wait=2.5,
+            )
+            rows = raw.get("ODFares", raw) if isinstance(raw, dict) else raw
+            fares: dict[str, int] = {}
+            for row in rows or []:
+                # TrainType: 1=太魯閣/普悠瑪/自強3000, 3=自強, 4=莒光, 6=區間/區間快
+                tt = int(row.get("TrainType") or 0)
+                for f in row.get("Fares") or []:
+                    if int(f.get("TicketType") or 1) == 1 and int(f.get("FareClass") or 1) == 1:
+                        price = int(f.get("Price") or 0)
+                        if price <= 0:
+                            continue
+                        if tt in (1, 2, 3) and "tze_chiang" not in fares:
+                            fares["tze_chiang"] = price
+                        elif tt == 4 and "chu_kuang" not in fares:
+                            fares["chu_kuang"] = price
+                        elif tt in (5, 6) and "local" not in fares:
+                            fares["local"] = price
+            return fares
+        except Exception:
+            return {}
+
     def search_timetable(
         self,
         mode: str,
@@ -304,6 +687,7 @@ class RailService:
         dest_id: str,
         date_str: str = "",
         show_all: bool = False,
+        express_only: bool = False,
     ) -> dict[str, Any]:
         m = (mode or "THSR").upper().strip()
         oid = str(origin_id or "").strip()
@@ -321,75 +705,166 @@ class RailService:
         now_min = now_dt.hour * 60 + now_dt.minute
 
         all_trains: list[dict[str, Any]] = []
+        transfers: list[dict[str, Any]] = []
+        total_transfers = 0
         fares: dict[str, int] = {}
+        data_source = "tdx"
 
         if m == "THSR":
-            rows = self._tdx_get(
-                THSR_OD_TIMETABLE_URL.format(origin=oid, dest=did, date=target_date),
-                cache_key=f"thsr_od:{oid}:{did}:{target_date}",
-                ttl=TIMETABLE_TTL_SEC,
-            )
-            fares = self._get_thsr_fares(oid, did)
-            for row in rows or []:
-                info = row.get("DailyTrainInfo") or {}
-                os_stop = row.get("OriginStopTime") or {}
-                ds_stop = row.get("DestinationStopTime") or {}
-                dep = str(os_stop.get("DepartureTime") or "")[:5]
-                arr = str(ds_stop.get("ArrivalTime") or "")[:5]
-                dur = _duration_min(dep, arr)
-                all_trains.append(
-                    {
-                        "train_no": str(info.get("TrainNo") or ""),
-                        "train_type": "台灣高鐵",
-                        "dep_time": dep,
-                        "arr_time": arr,
-                        "duration_min": dur,
-                        "delay_min": 0,
-                        "status_label": "表定",
-                    }
+            daily = self._get_thsr_daily_schedule(target_date)
+            if daily is not None:
+                data_source = "thsr_daily_local"
+                for tr in daily:
+                    stops = tr["stops"]
+                    o_stop = None
+                    d_stop = None
+                    for i, s in enumerate(stops):
+                        if s[0] == oid:
+                            o_stop = (i, s)
+                        elif s[0] == did and o_stop is not None:
+                            d_stop = (i, s)
+                            break
+                    if o_stop is None or d_stop is None:
+                        continue
+                    dep = o_stop[1][2]
+                    arr = d_stop[1][1]
+                    dur = _duration_min(dep, arr)
+                    dep_m = _hhmm_to_min(dep)
+                    departed = target_date == today and dep_m is not None and dep_m < now_min
+                    all_trains.append(
+                        {
+                            "train_no": tr["no"],
+                            "train_type": "台灣高鐵",
+                            "dep_time": dep,
+                            "arr_time": arr,
+                            "duration_min": dur,
+                            "delay_min": 0,
+                            "departed": departed,
+                            "status_label": "已開" if departed else "表定",
+                        }
+                    )
+            else:
+                rows = self._tdx_get(
+                    THSR_OD_TIMETABLE_URL.format(origin=oid, dest=did, date=target_date),
+                    cache_key=f"thsr_od:{oid}:{did}:{target_date}",
+                    ttl=TIMETABLE_TTL_SEC,
+                    priority=0,
                 )
-        else:  # TRA
-            raw = self._tdx_get(
-                TRA_OD_TIMETABLE_URL.format(origin=oid, dest=did, date=target_date),
-                cache_key=f"tra_od:{oid}:{did}:{target_date}",
-                ttl=TIMETABLE_TTL_SEC,
-            )
-            rows = raw.get("TrainTimetables", raw) if isinstance(raw, dict) else raw
-            # Overlay live delay when querying today
+                for row in rows or []:
+                    info = row.get("DailyTrainInfo") or {}
+                    os_stop = row.get("OriginStopTime") or {}
+                    ds_stop = row.get("DestinationStopTime") or {}
+                    dep = str(os_stop.get("DepartureTime") or "")[:5]
+                    arr = str(ds_stop.get("ArrivalTime") or "")[:5]
+                    dur = _duration_min(dep, arr)
+                    dep_m = _hhmm_to_min(dep)
+                    departed = target_date == today and dep_m is not None and dep_m < now_min
+                    all_trains.append(
+                        {
+                            "train_no": str(info.get("TrainNo") or ""),
+                            "train_type": "台灣高鐵",
+                            "dep_time": dep,
+                            "arr_time": arr,
+                            "duration_min": dur,
+                            "delay_min": 0,
+                            "departed": departed,
+                            "status_label": "已開" if departed else "表定",
+                        }
+                    )
+            fares = self._get_thsr_fares(oid, did)
+        else:  # TRA — prefer official keyless ODS daily JSON (0 TDX calls + supports 1-transfer routing!)
             delay_by_no: dict[str, int] = {}
             if target_date == today:
-                lb = self.get_station_liveboard("TRA", oid)
-                if lb:
-                    for t in lb.get("trains") or []:
-                        delay_by_no[t["train_no"]] = int(t.get("delay_min") or 0)
+                with self._mem_lock:
+                    lb_hit = self._mem_cache.get(f"tra_lb:{oid}")
+                if lb_hit and time.time() < lb_hit[1]:
+                    lb_rows = lb_hit[2].get("StationLiveBoards", lb_hit[2]) if isinstance(lb_hit[2], dict) else lb_hit[2]
+                    for r in lb_rows or []:
+                        delay_by_no[str(r.get("TrainNo") or "")] = int(r.get("DelayTime") or 0)
 
-            for row in rows or []:
-                info = row.get("TrainInfo") or {}
-                stops = row.get("StopTimes") or []
-                if len(stops) < 2:
-                    continue
-                dep = str(stops[0].get("DepartureTime") or "")[:5]
-                arr = str(stops[-1].get("ArrivalTime") or "")[:5]
-                tno = str(info.get("TrainNo") or "")
-                delay = delay_by_no.get(tno, 0)
-                all_trains.append(
-                    {
-                        "train_no": tno,
-                        "train_type": _clean_tra_type((info.get("TrainTypeName") or {}).get("Zh_tw", "")),
-                        "dep_time": dep,
-                        "arr_time": arr,
-                        "duration_min": _duration_min(dep, arr),
-                        "delay_min": delay,
-                        "status_label": f"誤點 {delay} 分" if delay > 0 else ("準點" if tno in delay_by_no else "表定"),
-                    }
+            daily = self._get_tra_daily_schedule(target_date)
+            if daily is not None:
+                data_source = "tra_ods_local"
+                for tr in daily:
+                    stops = tr["stops"]
+                    o_stop = None
+                    d_stop = None
+                    for i, s in enumerate(stops):
+                        if s[0] == oid:
+                            o_stop = (i, s)
+                        elif s[0] == did and o_stop is not None:
+                            d_stop = (i, s)
+                            break
+                    if o_stop is None or d_stop is None:
+                        continue
+                    dep = o_stop[1][2]
+                    arr = d_stop[1][1]
+                    tno = tr["no"]
+                    delay = delay_by_no.get(tno, 0)
+                    dep_m = _hhmm_to_min(dep)
+                    departed = target_date == today and dep_m is not None and (dep_m + delay) < now_min
+                    status = "已開" if departed else (f"誤點 {delay} 分" if delay > 0 else ("準點" if tno in delay_by_no else "表定"))
+                    all_trains.append(
+                        {
+                            "train_no": tno,
+                            "train_type": tr["type"],
+                            "dep_time": dep,
+                            "arr_time": arr,
+                            "duration_min": _duration_min(dep, arr),
+                            "delay_min": delay,
+                            "departed": departed,
+                            "status_label": status,
+                        }
+                    )
+                if not all_trains:
+                    transfers, total_transfers = self._find_tra_transfers(
+                        daily, oid, did, target_date, today, now_min, show_all=show_all
+                    )
+            else:
+                raw = self._tdx_get(
+                    TRA_OD_TIMETABLE_URL.format(origin=oid, dest=did, date=target_date),
+                    cache_key=f"tra_od:{oid}:{did}:{target_date}",
+                    ttl=TIMETABLE_TTL_SEC,
+                    priority=0,
                 )
+                rows = raw.get("TrainTimetables", raw) if isinstance(raw, dict) else raw
+                for row in rows or []:
+                    info = row.get("TrainInfo") or {}
+                    stops = row.get("StopTimes") or []
+                    if len(stops) < 2:
+                        continue
+                    dep = str(stops[0].get("DepartureTime") or "")[:5]
+                    arr = str(stops[-1].get("ArrivalTime") or "")[:5]
+                    tno = str(info.get("TrainNo") or "")
+                    delay = delay_by_no.get(tno, 0)
+                    dep_m = _hhmm_to_min(dep)
+                    departed = target_date == today and dep_m is not None and (dep_m + delay) < now_min
+                    status = "已開" if departed else (f"誤點 {delay} 分" if delay > 0 else ("準點" if tno in delay_by_no else "表定"))
+                    all_trains.append(
+                        {
+                            "train_no": tno,
+                            "train_type": _clean_tra_type((info.get("TrainTypeName") or {}).get("Zh_tw", "")),
+                            "dep_time": dep,
+                            "arr_time": arr,
+                            "duration_min": _duration_min(dep, arr),
+                            "delay_min": delay,
+                            "departed": departed,
+                            "status_label": status,
+                        }
+                    )
+
+            if all_trains or transfers:
+                fares = self._get_tra_fares(oid, did)
 
         all_trains.sort(key=lambda x: (_hhmm_to_min(x["dep_time"]) or 9999))
+        # Apply express_only filter BEFORE slicing to 20 upcoming trains!
+        filtered = [t for t in all_trains if "區間" not in t["train_type"]] if (m == "TRA" and express_only) else all_trains
         if target_date == today and not show_all:
-            upcoming = [t for t in all_trains if (_hhmm_to_min(t["dep_time"]) or 0) >= now_min - 10]
+            upcoming = [t for t in filtered if (_hhmm_to_min(t["dep_time"]) or 0) >= now_min - 10]
             shown = upcoming[:20]
         else:
-            shown = all_trains[:40]
+            # show_all returns EVERY train of the day (no 40-train truncation)
+            shown = filtered
 
         return {
             "mode": m,
@@ -399,8 +874,13 @@ class RailService:
             "origin": orig,
             "dest": dest,
             "fares": fares,
+            "express_only": bool(express_only),
+            "data_source": data_source,
             "total_trains": len(all_trains),
+            "filtered_total": len(filtered),
             "trains": shown,
+            "transfers": transfers,
+            "total_transfers": total_transfers,
         }
 
 

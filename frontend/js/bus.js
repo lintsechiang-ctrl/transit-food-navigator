@@ -737,6 +737,18 @@ function renderMultiModalPlans(data) {
               </div>
             `;
           }
+          if (leg.type === "intercity_rail") {
+            const isThsr = leg.mode === "THSR";
+            return `
+              <div class="plan-leg-mrt">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <strong>${isThsr ? "🚄" : "🚆"} ${escapeHtml(leg.origin_name)}站 → ${escapeHtml(leg.dest_name)}站（車程約 ${leg.est_ride_min} 分）</strong>
+                  <button class="btn btn-primary btn-sm js-open-intercity-rail" data-mode="${escapeHtml(leg.mode)}" data-orig="${escapeHtml(leg.origin_id)}" data-dest="${escapeHtml(leg.dest_id)}" type="button">${isThsr ? "🚄 查高鐵班次與票價" : "🚆 查台鐵班次與票價"}</button>
+                </div>
+                <div class="meta-line" style="margin-top:4px;">起點距${escapeHtml(leg.origin_name)}站約 ${((leg.origin_dist_m || 0) / 1000).toFixed(1)} 公里・終點距${escapeHtml(leg.dest_name)}站約 ${((leg.dest_dist_m || 0) / 1000).toFixed(1)} 公里</div>
+              </div>
+            `;
+          }
           if (leg.type === "mrt") {
             const fromSt = leg.from_station || {};
             const toSt = leg.to_station || {};
@@ -994,6 +1006,17 @@ function renderMultiModalPlans(data) {
   resultsEl.querySelectorAll(".js-direct-open-route").forEach((row) => {
     row.addEventListener("click", () => {
       openBusRoute(row.dataset.route, row.dataset.gb, "direct");
+    });
+  });
+
+  resultsEl.querySelectorAll(".js-open-intercity-rail").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      window.dispatchEvent(
+        new CustomEvent("twtf:open-rail", {
+          detail: { mode: btn.dataset.mode, origin: btn.dataset.orig, dest: btn.dataset.dest },
+        })
+      );
     });
   });
 

@@ -451,6 +451,19 @@ export async function loadNearbyStops(lat, lon) {
     activePoleId = null;
     renderStopMarkers();
     renderStopsSheet();
+    if (data.warning) {
+      showToast(`⚠️ ${data.warning}`, 6000);
+      if (!nearbyStops.length) {
+        countEl.textContent = "查詢受限";
+        body.innerHTML = `<div class="empty-state">⚠️ ${escapeHtml(data.warning)}</div>`;
+      } else {
+        const warnBanner = document.createElement("div");
+        warnBanner.className = "mrt-exit-hint";
+        warnBanner.style.marginBottom = "8px";
+        warnBanner.textContent = `⚠️ ${data.warning}`;
+        body.prepend(warnBanner);
+      }
+    }
   } catch (err) {
     countEl.textContent = "載入失敗";
     body.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
@@ -759,7 +772,12 @@ function bindSheetActions(container) {
   });
   container.querySelectorAll(".js-open-route").forEach((row) => {
     row.addEventListener("click", () => {
-      if (onOpenRouteCb) onOpenRouteCb(row.dataset.route, row.dataset.gb);
+      const rk = row.dataset.route || "";
+      if (rk.startsWith("TDX:")) {
+        showToast("外縣市公車即時到站已顯示於上方（詳細站序與下車提醒目前僅支援雙北）");
+        return;
+      }
+      if (onOpenRouteCb) onOpenRouteCb(rk, row.dataset.gb);
     });
   });
   container.querySelectorAll(".js-pole-food").forEach((btn) => {

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from collections import deque
 import logging
 import threading
 import time
-from typing import Any
+from typing import Any, Optional
 
 import requests
 
@@ -16,19 +17,114 @@ logger = logging.getLogger(__name__)
 TDX_TOKEN_URL = "https://tdx.transportdata.tw/auth/realms/TDXConnect/protocol/openid-connect/token"
 TDX_METRO_LIVEBOARD_URL = "https://tdx.transportdata.tw/api/basic/v2/Rail/Metro/LiveBoard/{operator}"
 TOKEN_CACHE_KEY = "tdx_access_token_v1"
-LIVEBOARD_TTL_SECONDS = 20
-STALE_FALLBACK_MAX_SECONDS = 180
+LIVEBOARD_TTL_SECONDS = 25
+STALE_FALLBACK_MAX_SECONDS = 300
 RETRY_BACKOFF_SECONDS = 15
+MIN_REQUEST_SPACING_SECONDS = 0.8
+RATE_LIMIT_WINDOW_SECONDS = 61.0
+RATE_LIMIT_MAX_PER_MIN = 5
+
+
+class TdxRateLimitError(RuntimeError):
+    """Raised when TDX rate limit (5 req/min) is exceeded or returns HTTP 429."""
 
 
 class TdxService:
-    """Fetches TDX Metro LiveBoard data with 23h token caching, single-flight lock, and 429 fallback."""
+    """Fetches TDX data with 23h token caching, shared 5/min sliding-window throttle, single-flight lock, and 429 fallback."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._throttle_cond = threading.Condition()
+        self._req_timestamps: deque[float] = deque()
+        self._last_req_at: float = 0.0
+        self._global_backoff_until: float = 0.0
+        self._high_priority_waiters: int = 0
         self._op_locks: dict[str, threading.Lock] = {}
         self._board_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self._retry_after: dict[str, float] = {}
+
+    def _acquire_slot(self, *, priority: int = 1, max_wait: float = 14.0) -> None:
+        """Reserve a request slot within the shared 5 req/min sliding window.
+
+        priority=0 (live bus ETA / MRT liveboard) goes ahead of priority=1 (static/fare lookups).
+        Raises TdxRateLimitError if waiting would exceed max_wait.
+        """
+        deadline = time.monotonic() + max(0.0, float(max_wait))
+        is_high = priority <= 0
+        with self._throttle_cond:
+            if is_high:
+                self._high_priority_waiters += 1
+            try:
+                while True:
+                    now = time.monotonic()
+                    while self._req_timestamps and (now - self._req_timestamps[0]) >= RATE_LIMIT_WINDOW_SECONDS:
+                        self._req_timestamps.popleft()
+
+                    wait_for = 0.0
+                    if now < self._global_backoff_until:
+                        wait_for = max(wait_for, self._global_backoff_until - now)
+                    if len(self._req_timestamps) >= RATE_LIMIT_MAX_PER_MIN:
+                        wait_for = max(wait_for, (self._req_timestamps[0] + RATE_LIMIT_WINDOW_SECONDS) - now)
+                    spacing = MIN_REQUEST_SPACING_SECONDS - (now - self._last_req_at)
+                    if spacing > 0:
+                        wait_for = max(wait_for, spacing)
+                    # Yield to high-priority live ETA / MRT callers when slots are scarce
+                    if not is_high and self._high_priority_waiters > 0 and len(self._req_timestamps) >= RATE_LIMIT_MAX_PER_MIN - 1:
+                        wait_for = max(wait_for, 0.5)
+
+                    if wait_for <= 0.0:
+                        self._req_timestamps.append(now)
+                        self._last_req_at = now
+                        return
+
+                    remaining = deadline - now
+                    if wait_for > remaining:
+                        raise TdxRateLimitError("查詢太頻繁，稍等一下（TDX 每分鐘上限 5 次）")
+                    self._throttle_cond.wait(timeout=min(wait_for, 1.0))
+            finally:
+                if is_high:
+                    self._high_priority_waiters -= 1
+                self._throttle_cond.notify_all()
+
+    def request_json(
+        self,
+        url: str,
+        *,
+        params: Optional[dict[str, Any]] = None,
+        timeout: int = 15,
+        priority: int = 1,
+        max_wait: float = 14.0,
+    ) -> Any:
+        """Shared throttled TDX GET with priority queueing, 401 refresh, and 429 backoff."""
+        if not self.is_configured:
+            raise RuntimeError("尚未設定 TDX 憑證")
+        token = self._get_access_token()
+        req_params = {"$format": "JSON", **(params or {})}
+
+        for attempt in range(2):
+            self._acquire_slot(priority=priority, max_wait=max_wait if attempt == 0 else min(max_wait, 3.0))
+            hdr = {
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json",
+                "Accept-Encoding": "gzip",
+            }
+            resp = requests.get(url, params=req_params, headers=hdr, timeout=timeout)
+            if resp.status_code == 401 and attempt == 0:
+                cache_store.set(TOKEN_CACHE_KEY, "", 1)
+                token = self._get_access_token()
+                continue
+            if resp.status_code == 429:
+                retry_hdr = resp.headers.get("Retry-After")
+                try:
+                    backoff = max(3.0, min(20.0, float(retry_hdr))) if retry_hdr else 12.0
+                except (TypeError, ValueError):
+                    backoff = 12.0
+                with self._throttle_cond:
+                    self._global_backoff_until = max(self._global_backoff_until, time.monotonic() + backoff)
+                raise TdxRateLimitError("查詢太頻繁，稍等一下（TDX 每分鐘上限 5 次）")
+            resp.raise_for_status()
+            return resp.json()
+        raise TdxRateLimitError("查詢太頻繁，稍等一下（TDX 每分鐘上限 5 次）")
 
     @property
     def is_configured(self) -> bool:
@@ -92,29 +188,8 @@ class TdxService:
                     return hit[1]
 
             try:
-                token = self._get_access_token()
                 url = TDX_METRO_LIVEBOARD_URL.format(operator=op)
-                resp = requests.get(
-                    url,
-                    params={"$format": "JSON"},
-                    headers={
-                        "authorization": f"Bearer {token}",
-                        "accept-encoding": "gzip",
-                    },
-                    timeout=12,
-                )
-                if resp.status_code == 401:
-                    # Refresh token once on 401
-                    cache_store.set(TOKEN_CACHE_KEY, "", 1)
-                    token = self._get_access_token()
-                    resp = requests.get(
-                        url,
-                        params={"$format": "JSON"},
-                        headers={"authorization": f"Bearer {token}"},
-                        timeout=12,
-                    )
-                resp.raise_for_status()
-                data = resp.json()
+                data = self.request_json(url, timeout=12, priority=0, max_wait=6.0)
                 if not isinstance(data, list):
                     data = []
             except Exception:

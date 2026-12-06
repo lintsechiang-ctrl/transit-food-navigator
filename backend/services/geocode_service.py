@@ -115,6 +115,12 @@ def _call_photon(q: str, bias_lat: Optional[float], bias_lon: Optional[float], l
         if not _in_taiwan_bbox(lat, lon):
             continue
         props = f.get("properties") or {}
+        cc = str(props.get("countrycode") or "").strip().upper()
+        if cc and cc != "TW":
+            continue
+        country_blob = f"{props.get('country') or ''} {props.get('state') or ''} {props.get('city') or ''}"
+        if any(bad in country_blob for bad in ("中国", "中國", "福建", "廈門", "厦门", "漳州", "泉州", "廣東", "广东", "浙江", "China")):
+            continue
         name = (props.get("name") or props.get("street") or q).strip()
         addr_parts = [
             props.get("city") or props.get("county") or "",
@@ -231,7 +237,7 @@ def search_address_or_shop(
             cache_store.set(ac_key, payload, GEOCODE_CACHE_SECONDS)
         return payload
 
-    cache_key = f"geocode:{q.lower()}"
+    cache_key = f"geocode:v2:{q.lower()}"
     cached = cache_store.get(cache_key)
     if isinstance(cached, dict):
         return {**cached, "places": prefer_nearby(cached.get("places") or [], bias_lat, bias_lon)}
@@ -268,6 +274,19 @@ def search_address_or_shop(
         source = "osm_free"
 
     results = prefer_nearby(results, bias_lat, bias_lon)
+    # Deduplicate same-name places within ~300m (e.g. Photon + Nominatim returning two identical 駁二 entries)
+    deduped: list[dict[str, Any]] = []
+    for item in results:
+        norm_n = (item.get("name") or "").strip().lower().replace("臺", "台").replace(" ", "")
+        is_dup = False
+        for kept in deduped:
+            kept_n = (kept.get("name") or "").strip().lower().replace("臺", "台").replace(" ", "")
+            if norm_n == kept_n and haversine_m(item["lat"], item["lon"], kept["lat"], kept["lon"]) <= 550.0:
+                is_dup = True
+                break
+        if not is_dup:
+            deduped.append(item)
+    results = deduped[:limit]
     payload = {"places": results, "source": source}
     if results:
         cache_store.set(cache_key, payload, GEOCODE_CACHE_SECONDS)

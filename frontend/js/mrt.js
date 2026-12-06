@@ -94,6 +94,21 @@ export function initMrtModule({ onOpenRoute, onOpenFood }) {
   searchInput.addEventListener("input", () => loadStationList());
 
   document.getElementById("mrt-back-btn").addEventListener("click", showStationListPane);
+
+  window.addEventListener("twtf:open-rail", (e) => {
+    const d = e.detail || {};
+    if (!isRailSystem(d.mode)) return;
+    activeSystem = d.mode;
+    if (d.origin) railOdState[d.mode].origin = d.origin;
+    if (d.dest) railOdState[d.mode].dest = d.dest;
+    tabsEl.querySelectorAll(".system-tab").forEach((b) => b.classList.toggle("active", b.dataset.sys === activeSystem));
+    document.querySelector('.nav-btn[data-view="mrt"]')?.click();
+    showStationListPane();
+    loadStationList().then(() => {
+      document.getElementById("rail-od-search")?.click();
+    });
+  });
+
   loadStationList();
 }
 
@@ -568,12 +583,15 @@ async function loadRailListAndOd(mode, q) {
       outEl.innerHTML = '<div class="skeleton"></div>';
       try {
         const res = await apiFetch(
-          `/api/rail/timetable?mode=${encodeURIComponent(mode)}&origin=${encodeURIComponent(od.origin)}&dest=${encodeURIComponent(od.dest)}&date=${encodeURIComponent(od.date)}${showAll ? "&all=1" : ""}`
+          `/api/rail/timetable?mode=${encodeURIComponent(mode)}&origin=${encodeURIComponent(od.origin)}&dest=${encodeURIComponent(od.dest)}&date=${encodeURIComponent(od.date)}${showAll ? "&all=1" : ""}${!isThsr && od.expressOnly ? "&express=1" : ""}`
         );
         const fares = res.fares || {};
         const fareParts = [];
         if (fares.standard) fareParts.push(`標準車廂 NT$${fares.standard}`);
         if (fares.non_reserved) fareParts.push(`自由座 NT$${fares.non_reserved}`);
+        if (fares.tze_chiang) fareParts.push(`自強 NT$${fares.tze_chiang}`);
+        if (fares.chu_kuang) fareParts.push(`莒光 NT$${fares.chu_kuang}`);
+        if (fares.local) fareParts.push(`區間 NT$${fares.local}`);
         const fareLine = fareParts.length
           ? `<div class="meta-line" style="margin:4px 0;color:var(--brand-dark);font-weight:700;">🎫 成人單程：${fareParts.join("・")}</div>`
           : "";
@@ -584,15 +602,24 @@ async function loadRailListAndOd(mode, q) {
               ${hint.link ? `<button class="btn btn-soft btn-sm js-thsr-xfer-jump" type="button">${escapeHtml(hint.link.label)}</button>` : ""}
             </div>`
           : "";
-        let trains = res.trains || [];
-        if (!isThsr && od.expressOnly) {
-          trains = trains.filter((t) => !String(t.train_type || "").includes("區間"));
-        }
+        const trains = res.trains || [];
+        const transfers = res.transfers || [];
+        const hasTransfers = !trains.length && transfers.length > 0;
+        const noDirectMsg =
+          res.total_trains === 0 && !res.total_transfers
+            ? `此起訖站無${isThsr ? "高鐵" : "台鐵"}直達或一次轉乘班次`
+            : res.total_trains === 0 && res.total_transfers > 0
+            ? "今日已無後續轉乘班次，可點下方「顯示今日全部轉乘班次」或切換明天日期"
+            : od.expressOnly && res.filtered_total === 0
+            ? "此區間今日無對號車直達班次，請取消「⚡ 只看對號車」查看區間車"
+            : res.is_today
+            ? "今日已無後續班次，可點下方「顯示今日全部班次」或切換明天日期"
+            : "該日期查無班次";
         const rowsHtml = trains.length
           ? trains
               .map(
                 (t) => `
-              <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-top:1px solid var(--border);gap:8px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-top:1px solid var(--border);gap:8px;${t.departed ? "opacity:0.6;" : ""}">
                 <div>
                   <span class="mrt-code-badge" style="background:${badgeColor};color:#fff;">${escapeHtml(t.train_type)}</span>
                   <strong style="margin-left:4px;">${escapeHtml(t.train_no)}</strong>
@@ -602,15 +629,46 @@ async function loadRailListAndOd(mode, q) {
                   </div>
                 </div>
                 <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
-                  <span class="eta-pill ${t.delay_min > 0 ? "arriving" : "eta"}">${escapeHtml(t.status_label)}</span>
-                  <button class="btn btn-soft btn-sm js-rail-share" data-share="${escapeHtml(`${isThsr ? "🚄 高鐵" : "🚆 台鐵"} ${t.train_type} #${t.train_no}｜${res.date} ${res.origin.name} ${t.dep_time} → ${res.dest.name} ${t.arr_time}（${t.duration_min ?? "?"}分${fares.standard ? `・標準 NT$${fares.standard}` : ""}）`)}" type="button" title="複製班次給旅伴">📋</button>
+                  <span class="eta-pill ${t.departed ? "unknown" : t.delay_min > 0 ? "arriving" : "eta"}">${escapeHtml(t.status_label)}</span>
+                  <button class="btn btn-soft btn-sm js-rail-share" data-share="${escapeHtml(`${isThsr ? "🚄 高鐵" : "🚆 台鐵"} ${t.train_type} #${t.train_no}｜${res.date} ${res.origin.name} ${t.dep_time} → ${res.dest.name} ${t.arr_time}（${t.duration_min ?? "?"}分${fares.standard ? `・標準 NT$${fares.standard}` : fares.tze_chiang ? `・自強 NT$${fares.tze_chiang}` : ""}）`)}" type="button" title="複製班次給旅伴">📋</button>
                 </div>
               </div>
             `
               )
               .join("")
-          : `<div class="empty-state" style="padding:12px;">${od.expressOnly ? "目前時段無對號車班次，可取消「只看對號車」或看全日班次" : "今日已無後續班次，可點下方「看全日班次」或切換明天日期"}</div>`;
+          : hasTransfers
+          ? `<div class="mrt-exit-hint" style="margin:6px 0;">🔄 此區間無直達車，已為您規劃 <strong>台鐵轉乘一次</strong> 方案：</div>` +
+            transfers
+              .map((xf) => {
+                const l1 = xf.leg1 || {};
+                const l2 = xf.leg2 || {};
+                const ts = xf.transfer_station || {};
+                const shareTxt = `🚆 台鐵轉乘一次｜${res.date} ${res.origin.name} ${xf.dep_time} → ${res.dest.name} ${xf.arr_time}（共 ${xf.total_min} 分）\n① ${l1.train_type} #${l1.train_no}（${l1.dep_time}→${l1.arr_time} 至 ${ts.name}）\n🔄 於 ${ts.name} 轉乘（等 ${xf.wait_min} 分）\n② ${l2.train_type} #${l2.train_no}（${l2.dep_time}→${l2.arr_time}）`;
+                return `
+              <div style="padding:9px 0;border-top:1px solid var(--border);${xf.departed ? "opacity:0.6;" : ""}">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                  <div>
+                    <strong style="color:var(--text);font-size:14.5px;">${escapeHtml(xf.dep_time)} → ${escapeHtml(xf.arr_time)}</strong>
+                    <span class="meta-line">・共 ${xf.total_min} 分（${escapeHtml(ts.name)}轉乘 ${xf.wait_min} 分）</span>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                    <span class="eta-pill ${xf.departed ? "unknown" : "eta"}">${xf.departed ? "已開" : "轉乘 1 次"}</span>
+                    <button class="btn btn-soft btn-sm js-rail-share" data-share="${escapeHtml(shareTxt)}" type="button" title="複製轉乘行程給旅伴">📋</button>
+                  </div>
+                </div>
+                <div class="meta-line" style="margin-top:4px;line-height:1.5;">
+                  ① <span class="mrt-code-badge" style="background:${badgeColor};color:#fff;">${escapeHtml(l1.train_type)}</span> <strong>#${escapeHtml(l1.train_no)}</strong> ${escapeHtml(res.origin.name)} ${escapeHtml(l1.dep_time)} → ${escapeHtml(ts.name)} ${escapeHtml(l1.arr_time)}<br>
+                  ② <span class="mrt-code-badge" style="background:${badgeColor};color:#fff;">${escapeHtml(l2.train_type)}</span> <strong>#${escapeHtml(l2.train_no)}</strong> ${escapeHtml(ts.name)} ${escapeHtml(l2.dep_time)} → ${escapeHtml(res.dest.name)} ${escapeHtml(l2.arr_time)}
+                </div>
+              </div>
+            `;
+              })
+              .join("")
+          : `<div class="empty-state" style="padding:12px;">${noDirectMsg}</div>`;
 
+        const availCount = res.filtered_total ?? res.total_trains ?? 0;
+        const showAllDirect = res.is_today && !showAll && availCount > trains.length;
+        const showAllXfer = res.is_today && !showAll && res.total_trains === 0 && (res.total_transfers || 0) > transfers.length;
         outEl.innerHTML = `
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
             <strong style="font-size:14px;">${escapeHtml(res.origin.name)} → ${escapeHtml(res.dest.name)}（${escapeHtml(res.date)}）</strong>
@@ -620,8 +678,10 @@ async function loadRailListAndOd(mode, q) {
           ${transferHintHtml}
           ${rowsHtml}
           ${
-            res.is_today && !showAll && res.total_trains > (res.trains || []).length
-              ? `<button class="btn btn-outline btn-sm js-rail-show-all" style="width:100%;margin-top:8px;" type="button">顯示今日全部 ${res.total_trains} 班次</button>`
+            showAllDirect
+              ? `<button class="btn btn-outline btn-sm js-rail-show-all" style="width:100%;margin-top:8px;" type="button">顯示今日全部 ${availCount} 班次</button>`
+              : showAllXfer
+              ? `<button class="btn btn-outline btn-sm js-rail-show-all" style="width:100%;margin-top:8px;" type="button">顯示今日全部 ${res.total_transfers} 組轉乘班次</button>`
               : ""
           }
         `;

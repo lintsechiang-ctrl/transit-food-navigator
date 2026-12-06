@@ -281,11 +281,39 @@ def api_bus_nearby():
         return jsonify({"ok": False, "error": "無效的經緯度或半徑"}), 400
     stops = bus_service.get_nearby_physical_stops(lat, lon, radius_m=radius, limit=30)  # type: ignore[arg-type]
     source = "greater_taipei"
-    if not stops:
-        stops = tw_bus_service.get_nearby_physical_stops(lat, lon, radius_m=radius, limit=25)  # type: ignore[arg-type]
-        if stops:
-            source = "tdx_nationwide"
-    return jsonify({"ok": True, "lat": lat, "lon": lon, "radius": radius, "source": source, "stops": stops})
+    warning = None
+    # Query nationwide TDX buses when outside Greater Taipei OR in Keelung / Taoyuan border zones
+    # (so Keelung City buses & Taoyuan buses aren't hidden by overlapping New Taipei bus routes).
+    in_border_zone = (lon >= 121.68) or (lon <= 121.38) or (lat <= 24.91) or (lat >= 25.12)  # type: ignore[operator]
+    if not stops or in_border_zone:
+        tw_stops, tw_warn = tw_bus_service.get_nearby_with_status(lat, lon, radius_m=radius, limit=25)  # type: ignore[arg-type]
+        if tw_warn:
+            warning = tw_warn
+        if not stops:
+            stops = tw_stops
+            if stops:
+                source = "tdx_nationwide"
+        elif tw_stops:
+            # Merge non-Greater-Taipei routes (e.g. Keelung/Taoyuan city buses) without duplicating Taipei/NTPC poles
+            existing_names = {
+                (p.get("name") or "", r.get("route_name") or "")
+                for p in stops
+                for r in (p.get("routes") or [])
+            }
+            merged = list(stops)
+            for tp in tw_stops:
+                if tp.get("city") in ("TPE", "NWT", "004", "005"):
+                    continue
+                kept_routes = [
+                    r for r in (tp.get("routes") or [])
+                    if (tp.get("name") or "", r.get("route_name") or "") not in existing_names
+                ]
+                if kept_routes:
+                    merged.append({**tp, "routes": kept_routes})
+            merged.sort(key=lambda p: (p.get("distance_m") or 0, p.get("name") or ""))
+            stops = merged[:35]
+            source = "greater_taipei+tdx"
+    return jsonify({"ok": True, "lat": lat, "lon": lon, "radius": radius, "source": source, "warning": warning, "stops": stops})
 
 
 @app.get("/api/bus/route/search")
@@ -526,17 +554,27 @@ def api_rail_liveboard(mode: str, station_id: str):
 
 @app.get("/api/rail/timetable")
 def api_rail_timetable():
+    from backend.services.tdx_service import TdxRateLimitError
+
     mode = request.args.get("mode", "THSR")
     origin = request.args.get("origin", "")
     dest = request.args.get("dest", "")
     date_str = request.args.get("date", "")
     show_all = request.args.get("all") == "1"
+    express_only = request.args.get("express") == "1"
     try:
         data = rail_service.search_timetable(
-            mode=mode, origin_id=origin, dest_id=dest, date_str=date_str, show_all=show_all
+            mode=mode,
+            origin_id=origin,
+            dest_id=dest,
+            date_str=date_str,
+            show_all=show_all,
+            express_only=express_only,
         )
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
+    except TdxRateLimitError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 429
     except Exception as exc:
         logger.warning("Rail timetable lookup failed: %s", exc)
         return jsonify({"ok": False, "error": "高鐵／台鐵時刻表暫時無法取得，請稍後再試"}), 502
