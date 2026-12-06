@@ -10,6 +10,7 @@ import struct
 import threading
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 from urllib.parse import urlparse
 
@@ -17,6 +18,8 @@ import requests
 
 from backend.config import cache_store
 from backend.services.bus_service import bus_service
+
+TAIPEI_TZ = timezone(timedelta(hours=8))
 
 logger = logging.getLogger(__name__)
 
@@ -561,9 +564,16 @@ class AlertService:
 
             rem_txt = f"剩 {stops_rem} 站" if stops_rem is not None and stops_rem >= 0 else ""
             dist_txt = f"約 {dist_m}m" if dist_m is not None else ""
-            sep = "・" if rem_txt and dist_txt else ""
+            eta_txt = ""
+            if stops_rem is not None and stops_rem > 0:
+                est_by_stops = stops_rem * 1.4
+                est_by_dist = (dist_m / 280.0) if dist_m is not None and dist_m > 0 else est_by_stops
+                est_min = max(1, round(0.5 * est_by_stops + 0.5 * est_by_dist))
+                arr_hhmm = (datetime.now(TAIPEI_TZ) + timedelta(minutes=est_min)).strftime("%H:%M")
+                eta_txt = f"約 {est_min} 分（{arr_hhmm}）"
+            parts = [p for p in (rem_txt, dist_txt, eta_txt) if p]
             alert["status_text"] = (
-                f"{alert['route_name']} [{alert['bus_id']}] 近「{cur_stop}」➔ 下車「{alert['dest_stop_name']}」（{rem_txt}{sep}{dist_txt}）"
+                f"{alert['route_name']} [{alert['bus_id']}] 近「{cur_stop}」➔ 下車「{alert['dest_stop_name']}」（{'・'.join(parts)}）"
             )
 
             # Two-stage alighting alerts:

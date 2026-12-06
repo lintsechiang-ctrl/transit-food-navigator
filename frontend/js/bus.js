@@ -1176,30 +1176,48 @@ function renderDirectResults(data) {
 }
 
 export function renderFavoriteChips() {
-  const row = document.getElementById("bus-fav-chips");
-  if (!row) return;
   const favs = getFavoriteRoutes();
   const merged = [...favs];
   for (const d of DEFAULT_CHIPS) {
     if (!merged.some((m) => m.name === d.name)) merged.push(d);
   }
-  row.innerHTML = merged
+  const chipsMarkup = merged
     .map(
       (r) =>
-        `<button class="chip js-chip-route" data-q="${escapeHtml(r.name)}" data-key="${escapeHtml(r.route_key || "")}" type="button">${escapeHtml(r.name)}</button>`
+        `<button class="chip js-chip-route" data-q="${escapeHtml(r.name)}" data-key="${escapeHtml(r.route_key || "")}" type="button">🚌 ${escapeHtml(r.name)}</button>`
     )
     .join("");
 
-  row.querySelectorAll(".js-chip-route").forEach((ch) => {
-    ch.addEventListener("click", () => {
-      if (ch.dataset.key) {
-        openBusRoute(ch.dataset.key, "auto", "route");
-      } else {
-        document.getElementById("bus-route-input").value = ch.dataset.q;
-        searchBusRoutes(ch.dataset.q);
-      }
+  const row = document.getElementById("bus-fav-chips");
+  if (row) {
+    row.innerHTML = chipsMarkup;
+    row.querySelectorAll(".js-chip-route").forEach((ch) => {
+      ch.addEventListener("click", () => {
+        if (ch.dataset.key) {
+          openBusRoute(ch.dataset.key, "auto", "route");
+        } else {
+          document.getElementById("bus-route-input").value = ch.dataset.q;
+          searchBusRoutes(ch.dataset.q);
+        }
+      });
     });
-  });
+  }
+
+  const pinned = document.getElementById("bus-pinned-routes");
+  if (pinned) {
+    pinned.innerHTML = `<span style="font-size:12px;color:var(--text-muted);font-weight:700;align-self:center;flex-shrink:0;">常用：</span>${chipsMarkup}`;
+    pinned.querySelectorAll(".js-chip-route").forEach((ch) => {
+      ch.addEventListener("click", () => {
+        if (ch.dataset.key) {
+          openBusRoute(ch.dataset.key, "auto", "direct");
+        } else {
+          setBusMode("route");
+          document.getElementById("bus-route-input").value = ch.dataset.q;
+          searchBusRoutes(ch.dataset.q);
+        }
+      });
+    });
+  }
 }
 
 export async function searchBusRoutes(q) {
@@ -1504,6 +1522,7 @@ function renderDirectionDetail(route, curDir, scrollNearest = false) {
   pane.querySelector("#btn-fav-route")?.addEventListener("click", (e) => {
     const added = toggleFavoriteRoute(route.route_key, route.name);
     e.currentTarget.textContent = added ? "★ 已收藏路線" : "☆ 收藏路線";
+    renderFavoriteChips();
   });
 
   pane.querySelector("#btn-lock-on-map")?.addEventListener("click", () => {

@@ -928,7 +928,9 @@ class FoodService:
         from backend.services.enrich_service import name_similarity
 
         try:
-            osm_res = self._drop_known_closed(self._search_osm_preview(lat, lon, radius_m, keyword))
+            osm_res = self._drop_known_closed(
+                self._search_osm_preview(lat, lon, radius_m, keyword, max_results=60)
+            )
             osm_places = osm_res.get("places") or []
         except Exception:
             logger.warning("OSM alley supplement failed; keeping Google results", exc_info=True)
@@ -952,8 +954,8 @@ class FoodService:
                 added.append({**cand, "osm_supplement": True})
         if not added:
             return {**base, "osm_supplemented": {"added": 0, "error": False}}
-        merged = existing + added[:40]
-        return {**base, "places": merged, "osm_supplemented": {"added": len(added[:40]), "error": False}}
+        merged = existing + added[:50]
+        return {**base, "places": merged, "osm_supplemented": {"added": len(added[:50]), "error": False}}
 
     @staticmethod
     def _stamp_fetched(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1275,9 +1277,10 @@ class FoodService:
         return items
 
     def _search_osm_preview(
-        self, lat: float, lon: float, radius_m: float, keyword: str
+        self, lat: float, lon: float, radius_m: float, keyword: str, max_results: int = 20
     ) -> dict[str, Any]:
-        cache_key = f"osm_food:{round(lat, 3)}:{round(lon, 3)}:{int(radius_m)}:{keyword.lower()}"
+        suffix = f":m{max_results}" if max_results != 20 else ""
+        cache_key = f"osm_food:{round(lat, 3)}:{round(lon, 3)}:{int(radius_m)}:{keyword.lower()}{suffix}"
         cached = cache_store.get(cache_key)
         if cached is not None:
             return cached
@@ -1331,7 +1334,33 @@ class FoodService:
                     }
                 )
             items.sort(key=lambda x: x["distance_m"])
-            items = items[:20]
+            if max_results > 20 and len(items) > max_results:
+                # Spread picks across 4 distance bands so one mall at 0-120m doesn't crowd out
+                # nearby food courts (120-300m) and alley shops (300m+).
+                bands: list[list[dict[str, Any]]] = [[], [], [], []]
+                for it in items:
+                    d = it["distance_m"]
+                    if d <= 120:
+                        bands[0].append(it)
+                    elif d <= 300:
+                        bands[1].append(it)
+                    elif d <= 520:
+                        bands[2].append(it)
+                    else:
+                        bands[3].append(it)
+                picked: list[dict[str, Any]] = []
+                quota = max(1, max_results // 4)
+                leftovers: list[dict[str, Any]] = []
+                for b in bands:
+                    picked.extend(b[:quota])
+                    leftovers.extend(b[quota:])
+                if len(picked) < max_results:
+                    leftovers.sort(key=lambda x: x["distance_m"])
+                    picked.extend(leftovers[: max_results - len(picked)])
+                picked.sort(key=lambda x: x["distance_m"])
+                items = picked[:max_results]
+            else:
+                items = items[:max_results]
         except Exception:
             logger.warning("OpenStreetMap Overpass food preview failed", exc_info=True)
             osm_error = "店家資料來源（OpenStreetMap）暫時無法連線，請稍後再試"

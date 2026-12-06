@@ -496,7 +496,10 @@ class PlannerService:
         def _route_wait_min(r: dict[str, Any]) -> tuple[int, int]:
             eta_sec = r["eta"]["seconds"]
             live_w: Optional[int] = None
-            if eta_sec is not None and eta_sec >= reach_sec - 20:
+            # Transfer stops (reach >= 10m) require at least a 60s safety buffer to catch a live bus;
+            # origin stops allow a 20s brisk-walk margin.
+            min_catch_sec = reach_sec + 60 if reach_pole_min >= 10 else reach_sec - 20
+            if eta_sec is not None and eta_sec >= min_catch_sec:
                 live_w = max(1, round((eta_sec - reach_sec) / 60))
 
             if reach_pole_min >= 10:

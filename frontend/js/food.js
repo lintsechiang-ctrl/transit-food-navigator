@@ -77,6 +77,8 @@ function searchSignature() {
 let showOtherPlaces = false;
 let openOnlyFilter = false;
 let foldMallAddress = false;
+let showFoodMap = false;
+let foodMapInstance = null;
 let luckyPickKey = null;
 const HIDE_EXTRA_KEY = "twtf_food_hide_extra";
 const parseKeywords = (text) =>
@@ -696,13 +698,14 @@ function extraCardHtml(ex) {
     </div>`;
 }
 
-/** "台北市中正區延平南路 1 號" -> "延平南路 1 號": the city/district is the same for the whole list. */
+/** "台北市中正區延平南路 1 號" -> "延平南路 1 號": strip zip, city, district (trad/simp), and village (里). */
 function shortAddress(addr) {
   return String(addr || "")
     .replace(/^\d{3,6}\s*/, "")
     .replace(/^(台灣|臺灣)/, "")
     .replace(/^(台北市|臺北市|新北市)/, "")
-    .replace(/^[^\s區]{1,4}區/, "")
+    .replace(/^[^\s區区]{1,4}[區区]/, "")
+    .replace(/^[^\s里]{1,4}里/, "")
     .trim();
 }
 
@@ -791,6 +794,7 @@ function renderPlaceList(listEl, data) {
   html += `
     <div class="chips-row" style="margin:6px 0 8px;flex-wrap:wrap;overflow:visible;">
       <button class="chip js-food-open-only ${openOnlyFilter ? "active" : ""}" type="button">🟢 只看營業中</button>
+      <button class="chip js-food-map-toggle ${showFoodMap ? "active" : ""}" type="button">🗺️ ${showFoodMap ? "回清單" : "地圖看店"}</button>
       <button class="chip js-food-lucky" type="button">🎲 幫我抽一家</button>
       ${
         topBuilding
@@ -799,6 +803,9 @@ function renderPlaceList(listEl, data) {
       }
     </div>
   `;
+  if (showFoodMap) {
+    html += `<div id="food-leaflet-map" style="height:360px;border-radius:14px;margin:6px 0 12px;border:1px solid var(--border);z-index:1;"></div>`;
+  }
 
   if (luckyPickKey) {
     const pickIdx = lastPlaces.findIndex((p) => placeKey(p) === luckyPickKey);
@@ -874,12 +881,104 @@ function renderPlaceList(listEl, data) {
     btn.addEventListener("click", () => searchFood({ more: true }));
   });
   listEl.querySelectorAll(".js-food-osm-extra").forEach((btn) => {
-    btn.addEventListener("click", () => searchFood({ more: Boolean(data.expanded), osmExtra: true }));
+    btn.addEventListener("click", async () => {
+      if (btn.disabled) return;
+      btn.disabled = true;
+      btn.textContent = "⏳ 載入巷弄中…";
+      const lat = currentAnchor.lat ?? state.userLat;
+      const lon = currentAnchor.lon ?? state.userLon;
+      const kw = document.getElementById("food-keyword-input")?.value.trim() || "";
+      try {
+        const res = await apiFetch(
+          `/api/food/nearby?lat=${lat}&lon=${lon}&radius=${searchRadiusM()}&category=${encodeURIComponent(currentCategory)}&q=${encodeURIComponent(kw)}&mode=${encodeURIComponent(currentMode)}${data.expanded ? "&more=1" : ""}&osm_extra=1`
+        );
+        res._signature = data._signature;
+        applyExtras(res.places || []);
+        renderPlaceList(listEl, res);
+        const added = res.osm_supplemented?.added || 0;
+        showToast(added ? `🗺️ 已免費補入 ${added} 家巷弄／美食街店家！` : "目前沒有更多 OSM 巷弄店家可補入");
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = "🗺️ 免費補齊巷弄（0 額度）";
+        showToast(err.message || "補齊巷弄失敗，請稍後再試");
+      }
+    });
   });
   listEl.querySelector(".js-food-open-only")?.addEventListener("click", () => {
     openOnlyFilter = !openOnlyFilter;
     renderPlaceList(listEl, data);
   });
+  listEl.querySelector(".js-food-map-toggle")?.addEventListener("click", () => {
+    showFoodMap = !showFoodMap;
+    renderPlaceList(listEl, data);
+  });
+  if (showFoodMap && window.L) {
+    const mapEl = listEl.querySelector("#food-leaflet-map");
+    if (mapEl) {
+      if (foodMapInstance) {
+        try {
+          foodMapInstance.remove();
+        } catch {
+          /* ignore */
+        }
+        foodMapInstance = null;
+      }
+      const centerLat = currentAnchor.lat ?? state.userLat;
+      const centerLon = currentAnchor.lon ?? state.userLon;
+      const m = window.L.map(mapEl, { zoomControl: true }).setView([centerLat, centerLon], 16);
+      foodMapInstance = m;
+      window.L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        maxZoom: 19,
+        attribution: "© OpenStreetMap",
+      }).addTo(m);
+      window.L.circleMarker([centerLat, centerLon], {
+        radius: 8,
+        color: "#ffffff",
+        weight: 2,
+        fillColor: "#2563eb",
+        fillOpacity: 0.95,
+      })
+        .addTo(m)
+        .bindPopup("📍 搜尋基準點");
+
+      const bounds = [[centerLat, centerLon]];
+      shown.forEach((r, idx) => {
+        const p = r.place;
+        if (p.lat == null || p.lon == null) return;
+        bounds.push([p.lat, p.lon]);
+        const isOsm = Boolean(p.osm_supplement || p.source === "osm_preview");
+        const marker = window.L.circleMarker([p.lat, p.lon], {
+          radius: 7,
+          color: "#ffffff",
+          weight: 2,
+          fillColor: isOsm ? "#ea580c" : "#0b8f83",
+          fillOpacity: 0.92,
+        }).addTo(m);
+        const popHtml = `
+          <div style="min-width:170px;">
+            <div style="font-weight:800;font-size:13.5px;">${escapeHtml(p.name)}</div>
+            <div style="font-size:12px;color:#475569;margin:3px 0;">
+              🚶 ${p.walk_min ?? "?"} 分（${p.distance_m ?? "?"}m）${p.rating ? `・⭐ ${p.rating}` : isOsm ? "・OSM" : ""}
+            </div>
+            <div style="display:flex;gap:6px;margin-top:6px;">
+              <button class="btn btn-primary btn-sm js-map-analyze" data-idx="${idx}" type="button">✨ 分析</button>
+              <a class="btn btn-dark btn-sm" href="${buildWalkNavUrl(p.lat, p.lon, p.name)}" target="_blank" rel="noopener">🧭 導航</a>
+            </div>
+          </div>
+        `;
+        marker.bindPopup(popHtml);
+        marker.on("popupopen", (ev) => {
+          ev.popup.getElement()?.querySelector(".js-map-analyze")?.addEventListener("click", () => {
+            openPlaceAnalysisModal(p, false);
+          });
+        });
+      });
+      if (bounds.length > 1) {
+        m.fitBounds(bounds, { padding: [26, 26], maxZoom: 17 });
+      }
+      setTimeout(() => m.invalidateSize(), 150);
+    }
+  }
   listEl.querySelector(".js-food-fold-mall")?.addEventListener("click", () => {
     foldMallAddress = !foldMallAddress;
     renderPlaceList(listEl, data);

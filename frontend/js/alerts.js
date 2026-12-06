@@ -11,7 +11,29 @@ let alarmAudioCtx = null;
 const seenEventIds = new Set();
 const gpsPreFired = new Set();
 const gpsArrFired = new Set();
+const ackedAlertUntil = new Map();
 let currentAlerts = [];
+
+/** Unlock Web Audio inside a direct user tap so iOS Safari / Android Chrome won't block later alarms. */
+function unlockAlertAudio() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    if (!alarmAudioCtx || alarmAudioCtx.state === "closed") {
+      alarmAudioCtx = new AudioCtx();
+    }
+    if (alarmAudioCtx.state === "suspended") {
+      alarmAudioCtx.resume().catch(() => {});
+    }
+    const buf = alarmAudioCtx.createBuffer(1, 1, 22050);
+    const src = alarmAudioCtx.createBufferSource();
+    src.buffer = buf;
+    src.connect(alarmAudioCtx.destination);
+    src.start(0);
+  } catch {
+    /* ignore */
+  }
+}
 
 function haversineMeters(lat1, lon1, lat2, lon2) {
   const toRad = (d) => (d * Math.PI) / 180;
@@ -204,8 +226,12 @@ function showUrgentAlarmOverlay(evt, alertId = "") {
     </div>
   `;
   document.body.appendChild(el);
-  el.querySelector("#btn-alarm-ack")?.addEventListener("click", () => stopUrgentAlarm());
+  el.querySelector("#btn-alarm-ack")?.addEventListener("click", () => {
+    if (alertId) ackedAlertUntil.set(alertId, Date.now() + 30000);
+    stopUrgentAlarm();
+  });
   el.querySelector("#btn-alarm-cancel")?.addEventListener("click", () => {
+    if (alertId) ackedAlertUntil.set(alertId, Date.now() + 60000);
     stopUrgentAlarm();
     if (alertId) cancelAlert(alertId);
   });
@@ -250,10 +276,11 @@ function showUrgentAlarmOverlay(evt, alertId = "") {
 }
 
 function fireClientEvent(evt, alertId = "") {
-  if (evt.urgent) {
+  const suppressedUntil = alertId ? ackedAlertUntil.get(alertId) || 0 : 0;
+  if (evt.urgent && Date.now() >= suppressedUntil) {
     showUrgentAlarmOverlay(evt, alertId);
   } else {
-    playAlertChimeAndSpeak(evt.title, evt.body, false);
+    if (Date.now() >= suppressedUntil) playAlertChimeAndSpeak(evt.title, evt.body, false);
     showToast(`${evt.title}｜${evt.body}`, 8000);
   }
   if ("Notification" in window && Notification.permission === "granted" && "serviceWorker" in navigator) {
@@ -554,6 +581,7 @@ export async function openAlightModal({
   });
 
   bodyEl.querySelector("#btn-confirm-alight").addEventListener("click", async (ev) => {
+    unlockAlertAudio();
     const plate = plateInput.value.trim().toUpperCase();
     if (!plate) {
       showToast("請先選擇或輸入公車車牌號碼");
@@ -654,6 +682,7 @@ export function openBoardingModal({
   });
 
   bodyEl.querySelector("#btn-confirm-board").addEventListener("click", async (ev) => {
+    unlockAlertAudio();
     ev.currentTarget.disabled = true;
     try {
       const subscription = await ensurePushSubscription();
@@ -752,6 +781,7 @@ export function openStopBoardingModal({ routeKey, routeName, goBack = "0", stopK
   });
 
   bodyEl.querySelector("#btn-confirm-bstop").addEventListener("click", async (ev) => {
+    unlockAlertAudio();
     ev.currentTarget.disabled = true;
     try {
       const subscription = await ensurePushSubscription();
