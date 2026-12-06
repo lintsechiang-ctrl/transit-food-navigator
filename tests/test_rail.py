@@ -65,5 +65,60 @@ class RailServiceTests(unittest.TestCase):
         self.assertEqual(res["trains"][0]["duration_min"], 47)
 
 
+class NationwideBusTests(unittest.TestCase):
+    def test_tdx_status_to_eta_mapping(self) -> None:
+        from backend.services.tw_bus_service import _tdx_status_to_eta
+
+        self.assertEqual(_tdx_status_to_eta({"StopStatus": 0, "EstimateTime": 120})["seconds"], 120)
+        self.assertEqual(_tdx_status_to_eta({"StopStatus": 3})["status"], "last_passed")
+        self.assertEqual(_tdx_status_to_eta({"StopStatus": 1})["status"], "not_departed")
+
+    def test_nationwide_bus_clusters_stops_and_sorts_by_eta(self) -> None:
+        from backend.services.tw_bus_service import NationwideBusService
+
+        svc = NationwideBusService()
+        stops_raw = [
+            {
+                "StopUID": "TXG1",
+                "StopName": {"Zh_tw": "臺中車站(臺灣大道)"},
+                "StopPosition": {"PositionLat": 24.1369, "PositionLon": 120.6850},
+                "Bearing": "W",
+                "AuthorityID": "TXG",
+            }
+        ]
+        eta_raw = [
+            {
+                "StopUID": "TXG1",
+                "RouteUID": "TXG300",
+                "RouteName": {"Zh_tw": "300"},
+                "Direction": 0,
+                "StopStatus": 0,
+                "EstimateTime": 180,
+                "PlateNumb": "EAA-300",
+            }
+        ]
+
+        class _R:
+            def __init__(self, d):
+                self._d = d
+            def raise_for_status(self):
+                pass
+            def json(self):
+                return self._d
+
+        with (
+            mock.patch("backend.services.tw_bus_service.tdx_service._get_access_token", return_value="tok"),
+            mock.patch.object(type(__import__("backend.services.tdx_service", fromlist=["tdx_service"]).tdx_service), "is_configured", new_callable=mock.PropertyMock, return_value=True),
+            mock.patch("backend.services.tw_bus_service.requests.get", side_effect=[_R(stops_raw), _R(eta_raw)]),
+        ):
+            poles = svc.get_nearby_physical_stops(24.1369, 120.6850, radius_m=400)
+
+        self.assertEqual(len(poles), 1)
+        self.assertEqual(poles[0]["name"], "臺中車站(臺灣大道)")
+        self.assertEqual(poles[0]["compass"]["short"], "西")
+        self.assertEqual(poles[0]["routes"][0]["route_name"], "300")
+        self.assertEqual(poles[0]["routes"][0]["approaching_bus"]["bus_id"], "EAA-300")
+
+
 if __name__ == "__main__":
     unittest.main()

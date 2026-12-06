@@ -24,7 +24,7 @@ THSR_OD_TIMETABLE_URL = "https://tdx.transportdata.tw/api/basic/v2/Rail/THSR/Dai
 THSR_STATION_TIMETABLE_URL = "https://tdx.transportdata.tw/api/basic/v2/Rail/THSR/DailyTimetable/Station/{station}/{date}"
 THSR_OD_FARE_URL = "https://tdx.transportdata.tw/api/basic/v2/Rail/THSR/ODFare/{origin}/to/{dest}"
 
-TRA_OD_TIMETABLE_URL = "https://tdx.transportdata.tw/api/basic/v3/Rail/TRA/DailyTimetable/OD/{origin}/to/{dest}/{date}"
+TRA_OD_TIMETABLE_URL = "https://tdx.transportdata.tw/api/basic/v3/Rail/TRA/DailyTrainTimetable/OD/{origin}/to/{dest}/{date}"
 TRA_LIVEBOARD_URL = "https://tdx.transportdata.tw/api/basic/v3/Rail/TRA/StationLiveBoard/Station/{station}"
 
 LIVEBOARD_TTL_SEC = 25
@@ -108,13 +108,18 @@ class RailService:
             raise RuntimeError("尚未設定 TDX 憑證，無法查詢高鐵／台鐵即時時刻表")
 
         token = tdx_service._get_access_token()
-        resp = requests.get(
-            url,
-            params={"$format": "JSON"},
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-            timeout=15,
-        )
-        resp.raise_for_status()
+        for attempt in range(2):
+            resp = requests.get(
+                url,
+                params={"$format": "JSON"},
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+                timeout=15,
+            )
+            if resp.status_code == 429 and attempt == 0:
+                time.sleep(1.2)
+                continue
+            resp.raise_for_status()
+            break
         data = resp.json()
         with self._mem_lock:
             if len(self._mem_cache) > 250:

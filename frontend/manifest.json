@@ -1,7 +1,7 @@
 {
-  "name": "雙北通｜公車捷運＆美食實測",
-  "short_name": "雙北通",
-  "description": "零廣告雙北公車方向防呆、即時捷運轉乘與 Google 評論＋食記菜色推薦",
+  "name": "台灣通｜高鐵・台鐵・捷運・公車＆美食",
+  "short_name": "台灣通",
+  "description": "零廣告全台高鐵台鐵捷運、公車即時到站與 Google 評論＋食記美食推薦",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#f4f7f7",

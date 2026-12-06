@@ -29,6 +29,7 @@ from backend.services.mrt_service import mrt_service
 from backend.services.new_shop_service import new_shop_service
 from backend.services.planner_service import planner_service
 from backend.services.rail_service import rail_service
+from backend.services.tw_bus_service import tw_bus_service
 
 logging.basicConfig(
     level=logging.INFO,
@@ -279,7 +280,12 @@ def api_bus_nearby():
     if not _valid_lat_lon(lat, lon) or radius is None:
         return jsonify({"ok": False, "error": "無效的經緯度或半徑"}), 400
     stops = bus_service.get_nearby_physical_stops(lat, lon, radius_m=radius, limit=30)  # type: ignore[arg-type]
-    return jsonify({"ok": True, "lat": lat, "lon": lon, "radius": radius, "stops": stops})
+    source = "greater_taipei"
+    if not stops:
+        stops = tw_bus_service.get_nearby_physical_stops(lat, lon, radius_m=radius, limit=25)  # type: ignore[arg-type]
+        if stops:
+            source = "tdx_nationwide"
+    return jsonify({"ok": True, "lat": lat, "lon": lon, "radius": radius, "source": source, "stops": stops})
 
 
 @app.get("/api/bus/route/search")

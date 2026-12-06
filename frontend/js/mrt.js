@@ -24,9 +24,40 @@ const SYSTEMS = [
 const isRailSystem = (sys) => sys === "THSR" || sys === "TRA";
 const railCatalogCache = { THSR: null, TRA: null };
 const railOdState = {
-  THSR: { origin: "1000", dest: "1040", date: "" }, // 台北 -> 台中
-  TRA: { origin: "1000", dest: "3300", date: "" },  // 台北 -> 台中
+  THSR: { origin: "1000", dest: "1040", date: "", expressOnly: false }, // 台北 -> 台中
+  TRA: { origin: "1000", dest: "3300", date: "", expressOnly: false },  // 台北 -> 台中
 };
+
+// Official transfer tips for all 12 THSR stations (many are outside city centers)
+const THSR_TRANSFER_HINTS = {
+  "0990": { text: "三鐵共構：可轉乘台北捷運板南線（BL22）與台鐵南港站", link: { kind: "mrt", sys: "TRTC", uid: "BL22", label: "🚇 看北捷南港站" } },
+  "1000": { text: "四鐵共構：可轉乘台北捷運紅／藍線、台鐵台北站與機捷 A1", link: { kind: "mrt", sys: "TRTC", uid: "BL12", label: "🚇 看北捷台北車站" } },
+  "1010": { text: "三鐵共構：可轉乘台北捷運板南線／環狀線與台鐵板橋站", link: { kind: "mrt", sys: "TRTC", uid: "BL07", label: "🚇 看北捷板橋站" } },
+  "1020": { text: "連通桃園機場捷運 A18 高鐵桃園站（往機場約 17 分、中壢／桃園市區有快捷公車）", link: { kind: "mrt", sys: "TYMC", uid: "A18", label: "🚇 看機捷 A18 站" } },
+  "1030": { text: "連通台鐵六家站（搭六家線約 20 分直達新竹車站）", link: { kind: "rail", mode: "TRA", id: "1194", label: "🚆 看台鐵六家站" } },
+  "1035": { text: "連通台鐵豐富站（搭區間車約 6 分直達苗栗車站）", link: { kind: "rail", mode: "TRA", id: "3160", label: "🚆 看台鐵豐富站" } },
+  "1040": { text: "三鐵共構：步行 3 分接台鐵新烏日站（往台中車站約 10 分）或台中捷運高鐵台中站", link: { kind: "rail", mode: "TRA", id: "3340", label: "🚆 看台鐵新烏日站" } },
+  "1043": { text: "轉乘員林客運快捷公車往田中車站（約 10 分）、員林市區（約 25 分）" },
+  "1047": { text: "2 號出口搭 201 快捷公車往斗六車站（約 25 分）或往虎尾市區（約 10 分）" },
+  "1050": { text: "2 號出口搭 7211／7212 嘉義 BRT 公車直達嘉義車站（約 25 分）" },
+  "1060": { text: "連通台鐵沙崙站（搭沙崙線區間車約 22 分直達台南車站）", link: { kind: "rail", mode: "TRA", id: "4272", label: "🚆 看台鐵沙崙站" } },
+  "1070": { text: "三鐵共構：直通高雄捷運紅線左營站（R16）與台鐵新左營站", link: { kind: "rail", mode: "TRA", id: "4340", label: "🚆 看台鐵新左營站" } },
+};
+
+const TRA_POPULAR_STATIONS = [
+  { id: "1000", name: "台北" },
+  { id: "1020", name: "板橋" },
+  { id: "1080", name: "桃園" },
+  { id: "1210", name: "新竹" },
+  { id: "3300", name: "台中" },
+  { id: "3360", name: "彰化" },
+  { id: "3470", name: "斗六" },
+  { id: "4080", name: "嘉義" },
+  { id: "4220", name: "台南" },
+  { id: "4400", name: "高雄" },
+  { id: "7000", name: "花蓮" },
+  { id: "6000", name: "台東" },
+];
 
 let activeSystem = "TRTC";
 let activeStationUid = null;
@@ -414,9 +445,25 @@ async function loadRailListAndOd(mode, q) {
         )
         .join("");
 
+    const traQuickHtml = !isThsr
+      ? `
+        <div style="margin-top:8px;">
+          <div style="display:flex;gap:6px;align-items:center;margin-bottom:6px;">
+            <input id="rail-od-filter" type="search" placeholder="快搜台鐵起訖站名（如 斗六、花蓮、新烏日）" style="flex:1;padding:6px 10px;border-radius:10px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-size:13px;" />
+          </div>
+          <div class="chips-row" style="gap:5px;">
+            <span style="font-size:11.5px;color:var(--text-muted);align-self:center;flex-shrink:0;">設終點：</span>
+            ${TRA_POPULAR_STATIONS.map(
+              (s) => `<button class="chip js-tra-quick-dest" data-id="${s.id}" type="button">${s.name}</button>`
+            ).join("")}
+          </div>
+        </div>
+      `
+      : "";
+
     const odCardHtml = `
       <div class="card" style="margin-bottom:12px;">
-        <div style="font-weight:800;font-size:15px;margin-bottom:8px;">${modeLabel} 起訖班次查詢${isThsr ? "・含官方票價" : "・含即時誤點"}</div>
+        <div style="font-weight:800;font-size:15px;margin-bottom:8px;">${modeLabel} 起訖班次查詢${isThsr ? "・含官方票價＆進市區轉乘" : "・含即時誤點"}</div>
         <div style="display:grid;grid-template-columns:1fr auto 1fr;gap:6px;align-items:center;">
           <select id="rail-od-origin" class="select-input" style="padding:8px;border-radius:10px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);">
             ${optionsHtml(od.origin)}
@@ -426,8 +473,14 @@ async function loadRailListAndOd(mode, q) {
             ${optionsHtml(od.dest)}
           </select>
         </div>
+        ${traQuickHtml}
         <div style="display:flex;gap:8px;margin-top:8px;align-items:center;flex-wrap:wrap;">
           <input id="rail-od-date" type="date" value="${escapeHtml(od.date)}" style="padding:7px 10px;border-radius:10px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-size:13.5px;" />
+          ${
+            !isThsr
+              ? `<button id="rail-od-express" class="chip ${od.expressOnly ? "active" : ""}" type="button">⚡ 只看對號車</button>`
+              : ""
+          }
           <button id="rail-od-search" class="btn btn-primary btn-sm" style="flex:1;" type="button">🔍 查詢班次</button>
         </div>
         <div id="rail-od-results" style="margin-top:10px;"></div>
@@ -478,6 +531,35 @@ async function loadRailListAndOd(mode, q) {
       od.dest = destSel.value;
     });
 
+    listEl.querySelector("#rail-od-filter")?.addEventListener("input", (e) => {
+      const kw = e.target.value.trim().toLowerCase().replace("臺", "台");
+      const filtered = kw
+        ? catalog.filter((s) => s.name.toLowerCase().replace("臺", "台").includes(kw) || s.id === kw)
+        : catalog;
+      const fill = (sel, curId) => {
+        const list = filtered.length ? filtered : catalog;
+        sel.innerHTML = list
+          .map((s) => `<option value="${escapeHtml(s.id)}" ${s.id === curId ? "selected" : ""}>${escapeHtml(s.name)}</option>`)
+          .join("");
+      };
+      fill(originSel, originSel.value);
+      fill(destSel, destSel.value);
+    });
+
+    listEl.querySelectorAll(".js-tra-quick-dest").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        destSel.value = btn.dataset.id;
+        od.dest = btn.dataset.id;
+        runOd(false);
+      });
+    });
+
+    listEl.querySelector("#rail-od-express")?.addEventListener("click", (e) => {
+      od.expressOnly = !od.expressOnly;
+      e.currentTarget.classList.toggle("active", od.expressOnly);
+      if (listEl.querySelector("#rail-od-results")?.innerHTML.trim()) runOd(false);
+    });
+
     const runOd = async (showAll = false) => {
       od.origin = originSel.value;
       od.dest = destSel.value;
@@ -495,7 +577,17 @@ async function loadRailListAndOd(mode, q) {
         const fareLine = fareParts.length
           ? `<div class="meta-line" style="margin:4px 0;color:var(--brand-dark);font-weight:700;">🎫 成人單程：${fareParts.join("・")}</div>`
           : "";
-        const trains = res.trains || [];
+        const hint = isThsr ? THSR_TRANSFER_HINTS[res.dest?.id] : null;
+        const transferHintHtml = hint
+          ? `<div class="mrt-exit-hint" style="margin:6px 0;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span>🚉 <strong>${escapeHtml(res.dest.name)}站進市區：</strong>${escapeHtml(hint.text)}</span>
+              ${hint.link ? `<button class="btn btn-soft btn-sm js-thsr-xfer-jump" type="button">${escapeHtml(hint.link.label)}</button>` : ""}
+            </div>`
+          : "";
+        let trains = res.trains || [];
+        if (!isThsr && od.expressOnly) {
+          trains = trains.filter((t) => !String(t.train_type || "").includes("區間"));
+        }
         const rowsHtml = trains.length
           ? trains
               .map(
@@ -509,12 +601,15 @@ async function loadRailListAndOd(mode, q) {
                     ${t.duration_min != null ? `・車程 ${t.duration_min} 分` : ""}
                   </div>
                 </div>
-                <span class="eta-pill ${t.delay_min > 0 ? "eta-soon" : "eta-normal"}">${escapeHtml(t.status_label)}</span>
+                <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                  <span class="eta-pill ${t.delay_min > 0 ? "eta-soon" : "eta-normal"}">${escapeHtml(t.status_label)}</span>
+                  <button class="btn btn-soft btn-sm js-rail-share" data-share="${escapeHtml(`${isThsr ? "🚄 高鐵" : "🚆 台鐵"} ${t.train_type} #${t.train_no}｜${res.date} ${res.origin.name} ${t.dep_time} → ${res.dest.name} ${t.arr_time}（${t.duration_min ?? "?"}分${fares.standard ? `・標準 NT$${fares.standard}` : ""}）`)}" type="button" title="複製班次給旅伴">📋</button>
+                </div>
               </div>
             `
               )
               .join("")
-          : `<div class="empty-state" style="padding:12px;">今日已無後續班次，可點下方「看全日班次」或切換明天日期</div>`;
+          : `<div class="empty-state" style="padding:12px;">${od.expressOnly ? "目前時段無對號車班次，可取消「只看對號車」或看全日班次" : "今日已無後續班次，可點下方「看全日班次」或切換明天日期"}</div>`;
 
         outEl.innerHTML = `
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
@@ -522,9 +617,10 @@ async function loadRailListAndOd(mode, q) {
             <button class="btn btn-soft btn-sm js-rail-dest-food" type="button">🍜 ${escapeHtml(res.dest.name)}站旁美食</button>
           </div>
           ${fareLine}
+          ${transferHintHtml}
           ${rowsHtml}
           ${
-            res.is_today && !showAll && res.total_trains > trains.length
+            res.is_today && !showAll && res.total_trains > (res.trains || []).length
               ? `<button class="btn btn-outline btn-sm js-rail-show-all" style="width:100%;margin-top:8px;" type="button">顯示今日全部 ${res.total_trains} 班次</button>`
               : ""
           }
@@ -533,6 +629,25 @@ async function loadRailListAndOd(mode, q) {
           if (onOpenFoodCb && res.dest) {
             onOpenFoodCb({ label: `${isThsr ? "🚄 高鐵" : "🚆 台鐵"}${res.dest.name}站周邊`, lat: res.dest.lat, lon: res.dest.lon });
           }
+        });
+        outEl.querySelector(".js-thsr-xfer-jump")?.addEventListener("click", () => {
+          if (!hint?.link) return;
+          if (hint.link.kind === "mrt") {
+            openMrtStation(hint.link.sys, hint.link.uid);
+          } else if (hint.link.kind === "rail") {
+            openRailStationDetail(hint.link.mode, hint.link.id);
+          }
+        });
+        outEl.querySelectorAll(".js-rail-share").forEach((b) => {
+          b.addEventListener("click", async () => {
+            const text = b.dataset.share || "";
+            try {
+              await navigator.clipboard.writeText(text);
+              showToast("📋 已複製班次資訊，可直接貼給旅伴！");
+            } catch {
+              showToast(text, 6000);
+            }
+          });
         });
         outEl.querySelector(".js-rail-show-all")?.addEventListener("click", () => runOd(true));
       } catch (err) {

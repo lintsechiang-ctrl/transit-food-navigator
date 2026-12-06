@@ -209,6 +209,7 @@ class DualTrackAndGeminiFallbackTests(unittest.TestCase):
             mock.patch.object(fs, "GEMINI_API_KEY", "gem-key"),
             mock.patch.object(fs.config, "GEMINI_MODEL", "gemini-2.5-flash"),
             mock.patch.object(fs.config, "GEMINI_FALLBACK_MODEL", "gemini-2.5-flash-lite"),
+            mock.patch.object(fs.gemini_budget, "try_consume", return_value=True),
             mock.patch.object(fs.requests, "post", side_effect=fake_post),
         ):
             parsed, _ = fs.food_service._run_gemini_grounding("巷口早餐", "台北市", None, [])

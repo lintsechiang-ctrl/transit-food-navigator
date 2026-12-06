@@ -327,8 +327,29 @@ export function initFoodModule() {
   }).observe(modal, { attributes: true, attributeFilter: ["class"] });
 }
 
+const RECENT_ANCHORS_KEY = "twtf_food_recent_anchors";
+function loadRecentAnchors() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(RECENT_ANCHORS_KEY) || "[]");
+    return Array.isArray(raw) ? raw.filter((a) => a && a.label && a.lat != null && a.lon != null).slice(0, 3) : [];
+  } catch {
+    return [];
+  }
+}
+function rememberRecentAnchor(anchor) {
+  if (!anchor || anchor.type === "gps" || anchor.lat == null || anchor.lon == null || !anchor.label) return;
+  try {
+    const prev = loadRecentAnchors().filter((a) => a.label !== anchor.label);
+    const next = [{ type: "recent", label: anchor.label, lat: anchor.lat, lon: anchor.lon }, ...prev].slice(0, 3);
+    localStorage.setItem(RECENT_ANCHORS_KEY, JSON.stringify(next));
+  } catch {
+    /* ignore */
+  }
+}
+
 export function setFoodAnchorAndSearch(anchor) {
   currentAnchor = anchor;
+  rememberRecentAnchor(anchor);
   renderAnchorChips();
   searchFood();
 }
@@ -338,6 +359,9 @@ export function renderAnchorChips() {
   if (!row) return;
 
   const anchors = [{ type: "gps", label: "📍 目前位置", lat: state.userLat, lon: state.userLon }];
+  for (const r of loadRecentAnchors()) {
+    if (!anchors.some((a) => a.label === r.label)) anchors.push(r);
+  }
   if (state.selectedStop) {
     anchors.push({
       type: "stop",
