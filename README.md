@@ -31,3 +31,7 @@ copy .env.example .env   # 填入自己的金鑰
 
 臺北市／新北市公車開放資料、TDX 運輸資料流通服務、臺北市餐飲衛生分級評核（data.taipei）、
 OpenStreetMap（Overpass、Photon、Nominatim、OSRM）、Google Places API（選用）、Gemini（選用）。
+
+## 授權
+
+[MIT License](LICENSE)：可以自由使用、修改、再散布（含商業用途），只需保留版權聲明；不提供任何保證。

@@ -151,4 +151,4 @@
   `CORS_ALLOWED_ORIGINS` 留白時自動用 CLOUD_RUN_URL、<專案>.web.app、firebaseapp.com、localhost。
   擁有者的個人文件（`DEPLOY_GCP.*`、`HANDOFF_*`、日期結尾的 `設定*.txt` 等）列在 `.gitignore`，只留在擁有者電腦。
   舊的 `.github/workflows/deploy-gcp.yml`（`--set-env-vars` 會清掉雲端金鑰）已移出版本控制，只留擁有者本機。
-- **GitHub**：公開 repo `lintsechiang-ctrl/shuang-bei-tong`，推的是「單一 commit 的乾淨快照」（`git commit-tree HEAD^{tree}`），本機 `main` 保留完整歷史；更新時再做一次快照推送，不要直接推本機 `main`（舊歷史含個人文件）。
+- **GitHub**：公開 repo `lintsechiang-ctrl/transit-food-navigator`（MIT 授權，2026/12/06 由 shuang-bei-tong 改名），推的是「單一 commit 的乾淨快照」（`git commit-tree HEAD^{tree}`），本機 `main` 保留完整歷史；更新時：`git commit-tree HEAD^{tree} -p public -m 訊息` → `git branch -f public <新 commit>` → `git push`（`remote.origin.push` 已設成只推 `public:main`，接在上一版之後、不用強制推送）。不要直接推本機 `main`（舊歷史含個人文件）。
