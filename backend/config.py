@@ -72,6 +72,9 @@ IS_CLOUD: bool = bool(os.getenv("K_SERVICE")) or USE_FIRESTORE
 HOST_ROLE: str = "cloud" if IS_CLOUD else "home"
 
 APP_ACCESS_PIN: str = os.getenv("APP_ACCESS_PIN", "").strip()
+GUEST_ACCESS_PINS: tuple[str, ...] = tuple(
+    p.strip() for p in os.getenv("GUEST_ACCESS_PINS", "").split(",") if p.strip()
+)
 REQUIRE_PIN_FOR_PAID_API: bool = _env_bool("REQUIRE_PIN_FOR_PAID_API", False)
 TRUSTED_PROXY_HOPS: int = max(0, int(os.getenv("TRUSTED_PROXY_HOPS", "1" if IS_CLOUD else "0")))
 PLACES_PRO_ONLY_NEARBY: bool = _env_bool("PLACES_PRO_ONLY_NEARBY", False)

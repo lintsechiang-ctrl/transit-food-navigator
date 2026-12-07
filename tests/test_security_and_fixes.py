@@ -482,6 +482,58 @@ class RegressionHardeningTests(unittest.TestCase):
         self.assertNotIn(("pin_fail", "old-ip"), lim._events)
         self.assertIn(("usage_token_fail", "1.1.1.1"), lim._events)
 
+    def test_guest_pin_allows_transit_but_hides_billing_and_watch_areas(self) -> None:
+        with (
+            mock.patch.object(config, "APP_ACCESS_PIN", "owner-pin"),
+            mock.patch.object(config, "GUEST_ACCESS_PINS", ("guest-a", "guest-b")),
+            mock.patch("backend.app.get_billing_usage", return_value={"available": True, "net_cost": 99}) as bill_mock,
+        ):
+            # Guest can query normal transit endpoints
+            r_mrt = self.client.get("/api/mrt/stations?system=TRTC", headers={"X-App-Pin": "guest-a"})
+            self.assertEqual(r_mrt.status_code, 200)
+
+            # Guest /api/health hides billing, places usage, peer_url, and reports pin_role=guest
+            r_health = self.client.get("/api/health", headers={"X-App-Pin": "guest-b"})
+            self.assertEqual(r_health.status_code, 200)
+            body = r_health.get_json()
+            self.assertEqual(body["features"]["pin_role"], "guest")
+            self.assertEqual(body["features"]["peer_url"], "")
+            self.assertIsNone(body["usage"]["billing"])
+            self.assertIsNone(body["usage"]["places"])
+            bill_mock.assert_not_called()
+
+            # Guest cannot see or modify owner's watch areas (home/office privacy)
+            r_ns = self.client.get("/api/food/new-shops", headers={"X-App-Pin": "guest-a"})
+            self.assertEqual(r_ns.status_code, 200)
+            ns_json = r_ns.get_json()
+            self.assertTrue(ns_json["restricted"])
+            self.assertEqual(ns_json["areas"], [])
+            self.assertEqual(ns_json["shops"], [])
+
+            self.assertEqual(
+                self.client.post("/api/food/new-shops/scan", headers={"X-App-Pin": "guest-a"}).status_code, 403
+            )
+            self.assertEqual(
+                self.client.post(
+                    "/api/food/watch-areas",
+                    json={"name": "家", "lat": 25.04, "lon": 121.52},
+                    headers={"X-App-Pin": "guest-a"},
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.client.delete("/api/food/watch-areas/area1", headers={"X-App-Pin": "guest-a"}).status_code, 403
+            )
+
+    def test_guest_pin_revoked_immediately_when_removed(self) -> None:
+        with (
+            mock.patch.object(config, "APP_ACCESS_PIN", "owner-pin"),
+            mock.patch.object(config, "GUEST_ACCESS_PINS", ()),
+        ):
+            resp = self.client.get("/api/mrt/stations?system=TRTC", headers={"X-App-Pin": "guest-a"})
+            self.assertEqual(resp.status_code, 401)
+            self.assertEqual(resp.get_json()["code"], "PIN_INVALID")
+
 
 if __name__ == "__main__":
     unittest.main()

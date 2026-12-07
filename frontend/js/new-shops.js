@@ -27,8 +27,9 @@ function markAllSeen() {
 }
 
 function unreadCount() {
+  if (data.restricted) return 0;
   const seenAt = getSeenAt();
-  return data.shops.filter((s) => (s.first_seen || 0) > seenAt).length;
+  return (data.shops || []).filter((s) => (s.first_seen || 0) > seenAt).length;
 }
 
 function daysAgoText(ts) {
@@ -53,6 +54,11 @@ function updateBadges() {
 
   const bar = document.getElementById("food-new-shops-bar");
   if (!bar) return;
+  if (data.restricted) {
+    bar.style.display = "none";
+    return;
+  }
+  bar.style.display = "";
   if (!data.areas.length) {
     bar.innerHTML = "🆕 設定常去的區域，自動發現新開的店 ›";
   } else if (!data.shops.length) {

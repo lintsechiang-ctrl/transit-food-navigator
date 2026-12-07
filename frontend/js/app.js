@@ -144,6 +144,13 @@ function geminiMailHtml(food, mail, meter) {
 
 /** Free-quota meters: how much of today's / this month's safe budget is used. */
 function usageCardHtml(usage) {
+  if (state.features?.pin_role === "guest") {
+    return `
+      <div class="card">
+        <div style="font-weight:700;">👥 親友訪客模式</div>
+        <div class="meta-line" style="margin-top:4px;">可使用大眾運輸、路線規劃與美食搜尋分析；你的收藏、筆記與地點僅存在這台裝置，與主帳號完全獨立。</div>
+      </div>`;
+  }
   if (!usage) return "";
   const meter = (label, u) => {
     if (!u) return "";

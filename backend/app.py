@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from typing import Any, Optional
 
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, g, jsonify, request, send_from_directory
 
 # Allow direct execution: python backend/app.py
 if __package__ in (None, ""):
@@ -127,6 +127,26 @@ def _allowed_cors_origin(origin: str) -> Optional[str]:
 EXTERNAL_USAGE_PATH = "/api/usage/gemini-external"
 
 
+def _resolve_pin_role(provided_pin: str) -> Optional[str]:
+    """Return 'owner', 'guest', or None (invalid) against APP_ACCESS_PIN / GUEST_ACCESS_PINS."""
+    pin_secret = config.APP_ACCESS_PIN
+    if not pin_secret:
+        return "owner"
+    if not provided_pin:
+        return None
+    if verify_pin_constant_time(provided_pin, pin_secret):
+        return "owner"
+    matched_guest = False
+    for guest_pin in getattr(config, "GUEST_ACCESS_PINS", ()):
+        if guest_pin and verify_pin_constant_time(provided_pin, guest_pin):
+            matched_guest = True
+    return "guest" if matched_guest else None
+
+
+def _is_guest_request() -> bool:
+    return getattr(g, "pin_role", "owner") == "guest"
+
+
 @app.before_request
 def check_pin_gate():
     if request.method == "OPTIONS" and request.path.startswith("/api/"):
@@ -138,6 +158,7 @@ def check_pin_gate():
 
     pin_secret = config.APP_ACCESS_PIN
     if not pin_secret:
+        g.pin_role = "owner"
         return None
 
     ip = get_client_ip(request)
@@ -150,12 +171,14 @@ def check_pin_gate():
     if not provided_pin:
         return jsonify({"ok": False, "code": "PIN_REQUIRED", "error": "請輸入個人存取密碼"}), 401
 
-    if not verify_pin_constant_time(provided_pin, pin_secret):
+    role = _resolve_pin_role(provided_pin)
+    if role is None:
         rate_limiter.record_failure("pin_fail", ip, window_sec=600)
         rate_limiter.record_failure("pin_fail_global", "all", window_sec=600)
         return jsonify({"ok": False, "code": "PIN_INVALID", "error": "PIN 驗證失敗，請輸入正確存取密碼"}), 401
 
     rate_limiter.clear("pin_fail", ip)
+    g.pin_role = role
     return None
 
 
@@ -211,27 +234,31 @@ def api_ping():
 def api_health():
     pin_secret = config.APP_ACCESS_PIN
     provided = (request.headers.get("X-App-Pin") or "").strip()
+    role: Optional[str] = None
     if not pin_secret:
-        authed = True
+        role = "owner"
     elif provided:
         ip = get_client_ip(request)
         if rate_limiter.is_blocked("pin_fail", ip, limit=5, window_sec=600) or rate_limiter.is_blocked(
             "pin_fail_global", "all", limit=30, window_sec=600
         ):
             return jsonify({"ok": False, "code": "PIN_LOCKED", "error": "密碼錯誤次數過多，請 10 分鐘後再試"}), 429
-        if not verify_pin_constant_time(provided, pin_secret):
+        role = _resolve_pin_role(provided)
+        if role is None:
             rate_limiter.record_failure("pin_fail", ip, window_sec=600)
             rate_limiter.record_failure("pin_fail_global", "all", window_sec=600)
             return jsonify({"ok": False, "code": "PIN_INVALID", "error": "PIN 驗證失敗，請輸入正確存取密碼"}), 401
         rate_limiter.clear("pin_fail", ip)
-        authed = True
-    else:
-        authed = False
 
     features = config.get_feature_status()
-    if not authed:
-        # Before PIN unlock: avoid reading Places counters from Firestore and omit billing/internal errors
-        safe_features = {**features, "firestore": {"ok": (features.get("firestore") or {}).get("ok"), "error": ""}}
+    if role != "owner":
+        # Before owner PIN unlock (or in guest mode): avoid Firestore Places reads and omit billing/internal details
+        safe_features = {
+            **features,
+            "pin_role": role,
+            "peer_url": "" if role == "guest" else features.get("peer_url", ""),
+            "firestore": {"ok": (features.get("firestore") or {}).get("ok"), "error": ""},
+        }
         return jsonify(
             {
                 "ok": True,
@@ -241,7 +268,11 @@ def api_health():
                     "billing": None,
                     "billing_check": None,
                     "gemini": None,
-                    "gemini_mail": gemini_mail_budget.status() if config.EXTERNAL_USAGE_TOKEN else None,
+                    "gemini_mail": (
+                        gemini_mail_budget.status()
+                        if (role is None and config.EXTERNAL_USAGE_TOKEN)
+                        else None
+                    ),
                     "exa": None,
                     "tavily": None,
                 },
@@ -262,7 +293,7 @@ def api_health():
     return jsonify(
         {
             "ok": True,
-            "features": features,
+            "features": {**features, "pin_role": "owner"},
             "usage": {
                 "places": places,
                 "billing": billing,
@@ -744,6 +775,8 @@ def api_food_nearby():
 @app.get("/api/food/new-shops")
 def api_food_new_shops():
     """List newly detected shops; runs the daily scan lazily if it is due."""
+    if _is_guest_request():
+        return jsonify({"ok": True, "restricted": True, "areas": [], "shops": [], "max_areas": 0})
     if config.GOOGLE_PLACES_API_KEY:
         blocked = _paid_api_pin_guard()
         if blocked is not None:
@@ -756,6 +789,8 @@ def api_food_new_shops():
 @app.post("/api/food/new-shops/scan")
 def api_food_new_shops_scan():
     """Force a scan (for Cloud Scheduler); still limited to once an hour."""
+    if _is_guest_request():
+        return jsonify({"ok": False, "error": "親友訪客模式無法檢視或掃描新店監測區"}), 403
     if config.GOOGLE_PLACES_API_KEY:
         blocked = _paid_api_pin_guard()
         if blocked is not None:
@@ -768,6 +803,8 @@ def api_food_new_shops_scan():
 
 @app.post("/api/food/watch-areas")
 def api_food_watch_area_add():
+    if _is_guest_request():
+        return jsonify({"ok": False, "error": "親友訪客模式無法修改新店監測區"}), 403
     if config.GOOGLE_PLACES_API_KEY:
         blocked = _paid_api_pin_guard()
         if blocked is not None:
@@ -792,6 +829,8 @@ def api_food_watch_area_add():
 
 @app.delete("/api/food/watch-areas/<area_id>")
 def api_food_watch_area_remove(area_id: str):
+    if _is_guest_request():
+        return jsonify({"ok": False, "error": "親友訪客模式無法修改新店監測區"}), 403
     ip = get_client_ip(request)
     if not rate_limiter.allow("watch_area", ip, limit=20, window_sec=600):
         return jsonify({"ok": False, "error": "操作過於頻繁，請稍後再試"}), 429
