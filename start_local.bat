@@ -49,7 +49,7 @@ exit /b 1
 set "APP_PORT=8080"
 if exist "%~dp0.env" for /f "tokens=2 delims== " %%a in ('findstr /r /b /c:"PORT=[0-9]" "%~dp0.env"') do set "APP_PORT=%%a"
 echo 使用 Python: "%PY_EXE%"
-echo 啟動「雙北通｜大眾運輸與美食導航」於 http://127.0.0.1:%APP_PORT% ...
+echo 啟動「台灣通｜大眾運輸與美食導航」於 http://127.0.0.1:%APP_PORT% ...
 
 if exist "%~dp0logs\manual_stop.flag" del /f /q "%~dp0logs\manual_stop.flag" >nul 2>nul
 if exist "%~dp0logs\stop.flag" del /f /q "%~dp0logs\stop.flag" >nul 2>nul

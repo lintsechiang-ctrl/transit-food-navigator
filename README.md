@@ -260,7 +260,7 @@ App 的「設定」頁可以看到各項免費額度用了多少。
 自己電腦開著時當主力（較快），雲端當備援：
 
 1. 在專案資料夾執行 `.\install_autostart.bat`：開機自動啟動，並每 5 分鐘巡檢、當機自動重啟。
-   - 會建立開機捷徑（`shell:startup` 資料夾裡的「雙北通背景自動啟動」）和工作排程器任務 `TwTransitFoodWatchdog`。
+   - 會建立開機捷徑（`shell:startup` 資料夾裡的「台灣通背景自動啟動」）和工作排程器任務 `TwTransitFoodWatchdog`。
    - 停止：`.\stop_server.bat`；完全移除：`.\uninstall_autostart.bat`。
 2. 安裝 Tailscale：`winget install --id Tailscale.Tailscale`，登入後執行
    `tailscale funnel --bg 8080`，把本機 8080 埠開成一個 https 網址

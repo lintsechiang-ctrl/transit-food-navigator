@@ -1,3 +1,4 @@
+# 台灣通 Docker 建置排除清單
 .env
 .git
 .github

@@ -3,9 +3,9 @@ chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
 
-echo 正在移除「雙北通｜大眾運輸與美食導航」自動啟動設定...
+echo 正在移除「台灣通｜大眾運輸與美食導航」自動啟動設定...
 
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$StartupDir = [Environment]::GetFolderPath('Startup'); $ShortcutPath = Join-Path $StartupDir '雙北通背景自動啟動.lnk'; if (Test-Path -LiteralPath $ShortcutPath) { Remove-Item -LiteralPath $ShortcutPath -Force; Write-Output ('[1/3] 已刪除開機啟動捷徑: ' + $ShortcutPath) } else { Write-Output '[1/3] 開機啟動捷徑不存在，略過。' }"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$StartupDir = [Environment]::GetFolderPath('Startup'); $removed = $false; foreach ($name in @('台灣通背景自動啟動.lnk', '雙北通背景自動啟動.lnk')) { $ShortcutPath = Join-Path $StartupDir $name; if (Test-Path -LiteralPath $ShortcutPath) { Remove-Item -LiteralPath $ShortcutPath -Force; Write-Output ('[1/3] 已刪除開機啟動捷徑: ' + $ShortcutPath); $removed = $true } }; if (-not $removed) { Write-Output '[1/3] 開機啟動捷徑不存在，略過。' }"
 
 schtasks /Delete /F /TN "TwTransitFoodWatchdog" >nul 2>nul
 if %errorlevel%==0 (

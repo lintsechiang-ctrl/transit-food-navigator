@@ -1,3 +1,4 @@
+# 台灣通 Git 忽略清單
 .env
 .firebaserc
 __pycache__/

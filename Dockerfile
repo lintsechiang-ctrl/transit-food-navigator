@@ -1,3 +1,4 @@
+# 台灣通（Transit & Food Navigator Taiwan）後端與 PWA 容器映像檔
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

@@ -1,4 +1,4 @@
-﻿# 雙北通：一鍵部署到雲端（Cloud Run 後端＋Firebase Hosting 前端）
+﻿# 台灣通：一鍵部署到雲端（Cloud Run 後端＋Firebase Hosting 前端）
 #
 # 用法（建議直接點兩下專案根目錄的 deploy_cloud.bat）：
 #   deploy_cloud.bat            檢查 → 跑測試 → 確認 → 部署後端與前端 → 驗證版本

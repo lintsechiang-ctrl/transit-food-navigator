@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -15,6 +16,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from backend.services.rail_service import RailService, _clean_tra_type, _duration_min  # noqa: E402
+
+
+def _future_date(days: int = 3) -> str:
+    return (datetime.now() + timedelta(days=days)).strftime("%Y-%m-%d")
 
 
 class RailServiceTests(unittest.TestCase):
@@ -58,7 +63,7 @@ class RailServiceTests(unittest.TestCase):
             mock.patch.object(svc, "_get_thsr_daily_schedule", return_value=None),
             mock.patch.object(svc, "_tdx_get", side_effect=fake_get),
         ):
-            res = svc.search_timetable("THSR", "1000", "1040", date_str="2026-12-07", show_all=True)
+            res = svc.search_timetable("THSR", "1000", "1040", date_str=_future_date(), show_all=True)
 
         self.assertEqual(res["origin"]["name"], "台北")
         self.assertEqual(res["dest"]["name"], "台中")
@@ -104,11 +109,11 @@ class RailServiceTests(unittest.TestCase):
             mock.patch.object(svc, "_tdx_get", side_effect=fake_get),
         ):
             # express_only must filter BEFORE slicing to 20
-            exp = svc.search_timetable("TRA", "1000", "3300", date_str="2026-12-08", show_all=False, express_only=True)
+            exp = svc.search_timetable("TRA", "1000", "3300", date_str=_future_date(), show_all=False, express_only=True)
             self.assertEqual(len(exp["trains"]), 5)
             self.assertEqual(exp["fares"].get("tze_chiang"), 375)
             # show_all=True must NOT truncate at 40
-            all_res = svc.search_timetable("TRA", "1000", "3300", date_str="2026-12-08", show_all=True)
+            all_res = svc.search_timetable("TRA", "1000", "3300", date_str=_future_date(), show_all=True)
             self.assertEqual(len(all_res["trains"]), 50)
             self.assertEqual(all_res["total_trains"], 50)
 
@@ -118,7 +123,7 @@ class RailServiceTests(unittest.TestCase):
             mock.patch.object(svc, "_get_tra_daily_schedule", return_value=None),
             mock.patch.object(svc, "_tdx_get", return_value={"TrainTimetables": []}),
         ):
-            res = svc.search_timetable("TRA", "1000", "7332", date_str="2026-12-08", show_all=False)
+            res = svc.search_timetable("TRA", "1000", "7332", date_str=_future_date(), show_all=False)
         self.assertEqual(res["total_trains"], 0)
         self.assertEqual(res["trains"], [])
 
@@ -223,7 +228,7 @@ class LocalDailyScheduleAndThrottleTests(unittest.TestCase):
             mock.patch.object(svc, "_get_tra_daily_schedule", return_value=fake_daily),
             mock.patch.object(svc, "_get_tra_fares", return_value={"local": 86}),
         ):
-            res = svc.search_timetable("TRA", "1000", "7335", date_str="2026-12-07", show_all=True)
+            res = svc.search_timetable("TRA", "1000", "7335", date_str=_future_date(), show_all=True)
 
         self.assertEqual(res["data_source"], "tra_ods_local")
         self.assertEqual(res["total_trains"], 0)
@@ -250,7 +255,7 @@ class LocalDailyScheduleAndThrottleTests(unittest.TestCase):
             mock.patch.object(svc, "_get_thsr_daily_schedule", return_value=fake_daily),
             mock.patch.object(svc, "_get_thsr_fares", return_value={"standard": 700}),
         ):
-            res = svc.search_timetable("THSR", "1000", "1040", date_str="2026-12-07", show_all=True)
+            res = svc.search_timetable("THSR", "1000", "1040", date_str=_future_date(), show_all=True)
 
         self.assertEqual(res["data_source"], "thsr_daily_local")
         self.assertEqual(res["total_trains"], 1)
@@ -328,21 +333,22 @@ class GeocodeAndIntercityPlannerTests(unittest.TestCase):
         from backend.services.planner_service import PlannerService
 
         svc = PlannerService()
+        d = _future_date(3)
         # Use intercity pair so it runs fast & deterministically without needing live Taipei bus stops
         with mock.patch("backend.services.planner_service.bus_service.plan_direct_buses", return_value={"poles": [], "total_direct_routes": 0}):
             dep_res = svc.plan_trip(
                 25.0478, 121.5170, 24.1369, 120.6850,
-                time_mode="depart", target_time="2026-12-07T08:30",
+                time_mode="depart", target_time=f"{d}T08:30",
             )
             arr_res = svc.plan_trip(
                 25.0478, 121.5170, 24.1369, 120.6850,
-                time_mode="arrive", target_time="2026-12-07T10:00",
+                time_mode="arrive", target_time=f"{d}T10:00",
             )
         self.assertEqual(dep_res["time_mode"], "depart")
-        self.assertEqual(dep_res["target_date"], "2026-12-07")
+        self.assertEqual(dep_res["target_date"], d)
         p_dep = dep_res["plans"][0]
         self.assertEqual(p_dep["departure_time"], "08:30")
-        self.assertEqual(p_dep["legs"][0]["target_date"], "2026-12-07")
+        self.assertEqual(p_dep["legs"][0]["target_date"], d)
 
         self.assertEqual(arr_res["time_mode"], "arrive")
         p_arr = arr_res["plans"][0]

@@ -1,6 +1,6 @@
-# 雙北通（大眾運輸與美食導航）— 給 Claude / AI 助手的專案說明
+# 台灣通（台灣大眾運輸與美食導航）— 給 Claude / AI 助手的專案說明
 
-雙北通勤與覓食用的 PWA：雙北公車（方向防呆、站牌分側）、捷運、公車＋捷運多元轉乘規劃、周邊美食（含 AI 食記分析）。
+台灣全區旅遊與日常通勤用的 PWA：高鐵（12 站，全日表本機計算）、台鐵（245 站，官方 ODS 免金鑰全日時刻表與一次轉乘）、五大捷運／輕軌、全台 22 縣市公車（雙北主力方向防呆＋外縣市 TDX 合併）、跨縣市與出發／抵達時間路線規劃、周邊美食（含 AI 食記分析與 4 區新店偵測）。
 使用者以繁體中文溝通，回覆請用繁體中文。擁有者個人的部署狀態、網址與偏好在 `CLAUDE.local.md`（不進版本控制，可能不存在）。
 
 ## 必守規則
@@ -116,7 +116,7 @@
   每次叫 Gemini 前 POST `/api/usage/gemini-external`（標頭 `X-Usage-Token` ＝ `.env` 的 `EXTERNAL_USAGE_TOKEN`，不經 PIN 閘門），
   記在 `gemini_mail_budget`（`SharedApiBudget`，Firestore 文件 `gemini_mail`）：自己的份額兩台合計 15/天、450/月
   （`GEMINI_MAIL_*`；共用計數連不上時家裡 10/300、雲端 5/150），不吃美食 AI 分析的份額。設定頁顯示「外部程式」與當天合計；沒設 `EXTERNAL_USAGE_TOKEN` 時 `/api/health` 的 `gemini_mail` 為 null、設定頁不顯示。
-  雙北通都連不上時外部程式照樣呼叫（金鑰沒綁帳單）。
+  台灣通都連不上時外部程式照樣呼叫（金鑰沒綁帳單）。
 - 額度用完自動改用另一台：某台自己的份額用完（但兩台合計還有剩）時，`/api/food/nearby`、`/api/food/analyze` 回傳 `quota_exhausted_here: true`，前端 `api.js` 只把這次請求改送另一台（家裡的另一台是 `PEER_API_URL`，預設 Cloud Run）。
 - 環境變數可調低：`PLACES_DAILY_LIMIT`、`PLACES_MONTHLY_LIMIT`（套用到每個 Places 項目的額外上限，留白＝不另設）、`GEMINI_*`。`PLACES_TOTAL_*` 已移除。
 - 其他開關：`WALKING_ROUTES=0`、`GOOGLE_USAGE_SYNC=0`、`TWTF_DATA_DIR`、`TRUSTED_PROXY_HOPS`。

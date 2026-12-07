@@ -1,4 +1,4 @@
-# Files NOT uploaded by `gcloud run deploy --source .` (tools/deploy_cloud.ps1).
+# 台灣通 Cloud Run 上傳排除清單（`gcloud run deploy --source .` / tools/deploy_cloud.ps1）
 # The Dockerfile only copies backend/ and frontend/, but everything not listed here is
 # uploaded to Cloud Build, so secrets and bulky folders must stay out.
 .gcloudignore
