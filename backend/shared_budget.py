@@ -26,9 +26,9 @@ import backend.config as config
 logger = logging.getLogger(__name__)
 
 COLLECTION = "shared_budgets"
-CALL_TIMEOUT_SECONDS = 6.5
+CALL_TIMEOUT_SECONDS = 5.5
 RETRY_AFTER_ERROR_SECONDS = 60.0
-READ_CACHE_SECONDS = 30.0
+READ_CACHE_SECONDS = 180.0
 
 
 def next_counter(
@@ -257,6 +257,41 @@ class SharedCounter:
         self._read_cache[key] = (time.time(), doc)
         return allowed, doc
 
+    def read_many(self, keys: list[str]) -> dict[str, Optional[dict[str, Any]]]:
+        """Batch-fetch missing/stale shared counter docs via Firestore get_all()."""
+        now = time.time()
+        out: dict[str, Optional[dict[str, Any]]] = {}
+        missing: list[str] = []
+        for k in keys:
+            hit = self._read_cache.get(k)
+            if hit and now - hit[0] < READ_CACHE_SECONDS:
+                out[k] = hit[1]
+            else:
+                missing.append(k)
+        if not missing:
+            return out
+        if not self.online():
+            for k in missing:
+                hit = self._read_cache.get(k)
+                out[k] = hit[1] if hit else None
+            return out
+        client = self._client
+        refs = [client.collection(COLLECTION).document(k) for k in missing]
+        try:
+            snaps = self._run(lambda: list(client.get_all(refs, timeout=5.0)))
+            by_id = {s.id: (s.to_dict() if s.exists else None) for s in snaps}
+            ts = time.time()
+            for k in missing:
+                doc = by_id.get(k)
+                self._read_cache[k] = (ts, doc)
+                out[k] = doc
+        except Exception as exc:
+            self._note_error(exc)
+            for k in missing:
+                hit = self._read_cache.get(k)
+                out[k] = hit[1] if hit else None
+        return out
+
     def read(self, key: str) -> Optional[dict[str, Any]]:
         """The shared counter document (cached for a short while), or None if unavailable."""
         hit = self._read_cache.get(key)
@@ -266,7 +301,7 @@ class SharedCounter:
             return hit[1] if hit else None
         client = self._client
         try:
-            snap = self._run(lambda: client.collection(COLLECTION).document(key).get())
+            snap = self._run(lambda: client.collection(COLLECTION).document(key).get(timeout=5.0))
             doc = snap.to_dict() if snap.exists else None
         except Exception as exc:
             self._note_error(exc)

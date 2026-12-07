@@ -100,6 +100,7 @@ class ApiValidationAndAuthTests(unittest.TestCase):
         config.TRUSTED_PROXY_HOPS = 1
         rate_limiter.clear("pin_fail", "127.0.0.1")
         rate_limiter.clear("pin_fail", "203.0.113.9")
+        rate_limiter.clear("pin_fail_global", "all")
         rate_limiter.clear("food_analyze", "127.0.0.1")
         rate_limiter.clear("transit_plan", "127.0.0.1")
 
@@ -109,6 +110,7 @@ class ApiValidationAndAuthTests(unittest.TestCase):
         config.TRUSTED_PROXY_HOPS = self._orig_hops
         rate_limiter.clear("pin_fail", "127.0.0.1")
         rate_limiter.clear("pin_fail", "203.0.113.9")
+        rate_limiter.clear("pin_fail_global", "all")
         rate_limiter.clear("food_analyze", "127.0.0.1")
         rate_limiter.clear("transit_plan", "127.0.0.1")
 

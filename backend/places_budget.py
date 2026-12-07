@@ -219,17 +219,24 @@ class SharedApiBudget(ApiBudget):
         day, month = self._seen(state)
         return day + calls <= self._daily_limit() and month + calls <= self._monthly_limit()
 
-    def _seed(self, state: dict[str, Any]) -> tuple[int, int]:
+    def _seed(self, state: dict[str, Any], usage: Optional[dict[str, Any]]) -> tuple[int, int]:
         """Usage before the shared counter existed this month: the larger of ours and Google's."""
-        usage = self._method_usage() or {}
+        u = usage or {}
         return (
-            max(state["day_count"], int(usage.get("today") or 0)),
-            max(state["month_count"], int(usage.get("month") or 0)),
+            max(state["day_count"], int(u.get("today") or 0)),
+            max(state["month_count"], int(u.get("month") or 0)),
         )
 
-    def _shared_call(self, state: dict[str, Any], calls: int, flush_m: int, flush_d: int) -> Optional[tuple[bool, dict]]:
+    def _shared_call(
+        self,
+        state: dict[str, Any],
+        calls: int,
+        flush_m: int,
+        flush_d: int,
+        usage: Optional[dict[str, Any]] = None,
+    ) -> Optional[tuple[bool, dict]]:
         total_d, total_m = self._shared_total()
-        seed_d, seed_m = self._seed(state)
+        seed_d, seed_m = self._seed(state, usage)
         return shared_counter.consume(
             self.shared_key,
             calls,
@@ -257,9 +264,12 @@ class SharedApiBudget(ApiBudget):
         official = self._official()
         if self._official_blocks(calls, official):
             return False
+        # Fetch method usage BEFORE acquiring self._lock so network I/O never blocks other callers
+        method_usage = self._method_usage()
         with self._lock:
             state = self._load(now)
-            res = self._shared_call(state, calls, state["pending_month"], state["pending_day"])
+            prev_snapshot = (state.get("day_count"), state.get("month_count"), state.get("pending_day"), state.get("pending_month"), dict(state.get("seen") or {}))
+            res = self._shared_call(state, calls, state["pending_month"], state["pending_day"], usage=method_usage)
             if res is not None:
                 allowed, doc = res
                 self._remember(state, doc)
@@ -271,7 +281,9 @@ class SharedApiBudget(ApiBudget):
             if allowed:
                 state["day_count"] += calls
                 state["month_count"] += calls
-            cache_store.set(self.cache_key, state, BUDGET_TTL_SECONDS)
+            cur_snapshot = (state.get("day_count"), state.get("month_count"), state.get("pending_day"), state.get("pending_month"), dict(state.get("seen") or {}))
+            if cur_snapshot != prev_snapshot:
+                cache_store.set(self.cache_key, state, BUDGET_TTL_SECONDS)
             return allowed
 
     def refund(self, calls: int) -> None:
@@ -279,9 +291,10 @@ class SharedApiBudget(ApiBudget):
             return
         if not shared_counter.configured():
             return super().refund(calls)
+        method_usage = self._method_usage()
         with self._lock:
             state = self._load()
-            res = self._shared_call(state, 0, state["pending_month"] - calls, state["pending_day"] - calls)
+            res = self._shared_call(state, 0, state["pending_month"] - calls, state["pending_day"] - calls, usage=method_usage)
             if res is not None:
                 self._remember(state, res[1])
             else:

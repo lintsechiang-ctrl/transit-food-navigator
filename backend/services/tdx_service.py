@@ -11,6 +11,7 @@ from typing import Any, Optional
 import requests
 
 from backend.config import TDX_CLIENT_ID, TDX_CLIENT_SECRET, cache_store
+from backend.http_client import pooled_get, pooled_post
 
 logger = logging.getLogger(__name__)
 
@@ -118,7 +119,7 @@ class TdxService:
                 "Accept": "application/json",
                 "Accept-Encoding": "gzip",
             }
-            resp = requests.get(url, params=req_params, headers=hdr, timeout=timeout)
+            resp = pooled_get(requests, url, params=req_params, headers=hdr, timeout=timeout)
             if resp.status_code == 401 and attempt == 0:
                 cache_store.set(TOKEN_CACHE_KEY, "", 1)
                 token = self._get_access_token()
@@ -150,7 +151,8 @@ class TdxService:
             if isinstance(cached, str) and cached:
                 return cached
 
-            resp = requests.post(
+            resp = pooled_post(
+                requests,
                 TDX_TOKEN_URL,
                 data={
                     "grant_type": "client_credentials",

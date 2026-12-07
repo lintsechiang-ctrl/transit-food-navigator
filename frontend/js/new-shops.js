@@ -246,8 +246,8 @@ export async function refreshNewShops() {
   }
 }
 
-export function initNewShops() {
+export function initNewShops({ skipInitialFetch = false } = {}) {
   document.getElementById("food-new-shops-bar")?.addEventListener("click", openPanel);
   updateBadges();
-  refreshNewShops();
+  if (!skipInitialFetch) refreshNewShops();
 }

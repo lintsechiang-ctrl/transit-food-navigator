@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import gzip
 import hmac
 import logging
 import math
 import time
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from flask import Flask, jsonify, request, send_from_directory
 
@@ -39,6 +40,30 @@ logger = logging.getLogger(__name__)
 
 app = Flask(__name__, static_folder=None)
 app.json.ensure_ascii = False
+app.config["MAX_CONTENT_LENGTH"] = 1 * 1024 * 1024
+
+_CSP_HEADER = (
+    "default-src 'self'; "
+    "script-src 'self' https://accounts.google.com https://ssl.gstatic.com; "
+    "style-src 'self' 'unsafe-inline' https://accounts.google.com; "
+    "img-src 'self' data: https://wmts.nlsc.gov.tw https://*.tile.openstreetmap.org https://*.basemaps.cartocdn.com https://*.googleusercontent.com https://www.gstatic.com; "
+    "connect-src 'self' https://*.ts.net https://*.run.app https://accounts.google.com https://oauth2.googleapis.com; "
+    "frame-src https://accounts.google.com; "
+    "base-uri 'self'; "
+    "frame-ancestors 'none'"
+)
+
+
+def _json_dict_body() -> dict[str, Any]:
+    raw = request.get_json(silent=True)
+    return raw if isinstance(raw, dict) else {}
+
+
+def _paid_api_pin_guard():
+    """Block paid Google Places / Gemini endpoints when REQUIRE_PIN_FOR_PAID_API=true and no PIN is set."""
+    if config.REQUIRE_PIN_FOR_PAID_API and not config.APP_ACCESS_PIN:
+        return jsonify({"ok": False, "error": "線上環境尚未設定 APP_ACCESS_PIN，已暫停付費分析端點"}), 503
+    return None
 
 if not config.SKIP_WARMUP:
     bus_service.start_background_warmup()
@@ -85,9 +110,14 @@ def _allowed_cors_origin(origin: str) -> Optional[str]:
     if cleaned in config.CORS_ALLOWED_ORIGINS:
         return cleaned
     # Allow HTTPS Tailscale Funnel nodes (*.ts.net) for Home PC <-> Backup PC failover
-    if config.ALLOW_TAILSCALE_CORS and cleaned.startswith("https://") and cleaned.endswith(".ts.net"):
+    if config.ALLOW_TAILSCALE_CORS and cleaned.startswith("https://"):
         host = cleaned[len("https://") :]
-        if "/" not in host and "@" not in host:
+        if "/" in host or "@" in host or ":" in host:
+            return None
+        suffix = config.TAILSCALE_CORS_SUFFIX or ".ts.net"
+        if not suffix.startswith("."):
+            suffix = f".{suffix}"
+        if host.lower().endswith(suffix):
             return cleaned
     return None
 
@@ -99,7 +129,7 @@ EXTERNAL_USAGE_PATH = "/api/usage/gemini-external"
 def check_pin_gate():
     if request.method == "OPTIONS" and request.path.startswith("/api/"):
         return "", 204
-    if not request.path.startswith("/api/") or request.path == "/api/health":
+    if not request.path.startswith("/api/") or request.path in ("/api/health", "/api/ping"):
         return None
     if request.path == EXTERNAL_USAGE_PATH:
         return None  # has its own token (X-Usage-Token), checked in the view
@@ -109,7 +139,9 @@ def check_pin_gate():
         return None
 
     ip = get_client_ip(request)
-    if rate_limiter.is_blocked("pin_fail", ip, limit=5, window_sec=600):
+    if rate_limiter.is_blocked("pin_fail", ip, limit=5, window_sec=600) or rate_limiter.is_blocked(
+        "pin_fail_global", "all", limit=30, window_sec=600
+    ):
         return jsonify({"ok": False, "code": "PIN_LOCKED", "error": "密碼錯誤次數過多，請 10 分鐘後再試"}), 429
 
     provided_pin = (request.headers.get("X-App-Pin") or "").strip()
@@ -118,6 +150,7 @@ def check_pin_gate():
 
     if not verify_pin_constant_time(provided_pin, pin_secret):
         rate_limiter.record_failure("pin_fail", ip, window_sec=600)
+        rate_limiter.record_failure("pin_fail_global", "all", window_sec=600)
         return jsonify({"ok": False, "code": "PIN_INVALID", "error": "PIN 驗證失敗，請輸入正確存取密碼"}), 401
 
     rate_limiter.clear("pin_fail", ip)
@@ -126,6 +159,15 @@ def check_pin_gate():
 
 @app.after_request
 def apply_cors_headers(resp):
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    if (resp.mimetype or "") == "text/html":
+        resp.headers.setdefault("Content-Security-Policy", _CSP_HEADER)
+        resp.headers["Cache-Control"] = "no-cache"
+    elif request.path == "/sw.js":
+        resp.headers["Cache-Control"] = "no-cache"
+
     if request.path.startswith("/api/"):
         allowed = _allowed_cors_origin(request.headers.get("Origin", ""))
         if allowed:
@@ -134,17 +176,74 @@ def apply_cors_headers(resp):
             resp.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
             resp.headers["Access-Control-Allow-Headers"] = "Content-Type, X-App-Pin, X-User-Session"
             resp.headers["Access-Control-Max-Age"] = "600"
+
+    # Lightweight gzip for local Waitress server (Cloud Run Envoy compresses automatically)
+    if (
+        not config.IS_CLOUD
+        and resp.status_code == 200
+        and "gzip" in (request.headers.get("Accept-Encoding") or "").lower()
+        and "Content-Encoding" not in resp.headers
+        and (resp.mimetype or "").split(";")[0].strip()
+        in ("application/json", "text/html", "application/javascript", "text/javascript", "text/css")
+        and (resp.content_length is None or 1024 <= resp.content_length <= 5_000_000)
+    ):
+        resp.direct_passthrough = False
+        raw = resp.get_data()
+        if len(raw) >= 1024:
+            compressed = gzip.compress(raw, compresslevel=5)
+            if len(compressed) < len(raw):
+                resp.set_data(compressed)
+                resp.headers["Content-Encoding"] = "gzip"
+                resp.headers["Content-Length"] = str(len(compressed))
+                resp.headers.add("Vary", "Accept-Encoding")
     return resp
+
+
+@app.get("/api/ping")
+def api_ping():
+    """Zero-I/O liveness check for watchdog.ps1 (no Firestore/BigQuery reads)."""
+    return jsonify({"ok": True})
 
 
 @app.get("/api/health")
 def api_health():
+    pin_secret = config.APP_ACCESS_PIN
+    provided = (request.headers.get("X-App-Pin") or "").strip()
+    authed = (not pin_secret) or (bool(provided) and verify_pin_constant_time(provided, pin_secret))
+
+    from backend.places_budget import PLACES_SKUS
+    from backend.shared_budget import shared_counter
+
+    if shared_counter.online():
+        shared_counter.read_many(
+            [f"places_{s}" for s in PLACES_SKUS] + ["gemini", "gemini_mail", "exa", "tavily"]
+        )
+    features = config.get_feature_status()
     places = places_budget.status()
+    if not authed:
+        # Before PIN unlock: omit billing financial amounts and internal Firestore error details
+        safe_features = {**features, "firestore": {"ok": (features.get("firestore") or {}).get("ok"), "error": ""}}
+        return jsonify(
+            {
+                "ok": True,
+                "features": safe_features,
+                "usage": {
+                    "places": {**places, "google": None},
+                    "billing": None,
+                    "billing_check": None,
+                    "gemini": gemini_budget.status(),
+                    "gemini_mail": gemini_mail_budget.status() if config.EXTERNAL_USAGE_TOKEN else None,
+                    "exa": exa_budget.status(),
+                    "tavily": tavily_budget.status(),
+                },
+            }
+        )
+
     billing = get_billing_usage()
     return jsonify(
         {
             "ok": True,
-            "features": config.get_feature_status(),
+            "features": features,
             "usage": {
                 "places": places,
                 "billing": billing,
@@ -171,7 +270,7 @@ def api_usage_gemini_external():
         return jsonify({"ok": False, "error": "unauthorized"}), 401
     if not rate_limiter.allow("usage_external", ip, limit=60, window_sec=600):
         return jsonify({"ok": False, "error": "too many requests"}), 429
-    body = request.get_json(silent=True) or {}
+    body = _json_dict_body()
     try:
         calls = max(1, min(3, int(body.get("calls") or 1)))
     except (TypeError, ValueError):
@@ -197,7 +296,7 @@ def api_auth_google():
     ip = get_client_ip(request)
     if not rate_limiter.allow("auth_login", ip, limit=10, window_sec=600):
         return jsonify({"ok": False, "error": "登入太頻繁，請稍後再試"}), 429
-    body = request.get_json(silent=True) or {}
+    body = _json_dict_body()
     try:
         user = user_sync.verify_google_credential(str(body.get("credential") or ""))
     except user_sync.SyncError as exc:
@@ -219,7 +318,7 @@ def api_sync():
         return jsonify({"ok": False, "error": "同步太頻繁，請稍後再試"}), 429
     if (request.content_length or 0) > user_sync.MAX_DOC_BYTES:
         return jsonify({"ok": False, "error": "同步資料太大"}), 413
-    body = request.get_json(silent=True) or {}
+    body = _json_dict_body()
     now_ms = int(time.time() * 1000)
     try:
         changes = user_sync.clean_changes(body.get("changes"), now_ms)
@@ -232,9 +331,11 @@ def api_sync():
 @app.get("/api/geocode/search")
 def api_geocode_search():
     ip = get_client_ip(request)
-    # As-you-type previews are free (Photon only) and get their own, larger budget so
-    # typing never uses up the explicit (possibly Google-billed) search allowance.
     autocomplete = request.args.get("autocomplete") == "1"
+    if not autocomplete and config.GOOGLE_PLACES_API_KEY:
+        blocked = _paid_api_pin_guard()
+        if blocked is not None:
+            return blocked
     bucket, limit = ("geocode_ac", 120) if autocomplete else ("geocode", 30)
     if not rate_limiter.allow(bucket, ip, limit=limit, window_sec=600):
         return jsonify({"ok": False, "error": "地點搜尋過於頻繁，請稍後再試"}), 429
@@ -409,7 +510,7 @@ def api_alerts_create_alight():
     ip = get_client_ip(request)
     if not rate_limiter.allow("alerts_write", ip, limit=30, window_sec=600):
         return jsonify({"ok": False, "error": "設定提醒過於頻繁，請稍後再試"}), 429
-    body = request.get_json(silent=True) or {}
+    body = _json_dict_body()
     raw_lat = body.get("dest_lat")
     raw_lon = body.get("dest_lon")
     dest_lat: Optional[float] = None
@@ -450,7 +551,7 @@ def api_alerts_create_board():
     ip = get_client_ip(request)
     if not rate_limiter.allow("alerts_write", ip, limit=30, window_sec=600):
         return jsonify({"ok": False, "error": "設定提醒過於頻繁，請稍後再試"}), 429
-    body = request.get_json(silent=True) or {}
+    body = _json_dict_body()
     try:
         from_lat = float(body.get("from_lat"))
         from_lon = float(body.get("from_lon"))
@@ -482,7 +583,7 @@ def api_alerts_create_stop_board():
     ip = get_client_ip(request)
     if not rate_limiter.allow("alerts", ip, limit=40, window_sec=600):
         return jsonify({"ok": False, "error": "操作過於頻繁，請稍後再試"}), 429
-    body = request.get_json(silent=True) or {}
+    body = _json_dict_body()
     try:
         alert = alert_service.create_stop_board_alert(
             client_id=str(body.get("client_id") or ""),
@@ -503,6 +604,8 @@ def api_alerts_create_stop_board():
 @app.delete("/api/alerts/<alert_id>")
 def api_alerts_cancel(alert_id: str):
     client_id = (request.args.get("client_id") or "").strip()
+    if not client_id:
+        return jsonify({"ok": False, "error": "缺少 client_id"}), 400
     removed = alert_service.cancel_alert(alert_id, client_id=client_id)
     if not removed:
         return jsonify({"ok": False, "error": "找不到此提醒或已結束"}), 404
@@ -593,6 +696,10 @@ def api_rail_timetable():
 
 @app.get("/api/food/nearby")
 def api_food_nearby():
+    if config.GOOGLE_PLACES_API_KEY:
+        blocked = _paid_api_pin_guard()
+        if blocked is not None:
+            return blocked
     ip = get_client_ip(request)
     if not rate_limiter.allow("food_nearby", ip, limit=30, window_sec=600):
         return jsonify({"ok": False, "error": "查詢過於頻繁，請稍後再試"}), 429
@@ -618,6 +725,10 @@ def api_food_nearby():
 @app.get("/api/food/new-shops")
 def api_food_new_shops():
     """List newly detected shops; runs the daily scan lazily if it is due."""
+    if config.GOOGLE_PLACES_API_KEY:
+        blocked = _paid_api_pin_guard()
+        if blocked is not None:
+            return blocked
     ip = get_client_ip(request)
     allow_scan = rate_limiter.allow("new_shops_scan", ip, limit=10, window_sec=3600)
     return jsonify({"ok": True, **new_shop_service.get_new_shops(allow_scan=allow_scan)})
@@ -626,6 +737,10 @@ def api_food_new_shops():
 @app.post("/api/food/new-shops/scan")
 def api_food_new_shops_scan():
     """Force a scan (for Cloud Scheduler); still limited to once an hour."""
+    if config.GOOGLE_PLACES_API_KEY:
+        blocked = _paid_api_pin_guard()
+        if blocked is not None:
+            return blocked
     ip = get_client_ip(request)
     if not rate_limiter.allow("new_shops_force", ip, limit=3, window_sec=3600):
         return jsonify({"ok": False, "error": "掃描過於頻繁，請稍後再試"}), 429
@@ -634,10 +749,14 @@ def api_food_new_shops_scan():
 
 @app.post("/api/food/watch-areas")
 def api_food_watch_area_add():
+    if config.GOOGLE_PLACES_API_KEY:
+        blocked = _paid_api_pin_guard()
+        if blocked is not None:
+            return blocked
     ip = get_client_ip(request)
     if not rate_limiter.allow("watch_area", ip, limit=20, window_sec=600):
         return jsonify({"ok": False, "error": "操作過於頻繁，請稍後再試"}), 429
-    body = request.get_json(silent=True) or {}
+    body = _json_dict_body()
     try:
         lat = float(body.get("lat"))
         lon = float(body.get("lon"))
@@ -676,14 +795,15 @@ def _analysis_quota_exhausted_here(data: dict) -> bool:
 
 @app.post("/api/food/analyze")
 def api_food_analyze():
-    if config.REQUIRE_PIN_FOR_PAID_API and not config.APP_ACCESS_PIN:
-        return jsonify({"ok": False, "error": "線上環境尚未設定 APP_ACCESS_PIN，已暫停付費分析端點"}), 503
+    blocked = _paid_api_pin_guard()
+    if blocked is not None:
+        return blocked
 
     ip = get_client_ip(request)
     if not rate_limiter.allow("food_analyze", ip, limit=15, window_sec=600):
         return jsonify({"ok": False, "error": "美食深度分析呼叫次數達上限，請 10 分鐘後再試"}), 429
 
-    body = request.get_json(silent=True) or {}
+    body = _json_dict_body()
     raw_lat = body.get("lat")
     raw_lon = body.get("lon")
     if raw_lat is not None and raw_lon is not None:
@@ -722,7 +842,7 @@ def api_food_enrich():
     ip = get_client_ip(request)
     if not rate_limiter.allow("food_enrich", ip, limit=60, window_sec=600):
         return jsonify({"ok": False, "error": "補充資料查詢太頻繁，請稍後再試"}), 429
-    body = request.get_json(silent=True) or {}
+    body = _json_dict_body()
     raw = body.get("places")
     if not isinstance(raw, list):
         return jsonify({"ok": False, "error": "places 必須是清單"}), 400

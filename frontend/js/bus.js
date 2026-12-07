@@ -16,6 +16,7 @@ import {
   state,
   toggleFavoriteRoute,
 } from "./api.js";
+import { safeHexColor } from "./api.js";
 import { getFreshLocation, locationIsDefault, locationStatusText, pickLocationButtonHtml } from "./location.js";
 import { openAlightModal, openBoardingModal, openStopBoardingModal } from "./alerts.js";
 import { currentLocationPreset, pickPlace } from "./place-picker.js";
@@ -49,6 +50,10 @@ let returnModeFromDetail = "direct";
 let activeRouteKey = null;
 let activeGoBack = "0";
 let refreshTimer = null;
+let directSearchSeq = 0;
+let routeSearchSeq = 0;
+let routeDetailSeq = 0;
+let lastRouteDetailData = null;
 let onLockMapCb = null;
 let onOpenFoodCb = null;
 
@@ -478,6 +483,25 @@ export function stopBusAutoRefresh() {
   }
 }
 
+export function resumeBusAutoRefresh() {
+  if (activeRouteKey) {
+    loadAndRenderRouteDetail(true, false);
+    stopBusAutoRefresh();
+    refreshTimer = setInterval(() => {
+      if (
+        !document.hidden &&
+        activeRouteKey &&
+        document.getElementById("view-bus")?.classList.contains("active")
+      ) {
+        loadAndRenderRouteDetail(true, false);
+      }
+    }, 20000);
+  } else if (currentMode === "direct" && directHasResult && directTo) {
+    runDirectSearch(true);
+    startDirectAutoRefresh();
+  }
+}
+
 function setBusMode(mode) {
   currentMode = mode;
   stopBusAutoRefresh();
@@ -576,6 +600,7 @@ async function resolveTextToPlaceIfNeeded(text) {
 }
 
 async function runDirectSearch(silent = false) {
+  const seq = ++directSearchSeq;
   const resultsEl = document.getElementById("direct-results");
   const fromInputVal = document.getElementById("direct-from-input").value.trim();
   const toInputVal = document.getElementById("direct-to-input").value.trim();
@@ -583,9 +608,11 @@ async function runDirectSearch(silent = false) {
   if (!silent) {
     if (!directFrom && fromInputVal && fromInputVal !== "📍 目前位置") {
       directFrom = await resolveTextToPlaceIfNeeded(fromInputVal);
+      if (seq !== directSearchSeq) return;
     }
     if (!directTo && toInputVal) {
       directTo = await resolveTextToPlaceIfNeeded(toInputVal);
+      if (seq !== directSearchSeq) return;
       if (directTo) {
         document.getElementById("direct-to-input").value = directTo.name;
       }
@@ -601,6 +628,7 @@ async function runDirectSearch(silent = false) {
   if (!directFrom && !silent) {
     resultsEl.innerHTML = `<div class="food-loading" role="status">📍 正在取得目前位置…</div>`;
     await getFreshLocation({ maxAgeMs: 60000, timeoutMs: 6000 });
+    if (seq !== directSearchSeq) return;
     renderFromStatus();
   }
 
@@ -630,6 +658,7 @@ async function runDirectSearch(silent = false) {
     const data = await apiFetch(
       `/api/transit/plan?from_lat=${fromLat}&from_lon=${fromLon}&to_lat=${directTo.lat}&to_lon=${directTo.lon}&priority=${encodeURIComponent(currentPriority)}${timeQs}`
     );
+    if (seq !== directSearchSeq) return;
     directHasResult = true;
     if (currentPriority === "bus_only" && !(data.plans && data.plans.length)) {
       renderDirectResults({
@@ -721,7 +750,7 @@ function planStripHtml(plan) {
         const badges = segs
           .map(
             (s) =>
-              `<span class="mrt-code-badge" style="background:${escapeHtml(s.color)};color:${s.line === "Y" ? "#16242b" : "#fff"};">${escapeHtml(s.line)}</span>`
+              `<span class="mrt-code-badge" style="background:${safeHexColor(s.color)};color:${s.line === "Y" ? "#16242b" : "#fff"};">${escapeHtml(s.line)}</span>`
           )
           .join("");
         const from = segs[0]?.from_name || leg.from_station?.name || "";
@@ -816,7 +845,7 @@ function renderMultiModalPlans(data) {
               .map(
                 (s) => `
               <div class="mrt-seg-row">
-                <span class="mrt-code-badge" style="background:${escapeHtml(s.color)};color:${s.line === "Y" ? "#16242b" : "#fff"};">${escapeHtml(s.line)}</span>
+                <span class="mrt-code-badge" style="background:${safeHexColor(s.color)};color:${s.line === "Y" ? "#16242b" : "#fff"};">${escapeHtml(s.line)}</span>
                 <span><strong>${escapeHtml(s.from_name)}</strong> → <strong>${escapeHtml(s.to_name)}</strong></span>
                 <span class="meta-line" style="margin:0;">（${s.stops}站・約${s.est_min}分・往${escapeHtml(s.headsign)}）</span>
               </div>
@@ -1315,6 +1344,7 @@ export function renderFavoriteChips() {
 }
 
 export async function searchBusRoutes(q) {
+  const seq = ++routeSearchSeq;
   const box = document.getElementById("bus-search-results");
   if (!q) {
     box.innerHTML = `<div class="empty-state">請輸入公車路線號碼或關鍵字</div>`;
@@ -1323,6 +1353,7 @@ export async function searchBusRoutes(q) {
   box.innerHTML = '<div class="skeleton"></div>';
   try {
     const data = await apiFetch(`/api/bus/route/search?q=${encodeURIComponent(q)}`);
+    if (seq !== routeSearchSeq) return;
     const routes = data.routes || [];
     const stops = data.stops || [];
 
@@ -1396,6 +1427,7 @@ export async function openBusRoute(routeKey, preferredGoBack = "auto", returnTo 
   returnModeFromDetail = returnTo || "route";
   activeRouteKey = routeKey;
   activeGoBack = preferredGoBack || "auto";
+  lastRouteDetailData = null;
 
   document.getElementById("bus-mode-switch").style.display = "none";
   document.getElementById("bus-direct-pane").style.display = "none";
@@ -1441,12 +1473,21 @@ function scrollToNearestStop(pane) {
   });
 }
 
-async function loadAndRenderRouteDetail(silent = false, scrollNearest = false) {
+async function loadAndRenderRouteDetail(silent = false, scrollNearest = false, useCachedForTab = false) {
   if (!activeRouteKey) return;
+  const seq = ++routeDetailSeq;
+  const targetKey = activeRouteKey;
   try {
-    const data = await apiFetch(
-      `/api/bus/route/${encodeURIComponent(activeRouteKey)}?lat=${state.userLat}&lon=${state.userLon}`
-    );
+    let data;
+    if (useCachedForTab && lastRouteDetailData && lastRouteDetailData.route?.route_key === targetKey) {
+      data = lastRouteDetailData;
+    } else {
+      data = await apiFetch(
+        `/api/bus/route/${encodeURIComponent(targetKey)}?lat=${state.userLat}&lon=${state.userLon}`
+      );
+      if (seq !== routeDetailSeq || activeRouteKey !== targetKey) return;
+      lastRouteDetailData = data;
+    }
     const route = data.route;
     const dirs = data.directions || {};
     const dirKeys = Object.keys(dirs);
@@ -1480,7 +1521,7 @@ async function loadAndRenderRouteDetail(silent = false, scrollNearest = false) {
     tabsEl.querySelectorAll(".dir-tab").forEach((btn) => {
       btn.addEventListener("click", () => {
         activeGoBack = btn.dataset.gb;
-        loadAndRenderRouteDetail(true, true);
+        loadAndRenderRouteDetail(true, true, true);
       });
     });
 

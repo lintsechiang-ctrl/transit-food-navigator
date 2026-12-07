@@ -43,12 +43,28 @@ def get_client_ip(req: Any, trusted_proxy_hops: int | None = None) -> str:
     return (req.remote_addr or "unknown").strip()
 
 
+MAX_LIMITER_BUCKETS = 4096
+
+
 class RateLimiter:
     """Thread-safe sliding-window in-memory rate limiter & failure blocker."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._events: dict[tuple[str, str], deque[float]] = {}
+        self._op_count = 0
+
+    def _maybe_prune_locked(self, now: float) -> None:
+        self._op_count += 1
+        if len(self._events) <= MAX_LIMITER_BUCKETS and self._op_count % 256 != 0:
+            return
+        empty_keys = [k for k, q in self._events.items() if not q or (now - q[-1]) > 86400]
+        for k in empty_keys:
+            self._events.pop(k, None)
+        if len(self._events) > MAX_LIMITER_BUCKETS:
+            oldest = sorted(self._events.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)
+            for k, _ in oldest[: len(self._events) - MAX_LIMITER_BUCKETS // 2]:
+                self._events.pop(k, None)
 
     def allow(self, bucket: str, key: str, limit: int, window_sec: int) -> bool:
         """Record an event if under limit; return False when limit is exceeded."""
@@ -56,6 +72,7 @@ class RateLimiter:
         cutoff = now - window_sec
         k = (bucket, key)
         with self._lock:
+            self._maybe_prune_locked(now)
             q = self._events.setdefault(k, deque())
             while q and q[0] < cutoff:
                 q.popleft()
@@ -75,6 +92,9 @@ class RateLimiter:
                 return False
             while q and q[0] < cutoff:
                 q.popleft()
+            if not q:
+                self._events.pop(k, None)
+                return False
             return len(q) >= limit
 
     def record_failure(self, bucket: str, key: str, window_sec: int) -> None:
@@ -82,6 +102,7 @@ class RateLimiter:
         cutoff = now - window_sec
         k = (bucket, key)
         with self._lock:
+            self._maybe_prune_locked(now)
             q = self._events.setdefault(k, deque())
             while q and q[0] < cutoff:
                 q.popleft()

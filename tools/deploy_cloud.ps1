@@ -174,7 +174,13 @@ if (-not $SkipTests -and $doBackend) {
     $python = Join-Path $root ".venv\Scripts\python.exe"
     if (-not (Test-Path $python)) { $python = "py" }
     & $python -m unittest discover -s tests -p "test_*.py"
-    if ($LASTEXITCODE -ne 0) { Stop-Deploy "測試沒過，不部署" }
+    if ($LASTEXITCODE -ne 0) { Stop-Deploy "後端測試沒過，不部署" }
+    $nodeExe = (Get-Command "node" -ErrorAction SilentlyContinue).Source
+    if (-not $nodeExe -and (Test-Path "C:\Program Files\nodejs\node.exe")) { $nodeExe = "C:\Program Files\nodejs\node.exe" }
+    if ($nodeExe -and (Test-Path (Join-Path $root "tests\frontend_unit.test.mjs"))) {
+        & $nodeExe --test (Join-Path $root "tests\frontend_unit.test.mjs")
+        if ($LASTEXITCODE -ne 0) { Stop-Deploy "前端單元測試沒過，不部署" }
+    }
 }
 
 if ($Check) {
@@ -233,6 +239,7 @@ if ($Setup) {
     try {
         & $gcloud run deploy $service --source . --project $project --region $region --quiet `
             --allow-unauthenticated --min-instances 0 --max-instances 2 --memory 512Mi --cpu 1 `
+            --concurrency 16 --timeout 60 `
             --env-vars-file $envFile
         $code = $LASTEXITCODE
     } finally {
@@ -257,6 +264,7 @@ if ($doBackend) {
     Write-Step "部署後端（Cloud Build 建置約 3～5 分鐘）"
     # Existing environment variables (keys) stay as they are; only the project ID is (re)stated
     & $gcloud run deploy $service --source . --project $project --region $region --quiet `
+        --concurrency 16 --timeout 60 `
         --update-env-vars "GCP_PROJECT_ID=$project"
     if ($LASTEXITCODE -ne 0) { Stop-Deploy "Cloud Run 部署失敗（看上面的錯誤或 Cloud Build 紀錄）" }
 }

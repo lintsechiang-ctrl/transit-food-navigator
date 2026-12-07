@@ -18,4 +18,4 @@ COPY --chown=appuser:appuser frontend ./frontend
 USER appuser
 
 # Use 1 worker with 8 threads so all requests share the in-memory bus/MRT cache cleanly
-CMD exec gunicorn --bind 0.0.0.0:${PORT} --workers 1 --threads 8 --timeout 60 backend.app:app
+CMD exec gunicorn --bind 0.0.0.0:${PORT} --workers 1 --threads 8 --timeout 60 --graceful-timeout 25 --worker-tmp-dir /dev/shm backend.app:app

@@ -60,11 +60,12 @@ def _method_name(series: dict[str, Any]) -> str:
 
 
 def _request_counts_by_method(session: Any, project: str, start: datetime, end: datetime) -> dict[str, int]:
-    """Places request counts per API method. Series are not reduced, so the method label survives."""
+    """Places request counts per API method across all pages. Series are not reduced, so method survives."""
     seconds = max(60, int((end - start).total_seconds()))
-    resp = session.get(
-        MONITORING_URL.format(project=project),
-        params={
+    counts: dict[str, int] = {}
+    page_token: Optional[str] = None
+    for _ in range(20):
+        params: dict[str, Any] = {
             "filter": (
                 'metric.type="serviceruntime.googleapis.com/api/request_count" '
                 'AND resource.type="consumed_api" '
@@ -74,15 +75,19 @@ def _request_counts_by_method(session: Any, project: str, start: datetime, end: 
             "interval.endTime": _rfc3339(end),
             "aggregation.alignmentPeriod": f"{seconds}s",
             "aggregation.perSeriesAligner": "ALIGN_SUM",
-        },
-        timeout=8,
-    )
-    resp.raise_for_status()
-    counts: dict[str, int] = {}
-    for series in resp.json().get("timeSeries") or []:
-        method = _method_name(series)
-        for point in series.get("points") or []:
-            counts[method] = counts.get(method, 0) + int((point.get("value") or {}).get("int64Value") or 0)
+        }
+        if page_token:
+            params["pageToken"] = page_token
+        resp = session.get(MONITORING_URL.format(project=project), params=params, timeout=8)
+        resp.raise_for_status()
+        payload = resp.json() or {}
+        for series in payload.get("timeSeries") or []:
+            method = _method_name(series)
+            for point in series.get("points") or []:
+                counts[method] = counts.get(method, 0) + int((point.get("value") or {}).get("int64Value") or 0)
+        page_token = payload.get("nextPageToken")
+        if not page_token:
+            break
     return counts
 
 
@@ -113,7 +118,8 @@ def _fetch_from_cloud() -> dict[str, Any]:
     base = os.getenv("PLACES_USAGE_SOURCE_URL", config.CLOUD_RUN_URL).rstrip("/")
     if not base:
         raise RuntimeError("沒有設定雲端網址（CLOUD_RUN_URL）")
-    resp = requests.get(f"{base}/api/health", timeout=8)
+    hdr = {"X-App-Pin": config.APP_ACCESS_PIN} if config.APP_ACCESS_PIN else {}
+    resp = requests.get(f"{base}/api/health", headers=hdr, timeout=8)
     resp.raise_for_status()
     google = (((resp.json() or {}).get("usage") or {}).get("places") or {}).get("google")
     if not isinstance(google, dict) or google.get("today") is None:

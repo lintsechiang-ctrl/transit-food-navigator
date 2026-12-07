@@ -7,6 +7,7 @@ import {
   escapeHtml,
   etaPillHtml,
   routesWithClosedFold,
+  safeHexColor,
   showToast,
   state,
 } from "./api.js";
@@ -62,7 +63,9 @@ const TRA_POPULAR_STATIONS = [
 let activeSystem = "TRTC";
 let activeStationUid = null;
 let showAllStations = false; // reset when switching system
+let mrtLoadedOnce = false;
 let mrtTimer = null;
+let searchDebounceTimer = null;
 let onOpenRouteCb = null;
 let onOpenFoodCb = null;
 
@@ -91,7 +94,10 @@ export function initMrtModule({ onOpenRoute, onOpenFood }) {
     });
   });
 
-  searchInput.addEventListener("input", () => loadStationList());
+  searchInput.addEventListener("input", () => {
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = setTimeout(() => loadStationList(), 180);
+  });
 
   document.getElementById("mrt-back-btn").addEventListener("click", showStationListPane);
 
@@ -110,8 +116,31 @@ export function initMrtModule({ onOpenRoute, onOpenFood }) {
       document.getElementById("rail-od-search")?.click();
     });
   });
+}
 
-  loadStationList();
+export function ensureMrtLoaded() {
+  if (!mrtLoadedOnce) {
+    return loadStationList();
+  }
+  return Promise.resolve();
+}
+
+export function resumeMrtAutoRefresh() {
+  if (activeStationUid) {
+    loadAndRenderStationDetail(true);
+    stopMrtAutoRefresh();
+    mrtTimer = setInterval(() => {
+      if (
+        !document.hidden &&
+        activeStationUid &&
+        document.getElementById("view-mrt")?.classList.contains("active")
+      ) {
+        loadAndRenderStationDetail(true);
+      }
+    }, 20000);
+  } else {
+    ensureMrtLoaded();
+  }
 }
 
 export function stopMrtAutoRefresh() {
@@ -131,6 +160,7 @@ function showStationListPane() {
 }
 
 export async function loadStationList() {
+  mrtLoadedOnce = true;
   const listEl = document.getElementById("mrt-station-list");
   const q = document.getElementById("mrt-search-input").value.trim();
   if (isRailSystem(activeSystem)) {
@@ -157,7 +187,7 @@ export async function loadStationList() {
         const codesHtml = (st.codes || [])
           .map(
             (c) =>
-              `<span class="mrt-code-badge" style="background:${escapeHtml(c.color)};color:${c.line === "Y" ? "#16242b" : "#fff"};">${escapeHtml(c.code)}</span>`
+              `<span class="mrt-code-badge" style="background:${safeHexColor(c.color)};color:${c.line === "Y" ? "#16242b" : "#fff"};">${escapeHtml(c.code)}</span>`
           )
           .join("");
         return `
@@ -238,7 +268,7 @@ async function loadAndRenderStationDetail(silent) {
     const codesHtml = (st.codes || [])
       .map(
         (c) =>
-          `<span class="mrt-code-badge" style="background:${escapeHtml(c.color)};color:${c.line === "Y" ? "#16242b" : "#fff"};">${escapeHtml(c.code)}</span>`
+          `<span class="mrt-code-badge" style="background:${safeHexColor(c.color)};color:${c.line === "Y" ? "#16242b" : "#fff"};">${escapeHtml(c.code)}</span>`
       )
       .join("");
 
@@ -272,7 +302,7 @@ async function loadAndRenderStationDetail(silent) {
                     : "";
                 return `
               <div class="mrt-dir-row">
-                <span class="mrt-code-badge" style="background:${escapeHtml(g.line_color)};color:${g.line_id === "Y" ? "#16242b" : "#fff"};">${escapeHtml(g.line_id)}</span>
+                <span class="mrt-code-badge" style="background:${safeHexColor(g.line_color)};color:${g.line_id === "Y" ? "#16242b" : "#fff"};">${escapeHtml(g.line_id)}</span>
                 <div class="mrt-dir-main">
                   <div class="mrt-dir-label">${escapeHtml(d.label)}</div>
                   ${where ? `<div class="meta-line" style="margin:0;">${where}</div>` : ""}
@@ -304,7 +334,7 @@ async function loadAndRenderStationDetail(silent) {
           <div class="route-row" style="cursor:default;">
             <div style="display:flex;align-items:center;gap:10px;min-width:0;">
               ${etaPillHtml(a.eta)}
-              <span class="mrt-code-badge" style="background:${escapeHtml(a.line_color)};color:${a.line_id === "Y" ? "#16242b" : "#fff"};">${escapeHtml(a.line_id)}</span>
+              <span class="mrt-code-badge" style="background:${safeHexColor(a.line_color)};color:${a.line_id === "Y" ? "#16242b" : "#fff"};">${escapeHtml(a.line_id)}</span>
               <div style="min-width:0;">
                 <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(a.trip_headsign)}</div>
                 ${subLine}

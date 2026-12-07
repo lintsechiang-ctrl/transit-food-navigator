@@ -13,6 +13,7 @@ either lazily when the app asks for the list or from Cloud Scheduler.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import threading
 import time
@@ -24,6 +25,7 @@ import requests
 import backend.config as config
 from backend.config import cache_store
 from backend.geo import estimate_walk_minutes, haversine_m
+from backend.http_client import pooled_post
 from backend.places_budget import places_budget
 from backend.services.food_service import is_food_place
 
@@ -95,17 +97,17 @@ def _post_places(url: str, body: dict[str, Any]) -> list[dict[str, Any]]:
         "X-Goog-Api-Key": config.GOOGLE_PLACES_API_KEY,
         "X-Goog-FieldMask": FIELD_MASK,
     }
-    resp = requests.post(url, headers=headers, json=body, timeout=12)
+    resp = pooled_post(requests, url, headers=headers, json=body, timeout=12)
     resp.raise_for_status()
     places = (resp.json() or {}).get("places") or []
     return places if isinstance(places, list) else []
 
 
 def _fetch_area_places(area: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], set[str]]:
-    """Return ({place_id: place}, {place_ids found by the 新開幕 text search})."""
+    """Return ({place_id: place}, {place_ids found by the 新開幕 text search}) using parallel calls."""
     found: dict[str, dict[str, Any]] = {}
-    for plat, plon in _grid_points(area["lat"], area["lon"]):
-        body = {
+    nearby_bodies = [
+        {
             "includedPrimaryTypes": FOOD_TYPES,
             "maxResultCount": 20,
             "rankPreference": "DISTANCE",
@@ -114,12 +116,9 @@ def _fetch_area_places(area: dict[str, Any]) -> tuple[dict[str, dict[str, Any]],
                 "circle": {"center": {"latitude": plat, "longitude": plon}, "radius": GRID_POINT_RADIUS_M}
             },
         }
-        for p in _post_places(PLACES_NEARBY_URL, body):
-            if p.get("id"):
-                found[p["id"]] = p
-
-    text_hits: set[str] = set()
-    body = {
+        for plat, plon in _grid_points(area["lat"], area["lon"])
+    ]
+    text_body = {
         "textQuery": "新開幕 餐廳",
         "languageCode": "zh-TW",
         "maxResultCount": 20,
@@ -127,10 +126,18 @@ def _fetch_area_places(area: dict[str, Any]) -> tuple[dict[str, dict[str, Any]],
             "circle": {"center": {"latitude": area["lat"], "longitude": area["lon"]}, "radius": AREA_RADIUS_M}
         },
     }
-    for p in _post_places(PLACES_TEXT_URL, body):
-        if p.get("id"):
-            found.setdefault(p["id"], p)
-            text_hits.add(p["id"])
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        nearby_futs = [pool.submit(_post_places, PLACES_NEARBY_URL, b) for b in nearby_bodies]
+        text_fut = pool.submit(_post_places, PLACES_TEXT_URL, text_body)
+        for fut in nearby_futs:
+            for p in fut.result():
+                if p.get("id"):
+                    found[p["id"]] = p
+        text_hits: set[str] = set()
+        for p in text_fut.result():
+            if p.get("id"):
+                found.setdefault(p["id"], p)
+                text_hits.add(p["id"])
     return found, text_hits
 
 

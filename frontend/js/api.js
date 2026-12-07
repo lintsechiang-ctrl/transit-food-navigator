@@ -41,6 +41,7 @@ export const state = {
   routeLock: null, // { routeKey, routeName, goBack, headsign, targetStop, oppositeStop }
   mapLayer: localStorage.getItem("twtf_map_layer") || "nlsc",
   pin: localStorage.getItem("twtf_pin") || "",
+  pinPending: false,
   primaryApiUrl: loadSavedApiUrl("twtf_primary_api"),
   secondaryApiUrl: loadSavedApiUrl("twtf_secondary_api"),
   activeBackend: "same_origin", // "primary" | "secondary" | "fallback" | "same_origin"
@@ -106,8 +107,10 @@ export function showToast(msg, durationMs = 2600) {
 
 export function safeHttpUrl(url, fallback = "https://www.google.com/maps") {
   if (!url || typeof url !== "string") return fallback;
+  const trimmed = url.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return fallback;
   try {
-    const parsed = new URL(url.trim(), window.location.origin);
+    const parsed = new URL(trimmed);
     if (parsed.protocol === "https:" || parsed.protocol === "http:") {
       return parsed.href;
     }
@@ -115,6 +118,12 @@ export function safeHttpUrl(url, fallback = "https://www.google.com/maps") {
     // ignore invalid URL
   }
   return fallback;
+}
+
+export function safeHexColor(color, fallback = "#0f766e") {
+  if (typeof color !== "string") return fallback;
+  const trimmed = color.trim();
+  return /^#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?$/.test(trimmed) ? trimmed : fallback;
 }
 
 export function buildWalkNavUrl(lat, lon, label = "") {
@@ -261,6 +270,9 @@ async function fetchWithTimeout(url, options, timeoutMs) {
 }
 
 export async function apiFetch(path, options = {}) {
+  if (state.pinPending && !options.allowDuringPinPrompt && path !== "/api/health") {
+    throw new Error("請先輸入個人存取密碼");
+  }
   const headers = new Headers(options.headers || {});
   if (state.pin) {
     headers.set("X-App-Pin", state.pin);
@@ -388,14 +400,20 @@ export async function apiFetch(path, options = {}) {
 
   // 401 from the PIN gate opens the PIN box; an expired Google login (LOGIN_EXPIRED) does not
   if (resp.status === 401 && String(data.code || "PIN_REQUIRED").startsWith("PIN")) {
+    state.pinPending = true;
     window.dispatchEvent(
       new CustomEvent("twtf:pin-required", {
         detail: { message: data.error || "請輸入個人存取密碼", code: data.code || "PIN_REQUIRED" },
       })
     );
+  } else if (resp.ok && path !== "/api/health") {
+    state.pinPending = false;
   }
   if (!resp.ok || data.ok === false) {
-    throw new Error(data.error || `請求失敗 (${resp.status})`);
+    const err = new Error(data.error || `請求失敗 (${resp.status})`);
+    if (data.code) err.code = data.code;
+    err.status = resp.status;
+    throw err;
   }
   return data;
 }

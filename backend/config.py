@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import logging
 import os
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -61,14 +63,19 @@ GEMINI_USE_SEARCH: bool = _env_bool("GEMINI_USE_SEARCH", False)
 # free credit runs out they just refuse).
 EXA_API_KEY: str = os.getenv("EXA_API_KEY", "").strip()
 TAVILY_API_KEY: str = os.getenv("TAVILY_API_KEY", "").strip()
-APP_ACCESS_PIN: str = os.getenv("APP_ACCESS_PIN", "").strip()
-REQUIRE_PIN_FOR_PAID_API: bool = _env_bool("REQUIRE_PIN_FOR_PAID_API", False)
-TRUSTED_PROXY_HOPS: int = max(0, int(os.getenv("TRUSTED_PROXY_HOPS", "1")))
-PLACES_PRO_ONLY_NEARBY: bool = _env_bool("PLACES_PRO_ONLY_NEARBY", False)
-SKIP_WARMUP: bool = _env_bool("SKIP_WARMUP", False)
 USE_FIRESTORE: bool = _env_bool("USE_FIRESTORE", False)
 FIRESTORE_COLLECTION: str = os.getenv("FIRESTORE_COLLECTION", "tw_transit_cache").strip() or "tw_transit_cache"
 PORT: int = int(os.getenv("PORT", "8080"))
+
+# Which machine is this? Cloud Run sets K_SERVICE; the home PC doesn't.
+IS_CLOUD: bool = bool(os.getenv("K_SERVICE")) or USE_FIRESTORE
+HOST_ROLE: str = "cloud" if IS_CLOUD else "home"
+
+APP_ACCESS_PIN: str = os.getenv("APP_ACCESS_PIN", "").strip()
+REQUIRE_PIN_FOR_PAID_API: bool = _env_bool("REQUIRE_PIN_FOR_PAID_API", False)
+TRUSTED_PROXY_HOPS: int = max(0, int(os.getenv("TRUSTED_PROXY_HOPS", "1" if IS_CLOUD else "0")))
+PLACES_PRO_ONLY_NEARBY: bool = _env_bool("PLACES_PRO_ONLY_NEARBY", False)
+SKIP_WARMUP: bool = _env_bool("SKIP_WARMUP", False)
 
 # The Cloud Run backup's URL (home PC: peer for quota fallback, source of Google usage / billing).
 # Empty = no cloud backup. Set in .env so the project isn't tied to one owner's deployment.
@@ -98,7 +105,8 @@ CORS_ALLOWED_ORIGINS: frozenset[str] = frozenset(
     for o in (os.getenv("CORS_ALLOWED_ORIGINS", "").strip() or _DEFAULT_CORS_ORIGINS).split(",")
     if o.strip()
 )
-ALLOW_TAILSCALE_CORS: bool = _env_bool("ALLOW_TAILSCALE_CORS", True)
+ALLOW_TAILSCALE_CORS: bool = _env_bool("ALLOW_TAILSCALE_CORS", not IS_CLOUD)
+TAILSCALE_CORS_SUFFIX: str = os.getenv("TAILSCALE_CORS_SUFFIX", "").strip().lower()
 
 
 def _env_int(name: str, default: int) -> int:
@@ -106,11 +114,6 @@ def _env_int(name: str, default: int) -> int:
         return max(0, int(os.getenv(name, str(default)).strip()))
     except ValueError:
         return default
-
-
-# Which machine is this? Cloud Run sets K_SERVICE; the home PC doesn't.
-IS_CLOUD: bool = bool(os.getenv("K_SERVICE")) or USE_FIRESTORE
-HOST_ROLE: str = "cloud" if IS_CLOUD else "home"
 
 # Hard caps on Google Places / Gemini calls so the app never leaves the free tier.
 # Places API (New) bills every SKU separately and each SKU has its OWN monthly free cap
@@ -189,12 +192,17 @@ def gemini_mail_host_limits(role: str = "") -> tuple[int, int]:
     return int(GEMINI_MAIL_DAILY_LIMIT * share), int(GEMINI_MAIL_MONTHLY_LIMIT * share)
 
 
+MEM_CACHE_MAX_ITEMS = 2500
+NEGATIVE_CACHE_SECONDS = 60.0
+
+
 class CacheStore:
     """Thread-safe TTL key-value cache backed by Firestore (optional) or local JSON."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._mem: dict[str, tuple[float, Any]] = {}
+        self._mem: OrderedDict[str, tuple[float, Any]] = OrderedDict()
+        self._neg_until: dict[str, float] = {}
         self._firestore_client = None
         self._backend_name = "local"
         self._store_path = LOCAL_CACHE_DIR / "store.json"
@@ -234,8 +242,10 @@ class CacheStore:
                     for k, v in raw.items():
                         if isinstance(v, dict) and v.get("expires_at", 0) > now:
                             self._mem[k] = (float(v["expires_at"]), v.get("value"))
-        except Exception:
-            pass
+                    while len(self._mem) > MEM_CACHE_MAX_ITEMS:
+                        self._mem.popitem(last=False)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Failed loading local cache %s: %s", self._store_path, exc)
 
     def _flush_local_file(self) -> None:
         try:
@@ -252,8 +262,15 @@ class CacheStore:
                 encoding="utf-8",
             )
             os.replace(tmp_path, self._store_path)
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Failed flushing local cache %s: %s", self._store_path, exc)
+
+    def _mem_put_locked(self, key: str, exp: float, value: Any) -> None:
+        self._mem[key] = (exp, value)
+        if isinstance(self._mem, OrderedDict):
+            self._mem.move_to_end(key)
+            while len(self._mem) > MEM_CACHE_MAX_ITEMS:
+                self._mem.popitem(last=False)
 
     @staticmethod
     def _safe_doc_id(key: str) -> str:
@@ -261,20 +278,29 @@ class CacheStore:
 
     def get(self, key: str) -> Any | None:
         now = time.time()
+        neg_map = getattr(self, "_neg_until", None)
         with self._lock:
             hit = self._mem.get(key)
             if hit is not None:
                 exp, val = hit
                 if exp > now:
+                    if isinstance(self._mem, OrderedDict):
+                        self._mem.move_to_end(key)
                     return val
                 self._mem.pop(key, None)
+            if isinstance(neg_map, dict):
+                neg = neg_map.get(key)
+                if neg is not None:
+                    if neg > now:
+                        return None
+                    neg_map.pop(key, None)
 
         if self._firestore_client is not None:
             try:
                 doc = (
                     self._firestore_client.collection(FIRESTORE_COLLECTION)
                     .document(self._safe_doc_id(key))
-                    .get()
+                    .get(timeout=5.0)
                 )
                 if doc.exists:
                     data = doc.to_dict() or {}
@@ -282,16 +308,24 @@ class CacheStore:
                     if exp > now:
                         val = data.get("value")
                         with self._lock:
-                            self._mem[key] = (exp, val)
+                            self._mem_put_locked(key, exp, val)
                         return val
+                if isinstance(neg_map, dict):
+                    with self._lock:
+                        if len(neg_map) > MEM_CACHE_MAX_ITEMS:
+                            neg_map.clear()
+                        neg_map[key] = now + NEGATIVE_CACHE_SECONDS
             except Exception as exc:
                 self._note_firestore(False, exc)
         return None
 
     def set(self, key: str, value: Any, ttl_seconds: int) -> None:
         exp = time.time() + max(1, int(ttl_seconds))
+        neg_map = getattr(self, "_neg_until", None)
         with self._lock:
-            self._mem[key] = (exp, value)
+            if isinstance(neg_map, dict):
+                neg_map.pop(key, None)
+            self._mem_put_locked(key, exp, value)
             if self._backend_name == "local":
                 self._flush_local_file()
 
@@ -299,7 +333,15 @@ class CacheStore:
             try:
                 self._firestore_client.collection(FIRESTORE_COLLECTION).document(
                     self._safe_doc_id(key)
-                ).set({"expires_at": exp, "value": value, "updated_at": time.time()})
+                ).set(
+                    {
+                        "expires_at": exp,
+                        "expire_at": datetime.fromtimestamp(exp, timezone.utc),
+                        "value": value,
+                        "updated_at": time.time(),
+                    },
+                    timeout=5.0,
+                )
                 self._note_firestore(True)
             except Exception as exc:
                 self._note_firestore(False, exc)

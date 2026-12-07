@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import heapq
 import logging
 import re
@@ -324,6 +325,13 @@ class MrtGraph:
         return terms["high"] if _sort_line_code(to_code) > _sort_line_code(from_code) else terms["low"]
 
     def shortest_path(self, origin_uid: str, dest_uid: str) -> Optional[dict[str, Any]]:
+        cached = self._shortest_path_cached(origin_uid, dest_uid)
+        if cached is None:
+            return None
+        return {**cached, "segments": [dict(s) for s in cached["segments"]]}
+
+    @lru_cache(maxsize=4096)
+    def _shortest_path_cached(self, origin_uid: str, dest_uid: str) -> Optional[dict[str, Any]]:
         if origin_uid == dest_uid:
             return None
         origin_st = self.stations.get(origin_uid)
@@ -426,7 +434,33 @@ class PlannerService:
         self._graph = MrtGraph(mrt_service._by_system.get("TRTC", []))
         self._mrt_list = list(self._graph.stations.values())
         self._plan_lock = threading.Lock()
-        self._plan_cache: dict[tuple[float, float, float, float, str], tuple[float, dict[str, Any]]] = {}
+        self._plan_cache: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
+        self._hub_index_built_at: float = -1.0
+        self._pole_to_mrt_hubs: dict[str, list[str]] = {}
+
+    def _get_pole_to_mrt_hubs(self, idx: Any) -> dict[str, list[str]]:
+        """Precompute bus pole -> nearby MRT station UIDs (<=420m) whenever StaticBusIndex rebuilds."""
+        built_at = float(getattr(idx, "built_at", 0.0) or 0.0)
+        if built_at == self._hub_index_built_at and self._pole_to_mrt_hubs:
+            return self._pole_to_mrt_hubs
+        mapping: dict[str, list[str]] = {}
+        # Use idx.poles (dict pole_id -> pole) if available
+        poles_dict = getattr(idx, "physical_by_id", None) or {}
+        for pid, pole in poles_dict.items():
+            plat, plon = pole.get("lat"), pole.get("lon")
+            if plat is None or plon is None:
+                continue
+            hits: list[str] = []
+            for hub in self._mrt_list:
+                if abs(plat - hub["lat"]) > 0.0045 or abs(plon - hub["lon"]) > 0.0045:
+                    continue
+                if haversine_m(plat, plon, hub["lat"], hub["lon"]) <= 420.0:
+                    hits.append(hub["uid"])
+            if hits:
+                mapping[pid] = hits
+        self._pole_to_mrt_hubs = mapping
+        self._hub_index_built_at = built_at
+        return mapping
 
     def _nearest_mrt_stations(
         self, lat: float, lon: float, max_dist_m: float, limit: int = 3
@@ -439,24 +473,53 @@ class PlannerService:
         hits.sort(key=lambda x: x[0])
         return hits[:limit]
 
-    def _estimate_mrt_wait_min(self, origin_uid: str, first_line: str) -> tuple[int, str]:
+    def _estimate_mrt_wait_min(
+        self,
+        origin_uid: str,
+        first_line: str,
+        from_code: str = "",
+        to_code: str = "",
+    ) -> tuple[int, str]:
         if not tdx_service.is_configured:
             return 3, "約 3 分（預估班距）"
         try:
             st = self._graph.stations[origin_uid]
             codes = {c["code"] for c in st.get("codes", [])}
+            want_next = ""
+            if from_code and to_code:
+                path = mrt_service._shortest_line_path("TRTC", first_line, from_code, to_code)
+                if path and len(path) > 1:
+                    want_next = path[1]
+
             board = tdx_service.get_metro_liveboard("TRTC")
-            secs = [
-                int(float(row["EstimateTime"]))
-                for row in board
-                if (str(row.get("StationID") or "") in codes or (row.get("StationName") or {}).get("Zh_tw") == st["name"])
-                and str(row.get("LineID") or "") == first_line
-                and row.get("EstimateTime") is not None
-            ]
-            if secs:
-                best_sec = max(0, min(secs))
-                mins = max(1, round(best_sec / 60))
-                return mins, ("進站中" if best_sec <= 30 else f"約 {mins} 分進站")
+            # TDX Metro LiveBoard EstimateTime is reported in whole minutes (not seconds)
+            mins_all: list[int] = []
+            mins_dir: list[int] = []
+            for row in board:
+                row_sid = str(row.get("StationID") or "").strip()
+                row_sname = (row.get("StationName") or {}).get("Zh_tw", "").strip()
+                if row_sid not in codes and row_sname != st["name"]:
+                    continue
+                if str(row.get("LineID") or "") != first_line:
+                    continue
+                raw_est = row.get("EstimateTime")
+                if raw_est is None:
+                    continue
+                est_min = max(0, int(round(float(raw_est))))
+                mins_all.append(est_min)
+                if want_next and from_code:
+                    dest_id = str(row.get("DestinationStationID") or row.get("DestinationStaionID") or "").strip()
+                    if not dest_id:
+                        dest_name = (row.get("DestinationStationName") or {}).get("Zh_tw", "").strip()
+                        dest_id = mrt_service._line_name_to_code.get(("TRTC", first_line, dest_name), "")
+                    if dest_id:
+                        rpath = mrt_service._shortest_line_path("TRTC", first_line, from_code, dest_id)
+                        if rpath and len(rpath) > 1 and rpath[1] == want_next:
+                            mins_dir.append(est_min)
+            chosen = mins_dir or mins_all
+            if chosen:
+                best_min = min(chosen)
+                return max(1, best_min), ("進站中" if best_min <= 0 else f"約 {best_min} 分進站")
         except Exception:
             logger.debug("Live MRT wait estimation skipped")
         return 3, "約 3 分（預估班距）"
@@ -675,8 +738,13 @@ class PlannerService:
                     continue
                 walk1_min = estimate_walk_minutes(d1)
                 walk2_min = estimate_walk_minutes(d2) if d2 > 40 else 0
-                first_line = path["segments"][0]["line"]
-                wait_min, wait_text = self._estimate_mrt_wait_min(o_st["uid"], first_line)
+                first_seg = path["segments"][0]
+                wait_min, wait_text = self._estimate_mrt_wait_min(
+                    o_st["uid"],
+                    first_seg["line"],
+                    first_seg.get("from_code", ""),
+                    first_seg.get("to_code", ""),
+                )
                 total_min = walk1_min + MRT_GATE_MIN + wait_min + path["ride_min"] + MRT_GATE_MIN + walk2_min
                 total_walk_m = round(d1 + d2)
                 plan = {
@@ -751,6 +819,7 @@ class PlannerService:
         origin_poles = bus_service._query_grid_poles(idx, from_lat, from_lon, 550.0)
         if not origin_poles:
             return []
+        pole_to_hubs = self._get_pole_to_mrt_hubs(idx)
         best_ride_to_hub: dict[str, float] = {}
         for _, opole in origin_poles[:10]:
             for r in opole["routes"]:
@@ -758,15 +827,14 @@ class PlannerService:
                 r_cum = bus_service.get_cum_min(rk, gb, r_pos, r.get("cum_min", 0.0))
                 arr = idx.route_stops.get(rk, {}).get(gb, [])
                 for st in arr[r_pos + 1 :]:
+                    hub_uids = pole_to_hubs.get(st.get("pole_id") or "")
+                    if not hub_uids:
+                        continue
                     st_cum = bus_service.get_cum_min(rk, gb, st.get("pos", 0), st.get("cum_min", 0.0))
                     ride = max(2.0, st_cum - r_cum)
-                    for hub in self._mrt_list:
-                        uid = hub["uid"]
-                        if uid == d_st["uid"]:
-                            continue
-                        if haversine_m(st["lat"], st["lon"], hub["lat"], hub["lon"]) <= 420.0:
-                            if ride < best_ride_to_hub.get(uid, 1e9):
-                                best_ride_to_hub[uid] = ride
+                    for uid in hub_uids:
+                        if uid != d_st["uid"] and ride < best_ride_to_hub.get(uid, 1e9):
+                            best_ride_to_hub[uid] = ride
         scored: list[tuple[float, dict[str, Any]]] = []
         for uid, bus_min in best_ride_to_hub.items():
             hub = self._graph.stations.get(uid)
@@ -1010,8 +1078,12 @@ class PlannerService:
                 continue
             _, d1, o_st, mrt_path = best_orig_pair
             walk1_min = estimate_walk_minutes(d1)
+            first_seg = mrt_path["segments"][0]
             mrt_wait_min, mrt_wait_text = self._estimate_mrt_wait_min(
-                o_st["uid"], mrt_path["segments"][0]["line"]
+                o_st["uid"],
+                first_seg["line"],
+                first_seg.get("from_code", ""),
+                first_seg.get("to_code", ""),
             )
             base_after_mrt_min = walk1_min + MRT_GATE_MIN + mrt_wait_min + mrt_path["ride_min"] + MRT_GATE_MIN
 
@@ -1358,8 +1430,8 @@ class PlannerService:
 
         if prio != "bus_only":
             if straight_m <= 1300.0:
-                walk_m = round(straight_m * 1.2)
-                walk_min = estimate_walk_minutes(walk_m)
+                walk_min = estimate_walk_minutes(straight_m)
+                walk_m = round(straight_m * 1.25)
                 plans.append(
                     {
                         "id": "walk:direct",

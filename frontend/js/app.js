@@ -16,12 +16,12 @@ import {
   focusCoordinatesOnMap,
   initMapModule,
   invalidateMapSize,
-  loadNearbyStops,
+  locateUser,
   lockRouteDirectionOnMap,
   setMapTileLayer,
 } from "./map.js";
-import { initBusModule, openBusRoute, stopBusAutoRefresh } from "./bus.js";
-import { initMrtModule, loadStationList, openMrtStation, stopMrtAutoRefresh } from "./mrt.js";
+import { initBusModule, openBusRoute, resumeBusAutoRefresh, stopBusAutoRefresh } from "./bus.js";
+import { ensureMrtLoaded, initMrtModule, openMrtStation, resumeMrtAutoRefresh, stopMrtAutoRefresh } from "./mrt.js";
 import { initFoodModule, searchFood, setFoodAnchorAndSearch } from "./food.js";
 import { initNewShops, refreshNewShops } from "./new-shops.js";
 import { startLocationTracking } from "./location.js";
@@ -44,6 +44,10 @@ function switchTab(tabName, { fromBack = false } = {}) {
 
   if (tabName === "map") {
     invalidateMapSize();
+  } else if (tabName === "bus") {
+    resumeBusAutoRefresh();
+  } else if (tabName === "mrt") {
+    resumeMrtAutoRefresh();
   } else if (tabName === "food") {
     const resEl = document.getElementById("food-results");
     if (!resEl.innerHTML.trim()) {
@@ -166,7 +170,7 @@ function usageCardHtml(usage) {
             const pct = c.monthly_limit ? Math.min(100, Math.round((u.month / c.monthly_limit) * 100)) : 0;
             return `
           <div class="usage-row">
-            <div class="usage-head"><span>${METHOD_LABELS[m] || m}</span><span>今天 ${u.today}/${c.daily_limit}・本月 ${u.month}/${c.monthly_limit}</span></div>
+            <div class="usage-head"><span>${escapeHtml(METHOD_LABELS[m] || m)}</span><span>今天 ${u.today}/${c.daily_limit}・本月 ${u.month}/${c.monthly_limit}</span></div>
             <div class="usage-bar ${pct >= 80 ? "is-high" : ""}"><span style="width:${pct}%"></span></div>
           </div>`;
           })
@@ -422,8 +426,9 @@ async function renderSettings() {
     <div class="card">
       <div style="font-weight:700;margin-bottom:6px;">🔐 個人存取密碼（若後端有設定 APP_ACCESS_PIN）</div>
       <div class="search-box">
-        <input id="settings-pin-input" type="password" value="${escapeHtml(state.pin)}" placeholder="留空表示不啟用 PIN" />
+        <input id="settings-pin-input" type="password" value="" autocomplete="off" placeholder="${state.pin ? "已設定存取密碼（輸入新值可覆蓋）" : "留空表示不啟用 PIN"}" />
         <button id="btn-save-pin" class="btn btn-primary btn-sm" type="button">儲存</button>
+        ${state.pin ? `<button id="btn-clear-pin" class="btn btn-soft btn-sm" type="button">清除</button>` : ""}
       </div>
     </div>
     </details>
@@ -446,9 +451,23 @@ async function renderSettings() {
     renderSettings();
   });
   body.querySelector("#btn-save-pin").addEventListener("click", () => {
-    state.pin = body.querySelector("#settings-pin-input").value.trim();
+    const val = body.querySelector("#settings-pin-input").value.trim();
+    if (!val && state.pin) {
+      showToast("請輸入新密碼，或按「清除」移除密碼");
+      return;
+    }
+    state.pin = val;
+    state.pinPending = false;
     localStorage.setItem("twtf_pin", state.pin);
     showToast("已儲存存取密碼");
+    renderSettings();
+  });
+  body.querySelector("#btn-clear-pin")?.addEventListener("click", () => {
+    state.pin = "";
+    state.pinPending = false;
+    localStorage.removeItem("twtf_pin");
+    showToast("已清除本機儲存的存取密碼");
+    renderSettings();
   });
   body.querySelector("#btn-save-primary-api").addEventListener("click", async () => {
     const raw1 = body.querySelector("#settings-primary-api").value;
@@ -583,10 +602,33 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   initFoodModule();
-  initNewShops();
-  initAlertsModule();
-  refreshHealth();
-  initSync();
+  initNewShops({ skipInitialFetch: true });
+  initAlertsModule({ skipInitialFetch: true });
+
+  let syncInitialized = false;
+  const bootstrapAuthenticated = () => {
+    locateUser(false);
+    refreshNewShops();
+    refreshAlerts(true);
+    if (!syncInitialized) {
+      syncInitialized = true;
+      initSync();
+    }
+  };
+
+  (async () => {
+    await refreshHealth();
+    if (state.features?.pin_protected) {
+      try {
+        await apiFetch("/api/mrt/stations?system=TRTC", { allowDuringPinPrompt: true });
+        bootstrapAuthenticated();
+      } catch {
+        // Single preflight failed with 401 PIN_*: PIN modal opens without triggering 5x lockout.
+      }
+    } else {
+      bootstrapAuthenticated();
+    }
+  })();
   window.addEventListener("twtf:synced", () => {
     if (document.getElementById("view-settings")?.classList.contains("active")) renderSettings();
   });
@@ -621,7 +663,8 @@ document.addEventListener("DOMContentLoaded", () => {
     stopBusAutoRefresh();
     stopMrtAutoRefresh();
     if (!pinModal.classList.contains("open")) {
-      pinInput.value = state.pin || "";
+      pinInput.value = "";
+      pinInput.placeholder = state.pin ? "本機密碼已過期或錯誤，請重新輸入" : "輸入後端設定的 APP_ACCESS_PIN";
       pinErr.textContent = e.detail?.code === "PIN_INVALID" ? (e.detail.message || "密碼錯誤") : "";
       pinModal.classList.add("open");
       setTimeout(() => pinInput.focus(), 120);
@@ -638,15 +681,14 @@ document.addEventListener("DOMContentLoaded", () => {
     pinErr.textContent = "驗證中...";
     state.pin = candidate;
     try {
-      await apiFetch("/api/mrt/stations?system=TRTC");
+      await apiFetch("/api/mrt/stations?system=TRTC", { allowDuringPinPrompt: true });
+      state.pinPending = false;
       localStorage.setItem("twtf_pin", candidate);
       pinErr.textContent = "";
       pinModal.classList.remove("open");
       showToast("解鎖成功！");
-      loadNearbyStops(state.userLat, state.userLon);
-      loadStationList();
-      refreshNewShops(); // its first call on page load got 401 before the PIN was entered
-      refreshAlerts(true);
+      bootstrapAuthenticated();
+      if (document.getElementById("view-mrt")?.classList.contains("active")) ensureMrtLoaded();
       if (document.getElementById("view-food")?.classList.contains("active")) searchFood();
     } catch (err) {
       pinErr.textContent = err.message || "PIN 驗證失敗";

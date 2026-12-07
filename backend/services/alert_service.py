@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import logging
 import os
+import socket
 import struct
 import threading
 import time
@@ -51,6 +53,46 @@ def _b64url_encode(raw: bytes) -> str:
 def _b64url_decode(s: str) -> bytes:
     pad = "=" * ((4 - len(s) % 4) % 4)
     return base64.urlsafe_b64decode((s + pad).encode("ascii"))
+
+
+_ALLOWED_PUSH_SUFFIXES = (
+    "fcm.googleapis.com",
+    ".googleapis.com",
+    "updates.push.services.mozilla.com",
+    ".push.apple.com",
+    "push.apple.com",
+    ".notify.windows.com",
+    "notify.windows.com",
+)
+
+
+def _is_safe_push_endpoint(endpoint: str) -> bool:
+    """Restrict Web Push delivery to standard HTTPS push services and block SSRF/private IPs."""
+    try:
+        parsed = urlparse(endpoint)
+    except Exception:
+        return False
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        return False
+    host = parsed.hostname.lower().rstrip(".")
+    # Reject raw IP addresses
+    try:
+        ipaddress.ip_address(host)
+        return False
+    except ValueError:
+        pass
+    if not any(host == s.lstrip(".") or (s.startswith(".") and host.endswith(s)) for s in _ALLOWED_PUSH_SUFFIXES):
+        return False
+    try:
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        for info in infos:
+            addr = info[4][0].split("%")[0]
+            ip = ipaddress.ip_address(addr)
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                return False
+    except OSError:
+        return False
+    return True
 
 
 class WebPushSender:
@@ -162,7 +204,7 @@ class WebPushSender:
         keys = subscription.get("keys") or {}
         p256dh = str(keys.get("p256dh") or "").strip()
         auth = str(keys.get("auth") or "").strip()
-        if not (endpoint.startswith("https://") and p256dh and auth):
+        if not (endpoint.startswith("https://") and p256dh and auth) or not _is_safe_push_endpoint(endpoint):
             return False
         pub = self.ensure_keys()
         if not pub:
@@ -189,6 +231,7 @@ class AlertService:
 
     def __init__(self, *, load_persisted: Optional[bool] = None) -> None:
         self._lock = threading.Lock()
+        self._eval_lock = threading.Lock()
         self._alerts: dict[str, dict[str, Any]] = {}
         self._last_eval_at: float = 0.0
         self._worker_started = False
@@ -478,11 +521,12 @@ class AlertService:
         return self._public_alert(alert)
 
     def cancel_alert(self, alert_id: str, client_id: str = "") -> bool:
+        cid = (client_id or "").strip()[:64]
+        if not cid:
+            return False
         with self._lock:
             a = self._alerts.get(alert_id)
-            if not a:
-                return False
-            if client_id and a["client_id"] != client_id:
+            if not a or a["client_id"] != cid:
                 return False
             self._alerts.pop(alert_id, None)
             self._save_persisted_locked()
@@ -504,19 +548,43 @@ class AlertService:
         return items
 
     def evaluate_all(self) -> None:
-        now = time.time()
-        self._last_eval_at = now
-        with self._lock:
-            self._prune_locked(now)
-            active = [a for a in self._alerts.values() if not a["completed"] and a["expires_at"] > now]
-        for a in active:
-            try:
-                self._eval_one(a)
-            except Exception:
-                logger.warning("Failed evaluating alert %s", a.get("id"), exc_info=True)
-        if active:
+        if not self._eval_lock.acquire(blocking=False):
+            return
+        try:
+            now = time.time()
+            self._last_eval_at = now
             with self._lock:
-                self._save_persisted_locked()
+                self._prune_locked(now)
+                active = [a for a in self._alerts.values() if not a["completed"] and a["expires_at"] > now]
+            changed = False
+            for a in active:
+                snap = (
+                    a.get("completed"),
+                    a.get("pre_notified"),
+                    a.get("arrived_notified"),
+                    a.get("stops_remaining"),
+                    a.get("status_text"),
+                    len(a.get("events") or []),
+                )
+                try:
+                    self._eval_one(a)
+                except Exception:
+                    logger.warning("Failed evaluating alert %s", a.get("id"), exc_info=True)
+                after = (
+                    a.get("completed"),
+                    a.get("pre_notified"),
+                    a.get("arrived_notified"),
+                    a.get("stops_remaining"),
+                    a.get("status_text"),
+                    len(a.get("events") or []),
+                )
+                if after != snap:
+                    changed = True
+            if active and changed:
+                with self._lock:
+                    self._save_persisted_locked()
+        finally:
+            self._eval_lock.release()
 
     def _emit_event(self, alert: dict[str, Any], title: str, body: str, tag: str, urgent: bool = False) -> None:
         evt = {
@@ -577,13 +645,27 @@ class AlertService:
             )
 
             # Two-stage alighting alerts:
-            # 1) Pre-alert: <= lead_stops (or <= 800m); when 1 stop left, escalate wording to urgent.
-            # 2) Arrival alert: <= 0 stops or <= 360m -> final urgent alarm & mark completed.
-            is_arriving = (stops_rem is not None and stops_rem <= 0) or (dist_m is not None and dist_m <= 360)
+            # 1) Pre-alert: <= lead_stops (or <= 800m on the same direction); when 1 stop left, escalate wording to urgent.
+            # 2) Arrival alert: <= 0 stops or <= 360m (ONLY when bus is already on dest_go_back with reasonable stops_rem) -> final urgent alarm & mark completed.
+            same_dir = tr.get("current_go_back") == alert["dest_go_back"]
+            is_arriving = (
+                (stops_rem is not None and stops_rem <= 0 and same_dir)
+                or (
+                    dist_m is not None
+                    and dist_m <= 360
+                    and same_dir
+                    and (stops_rem is None or stops_rem <= 2)
+                )
+            )
             pre_stops = max(1, int(alert.get("lead_stops") or 2))
             is_pre = (
                 (stops_rem is not None and 0 < stops_rem <= pre_stops)
-                or (dist_m is not None and dist_m <= 800)
+                or (
+                    dist_m is not None
+                    and dist_m <= 800
+                    and same_dir
+                    and (stops_rem is None or stops_rem <= pre_stops + 1)
+                )
             )
 
             if is_arriving and not alert["arrived_notified"]:

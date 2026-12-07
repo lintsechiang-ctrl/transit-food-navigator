@@ -302,11 +302,11 @@ function fireClientEvent(evt, alertId = "") {
 
 /** Real-time phone GPS assist for alighting alerts (zero server/feed latency). */
 function checkGpsAlightProximity() {
-  if (state.gpsStatus !== "ok" || state.lat == null || state.lon == null) return;
+  if (state.gpsStatus !== "ok" || state.userLat == null || state.userLon == null) return;
   for (const a of currentAlerts) {
     if (a.kind !== "alight" || a.completed) continue;
     if (a.dest_lat == null || a.dest_lon == null) continue;
-    const d = Math.round(haversineMeters(state.lat, state.lon, a.dest_lat, a.dest_lon));
+    const d = Math.round(haversineMeters(state.userLat, state.userLon, a.dest_lat, a.dest_lon));
     if (d <= 360 && !gpsArrFired.has(a.id)) {
       gpsArrFired.add(a.id);
       gpsPreFired.add(a.id);
@@ -421,7 +421,9 @@ export async function refreshAlerts(isInitial = false) {
     const hasRunning = list.some((a) => !a.completed);
     syncWakeLock(hasRunning);
     if (hasRunning && !pollTimer) {
-      pollTimer = setInterval(() => refreshAlerts(false), 6000);
+      pollTimer = setInterval(() => {
+        if (!document.hidden) refreshAlerts(false);
+      }, 6000);
     } else if (!hasRunning && pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
@@ -812,7 +814,7 @@ export function openStopBoardingModal({ routeKey, routeName, goBack = "0", stopK
   });
 }
 
-export function initAlertsModule() {
+export function initAlertsModule({ skipInitialFetch = false } = {}) {
   const modal = document.getElementById("alert-modal");
   document.getElementById("alert-modal-close")?.addEventListener("click", () => {
     modal.classList.remove("open");
@@ -831,5 +833,5 @@ export function initAlertsModule() {
     }
   });
 
-  refreshAlerts(true);
+  if (!skipInitialFetch) refreshAlerts(true);
 }

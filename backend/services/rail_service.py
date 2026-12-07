@@ -410,15 +410,24 @@ class RailService:
             mid_name = mid_st["name"] if mid_st else mid
             l2_list = sorted(leg2_by_mid[mid], key=lambda x: x[3])
             for tr1, dep1, arr_mid, dep1_m, arr_mid_m in leg1_by_mid[mid]:
-                # Find earliest feasible leg2 at this transfer station (5–75 min transfer buffer)
+                # Evaluate ALL feasible leg2 trains at this transfer station (5–75 min buffer, incl. midnight wrap)
+                # and pick the one that reaches dest earliest (e.g. an express train after a local).
                 chosen = None
+                best_arr_key = None
                 for tr2, dep_mid, arr2, dep_mid_m, arr2_m in l2_list:
                     if tr2["no"] == tr1["no"]:
                         continue
                     wait = dep_mid_m - arr_mid_m
+                    if wait < 0 and arr_mid_m >= 1200:
+                        wait += 1440
                     if 5 <= wait <= 75:
-                        chosen = (tr2, dep_mid, arr2, dep_mid_m, arr2_m, wait)
-                        break
+                        d2_cand = arr2_m - dep_mid_m
+                        if d2_cand < 0:
+                            d2_cand += 1440
+                        arr_key = wait + d2_cand
+                        if best_arr_key is None or arr_key < best_arr_key:
+                            best_arr_key = arr_key
+                            chosen = (tr2, dep_mid, arr2, dep_mid_m, arr2_m, wait)
                 if not chosen:
                     continue
                 tr2, dep_mid, arr2, dep_mid_m, arr2_m, wait = chosen

@@ -62,6 +62,7 @@ def sku_key(description: str) -> str:
 
 def build_query(project: str, dataset: str, month_start: datetime) -> str:
     start = month_start.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    part_start = (month_start - timedelta(days=2)).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     return f"""
 SELECT
   sku.description AS sku,
@@ -72,7 +73,8 @@ SELECT
   ANY_VALUE(currency) AS currency,
   MAX(export_time) AS exported
 FROM `{project}.{dataset}.gcp_billing_export_v1_*`
-WHERE LOWER(service.description) LIKE '%places%'
+WHERE _PARTITIONTIME >= TIMESTAMP('{part_start}')
+  AND LOWER(service.description) LIKE '%places%'
   AND usage_start_time >= TIMESTAMP('{start}')
 GROUP BY sku, day
 ORDER BY day
@@ -133,6 +135,7 @@ def _fetch_from_bigquery() -> dict[str, Any]:
         json={
             "query": build_query(project, config.BILLING_EXPORT_DATASET, month_start),
             "useLegacySql": False,
+            "maximumBytesBilled": "104857600",
             "timeoutMs": 20000,
         },
         timeout=30,
@@ -160,7 +163,8 @@ def _fetch_from_cloud() -> dict[str, Any]:
     base = os.getenv("PLACES_USAGE_SOURCE_URL", config.CLOUD_RUN_URL).rstrip("/")
     if not base:
         raise RuntimeError("沒有設定雲端網址（CLOUD_RUN_URL）")
-    resp = requests.get(f"{base}/api/health", timeout=8)
+    hdr = {"X-App-Pin": config.APP_ACCESS_PIN} if config.APP_ACCESS_PIN else {}
+    resp = requests.get(f"{base}/api/health", headers=hdr, timeout=8)
     resp.raise_for_status()
     billing = ((resp.json() or {}).get("usage") or {}).get("billing")
     if not isinstance(billing, dict):

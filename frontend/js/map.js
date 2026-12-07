@@ -152,6 +152,14 @@ export function initMapModule({ onOpenRoute, onOpenFood, onSwitchTab }) {
   onOpenFoodCb = onOpenFood;
   sheetEl = document.getElementById("map-sheet");
 
+  if (!window.L) {
+    const mapBox = document.getElementById("leaflet-map");
+    if (mapBox) {
+      mapBox.innerHTML =
+        '<div class="empty-state" style="height:100%;display:flex;align-items:center;justify-content:center;padding:16px;">地圖元件載入失敗，仍可使用下方附近站牌與店家清單</div>';
+    }
+    return;
+  }
   map = L.map("leaflet-map", {
     zoomControl: false,
     attributionControl: true,
@@ -292,7 +300,7 @@ export function initMapModule({ onOpenRoute, onOpenFood, onSwitchTab }) {
           (p, idx) => `
         <div class="suggest-item" style="flex-direction:column;align-items:stretch;gap:6px;">
           <div>
-            <div style="font-weight:700;">${p.icon || "📍"} ${escapeHtml(p.name)}</div>
+            <div style="font-weight:700;">${escapeHtml(p.icon || "📍")} ${escapeHtml(p.name)}</div>
             ${p.address ? `<div class="meta-line" style="margin:0;">${escapeHtml(p.address)}</div>` : ""}
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
@@ -378,21 +386,21 @@ export function initMapModule({ onOpenRoute, onOpenFood, onSwitchTab }) {
     }
   });
 
-  // Continuous tracking: follow the user's dot; refresh nearby stops after real movement,
+  // Continuous tracking: follow the user's dot; refresh nearby stops after real movement or manual pick,
   // but never re-centre the map under the user's finger after the first fix.
   window.addEventListener("twtf:location", (e) => {
-    const { first, error } = e.detail || {};
-    if (error || !state.hasRealGps) return;
+    const { first, manual, error } = e.detail || {};
+    if (error || (!state.hasRealGps && !manual)) return;
     if (userMarker) userMarker.setLatLng([state.userLat, state.userLon]);
     if (accuracyCircle) {
       accuracyCircle.setLatLng([state.userLat, state.userLon]);
-      accuracyCircle.setRadius(Math.min(state.gpsAccuracy || 0, 300));
+      accuracyCircle.setRadius(manual ? 0 : Math.min(state.gpsAccuracy || 0, 300));
     }
     updateLockGuidance();
-    if (first) {
+    if (first || manual) {
       if (map) map.setView([state.userLat, state.userLon], 17);
-      // Stops shown so far were around the default location: reload around the real one
-      if (!lastNearbyFromGps) loadNearbyStops(state.userLat, state.userLon);
+      // Stops shown so far were around the default location: reload around the real or manually picked one
+      if (!lastNearbyFromGps || manual) loadNearbyStops(state.userLat, state.userLon);
     } else if (
       nearbyFollowsUser &&
       lastNearbyCenter &&
@@ -402,8 +410,6 @@ export function initMapModule({ onOpenRoute, onOpenFood, onSwitchTab }) {
       loadNearbyStops(state.userLat, state.userLon);
     }
   });
-
-  locateUser(false);
 }
 
 const NEARBY_RELOAD_MOVE_M = 150;

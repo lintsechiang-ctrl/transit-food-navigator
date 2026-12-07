@@ -19,6 +19,7 @@ import requests
 import backend.config as config
 from backend.config import GEMINI_API_KEY, GEMINI_MODEL, GOOGLE_PLACES_API_KEY, cache_store
 from backend.geo import estimate_walk_minutes, haversine_m
+from backend.http_client import pooled_get, pooled_post
 from backend.places_budget import PlacesBudgetExceeded, gemini_budget, places_budget, places_sku_for
 from backend.security import is_valid_place_id
 from backend.services import search_service
@@ -503,17 +504,25 @@ def _fetch_overpass_elements(query: str) -> list[dict[str, Any]]:
     ordered = sorted(OVERPASS_URLS, key=lambda u: _overpass_down_until.get(u, 0.0) > now)
     last_error = "no endpoint tried"
     for url in ordered:
-        if time.monotonic() - started > OVERPASS_TOTAL_BUDGET_SECONDS:
+        elapsed = time.monotonic() - started
+        remaining = OVERPASS_TOTAL_BUDGET_SECONDS - elapsed
+        if remaining <= 0.2:
             break
+        raw_to = OVERPASS_SLOW_TIMEOUTS.get(url, OVERPASS_TIMEOUT)
+        if isinstance(raw_to, tuple):
+            req_timeout: Any = (float(raw_to[0]), min(float(raw_to[1]), max(1.5, remaining)))
+        else:
+            req_timeout = min(float(raw_to), max(1.5, remaining))
         try:
-            resp = requests.get(
+            resp = pooled_get(
+                requests,
                 url,
                 params={"data": query},
                 headers={
                     "User-Agent": "tw-transit-food-pwa/1.0 (personal-taiwan-transit-tool)",
                     "Accept": "application/json",
                 },
-                timeout=OVERPASS_SLOW_TIMEOUTS.get(url, OVERPASS_TIMEOUT),
+                timeout=req_timeout,
             )
             resp.raise_for_status()
             payload = resp.json()
@@ -658,6 +667,14 @@ class FoodService:
         self._dish_store = PlaceNoteStore(DISH_NOTES_CACHE_KEY, SEVEN_DAYS_SECONDS, DISH_NOTES_MAX)
         self._closed_store = PlaceNoteStore(CLOSED_PLACES_CACHE_KEY, CLOSED_PLACES_TTL_SECONDS, CLOSED_PLACES_MAX)
         self._review_store = PlaceNoteStore(REVIEW_HISTORY_KEY, REVIEW_HISTORY_TTL_SECONDS, REVIEW_HISTORY_MAX)
+        self._sf_guard = threading.Lock()
+        self._sf_locks: dict[str, threading.Lock] = {}
+
+    def _inflight_lock(self, key: str) -> threading.Lock:
+        with self._sf_guard:
+            if len(self._sf_locks) > 512:
+                self._sf_locks.clear()
+            return self._sf_locks.setdefault(key, threading.Lock())
 
     # ---- Review-count history ("recently popular") ----
     def _record_review_counts(self, places_raw: list[dict[str, Any]], now: Optional[float] = None) -> None:
@@ -669,7 +686,7 @@ class FoodService:
         if not counts:
             return
         now = time.time() if now is None else now
-        today = int(now // 86400)
+        today = int((now + 8 * 3600) // 86400)
         store = self._review_store
         try:
             with store._lock:
@@ -1058,99 +1075,103 @@ class FoodService:
             if keyword or len(local["places"]) >= REUSE_MIN_PLACES:
                 return {**local, "cached": True}
 
-        sku = places_sku_for("text" if keyword else "nearby", tier)
-        places_budget.require(1, sku=sku)  # cache miss: reserve at least one Places call
-        if keyword:
-            body: dict[str, Any] = {
-                "textQuery": keyword,
-                "languageCode": "zh-TW",
-                "maxResultCount": 20,
-                "locationBias": {
-                    "circle": {
-                        "center": {"latitude": lat, "longitude": lon},
-                        "radius": radius_m,
-                    }
-                },
-            }
-            resp = requests.post(PLACES_TEXT_URL, headers=headers, json=body, timeout=12)
-            resp.raise_for_status()
-            places_raw = resp.json().get("places", [])
-        else:
-            included = CATEGORY_TYPES.get(category, CATEGORY_TYPES["all"])
-            circle = {
-                "center": {"latitude": lat, "longitude": lon},
-                "radius": radius_m,
-            }
-            pop_body = {
-                "includedTypes": included,
-                "maxResultCount": 20,
-                "rankPreference": "POPULARITY",
-                "languageCode": "zh-TW",
-                "locationRestriction": {"circle": circle},
-            }
-            # Dual-track search: combine top 20 popular places + 20 closest alley places
-            # centered at the user's actual coordinates so dense malls don't crowd out nearby alleys.
-            run_dist = places_budget.try_consume(1, sku=sku)
-            if run_dist:
-                dist_circle = {
-                    "center": {"latitude": user_lat, "longitude": user_lon},
-                    "radius": float(max(150.0, min(wanted_r, 2000.0))),
+        with self._inflight_lock(cache_key):
+            cached = cache_store.get(cache_key)
+            if isinstance(cached, dict):
+                return {**self._localize(cached, user_lat, user_lon, keep_r), "cached": True}
+            sku = places_sku_for("text" if keyword else "nearby", tier)
+            places_budget.require(1, sku=sku)  # cache miss: reserve at least one Places call
+            if keyword:
+                body: dict[str, Any] = {
+                    "textQuery": keyword,
+                    "languageCode": "zh-TW",
+                    "maxResultCount": 20,
+                    "locationBias": {
+                        "circle": {
+                            "center": {"latitude": lat, "longitude": lon},
+                            "radius": radius_m,
+                        }
+                    },
                 }
-                dist_body = {
-                    **pop_body,
-                    "rankPreference": "DISTANCE",
-                    "locationRestriction": {"circle": dist_circle},
-                }
-
-                def _fetch_track(payload: dict[str, Any]) -> list[dict[str, Any]]:
-                    r = requests.post(PLACES_NEARBY_URL, headers=headers, json=payload, timeout=12)
-                    r.raise_for_status()
-                    return r.json().get("places", [])
-
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    fut_pop = pool.submit(_fetch_track, pop_body)
-                    fut_dist = pool.submit(_fetch_track, dist_body)
-                    pop_err: Optional[Exception] = None
-                    try:
-                        pop_list = fut_pop.result()
-                    except Exception as exc:
-                        pop_err = exc
-                        pop_list = []
-                    try:
-                        dist_list = fut_dist.result()
-                    except Exception:
-                        if pop_err is not None:
-                            raise pop_err
-                        logger.warning("Distance-track Places search failed; keeping popularity results")
-                        dist_list = []
-
-                seen_ids: set[str] = set()
-                places_raw = []
-                for p in pop_list + dist_list:
-                    pid = p.get("id")
-                    if pid:
-                        if pid in seen_ids:
-                            continue
-                        seen_ids.add(pid)
-                    places_raw.append(p)
-            else:
-                resp = requests.post(PLACES_NEARBY_URL, headers=headers, json=pop_body, timeout=12)
+                resp = pooled_post(requests, PLACES_TEXT_URL, headers=headers, json=body, timeout=12)
                 resp.raise_for_status()
                 places_raw = resp.json().get("places", [])
-        self.note_business_status(places_raw)
-        self._record_review_counts(places_raw)
-        items = self._stamp_fetched(self._places_to_items(places_raw, lat, lon))
-        result = {
-            "mode": "google_places",
-            "needs_places_key": False,
-            "gemini_configured": bool(GEMINI_API_KEY),
-            "places": items,
-            "cached": False,
-        }
-        cache_store.set(cache_key, result, PLACES_NEARBY_CACHE_SECONDS)
-        radii = sorted({*(r for r in (known if isinstance(known, list) else []) if isinstance(r, (int, float))), int(radius_m)})
-        cache_store.set(radii_key, radii[-8:], PLACES_NEARBY_CACHE_SECONDS)
-        return self._localize(result, user_lat, user_lon, keep_r)
+            else:
+                included = CATEGORY_TYPES.get(category, CATEGORY_TYPES["all"])
+                circle = {
+                    "center": {"latitude": lat, "longitude": lon},
+                    "radius": radius_m,
+                }
+                pop_body = {
+                    "includedTypes": included,
+                    "maxResultCount": 20,
+                    "rankPreference": "POPULARITY",
+                    "languageCode": "zh-TW",
+                    "locationRestriction": {"circle": circle},
+                }
+                # Dual-track search: combine top 20 popular places + 20 closest alley places
+                # centered at the user's actual coordinates so dense malls don't crowd out nearby alleys.
+                run_dist = places_budget.try_consume(1, sku=sku)
+                if run_dist:
+                    dist_circle = {
+                        "center": {"latitude": user_lat, "longitude": user_lon},
+                        "radius": float(max(150.0, min(wanted_r, 2000.0))),
+                    }
+                    dist_body = {
+                        **pop_body,
+                        "rankPreference": "DISTANCE",
+                        "locationRestriction": {"circle": dist_circle},
+                    }
+
+                    def _fetch_track(payload: dict[str, Any]) -> list[dict[str, Any]]:
+                        r = pooled_post(requests, PLACES_NEARBY_URL, headers=headers, json=payload, timeout=12)
+                        r.raise_for_status()
+                        return r.json().get("places", [])
+
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        fut_pop = pool.submit(_fetch_track, pop_body)
+                        fut_dist = pool.submit(_fetch_track, dist_body)
+                        pop_err: Optional[Exception] = None
+                        try:
+                            pop_list = fut_pop.result()
+                        except Exception as exc:
+                            pop_err = exc
+                            pop_list = []
+                        try:
+                            dist_list = fut_dist.result()
+                        except Exception:
+                            if pop_err is not None:
+                                raise pop_err
+                            logger.warning("Distance-track Places search failed; keeping popularity results")
+                            dist_list = []
+
+                    seen_ids: set[str] = set()
+                    places_raw = []
+                    for p in pop_list + dist_list:
+                        pid = p.get("id")
+                        if pid:
+                            if pid in seen_ids:
+                                continue
+                            seen_ids.add(pid)
+                        places_raw.append(p)
+                else:
+                    resp = pooled_post(requests, PLACES_NEARBY_URL, headers=headers, json=pop_body, timeout=12)
+                    resp.raise_for_status()
+                    places_raw = resp.json().get("places", [])
+            self.note_business_status(places_raw)
+            self._record_review_counts(places_raw)
+            items = self._stamp_fetched(self._places_to_items(places_raw, lat, lon))
+            result = {
+                "mode": "google_places",
+                "needs_places_key": False,
+                "gemini_configured": bool(GEMINI_API_KEY),
+                "places": items,
+                "cached": False,
+            }
+            cache_store.set(cache_key, result, PLACES_NEARBY_CACHE_SECONDS)
+            radii = sorted({*(r for r in (known if isinstance(known, list) else []) if isinstance(r, (int, float))), int(radius_m)})
+            cache_store.set(radii_key, radii[-8:], PLACES_NEARBY_CACHE_SECONDS)
+            return self._localize(result, user_lat, user_lon, keep_r)
 
     def _expand_with_tiles(
         self, base: dict[str, Any], lat: float, lon: float, radius_m: float, category: str, mode: str
@@ -1174,28 +1195,41 @@ class FoodService:
             tile_r = max(150.0, radius_m * TILE_RADIUS_FRACTION)
             raw: list[dict[str, Any]] = []
             calls = 0
+            tile_bodies: list[tuple[int, dict[str, Any]]] = []
+            tile_sku = places_sku_for("nearby", tier)
             for i in range(TILE_COUNT):
-                if not places_budget.try_consume(1, sku=places_sku_for("nearby", tier)):
+                if not places_budget.try_consume(1, sku=tile_sku):
                     break
                 calls += 1
                 ang = math.radians(360.0 * i / TILE_COUNT)
                 clat = lat + (ring_m * math.cos(ang)) / 111_320.0
                 clon = lon + (ring_m * math.sin(ang)) / (111_320.0 * math.cos(math.radians(lat)))
-                body = {
-                    "includedTypes": included,
-                    "maxResultCount": 20,
-                    "rankPreference": TILE_RANK,
-                    "languageCode": "zh-TW",
-                    "locationRestriction": {
-                        "circle": {"center": {"latitude": clat, "longitude": clon}, "radius": tile_r}
+                tile_bodies.append((
+                    i,
+                    {
+                        "includedTypes": included,
+                        "maxResultCount": 20,
+                        "rankPreference": TILE_RANK,
+                        "languageCode": "zh-TW",
+                        "locationRestriction": {
+                            "circle": {"center": {"latitude": clat, "longitude": clon}, "radius": tile_r}
+                        },
                     },
-                }
-                try:
-                    r = requests.post(PLACES_NEARBY_URL, headers=headers, json=body, timeout=12)
-                    r.raise_for_status()
-                    raw.extend(r.json().get("places", []))
-                except Exception:
-                    logger.warning("Sub-area Places search %d failed", i, exc_info=True)
+                ))
+
+            def _fetch_tile(body: dict[str, Any]) -> list[dict[str, Any]]:
+                r = pooled_post(requests, PLACES_NEARBY_URL, headers=headers, json=body, timeout=12)
+                r.raise_for_status()
+                return r.json().get("places", [])
+
+            if tile_bodies:
+                with ThreadPoolExecutor(max_workers=len(tile_bodies)) as pool:
+                    futs = [(idx_tile, pool.submit(_fetch_tile, b)) for idx_tile, b in tile_bodies]
+                    for idx_tile, fut in futs:
+                        try:
+                            raw.extend(fut.result())
+                        except Exception:
+                            logger.warning("Sub-area Places search %d failed", idx_tile, exc_info=True)
             self.note_business_status(raw)
             self._record_review_counts(raw)
             extra = self._stamp_fetched([p for p in self._places_to_items(raw, lat, lon) if p["distance_m"] <= radius_m])
@@ -1379,7 +1413,7 @@ class FoodService:
             stale = cache_store.get(stale_key)
             if stale and stale.get("places"):
                 saved_at = stale.get("saved_at")
-                when = time.strftime("%m/%d %H:%M", time.localtime(saved_at)) if saved_at else "先前"
+                when = datetime.fromtimestamp(saved_at, TAIPEI_TZ).strftime("%m/%d %H:%M") if saved_at else "先前"
                 return {
                     **stale,
                     "osm_stale": True,
@@ -1412,147 +1446,181 @@ class FoodService:
         # v2: analyses now date each dish and list low-rating reasons; older cached ones lack that
         cache_key = f"{FOOD_ANALYSIS_CACHE_PREFIX}{raw_key}"
 
-        cached = cache_store.get(cache_key)
-        if isinstance(cached, dict):
-            if not force_refresh:
-                if place_id:
-                    # Analyses made before list summaries existed: backfill the summary once
-                    if place_id not in self._dish_store.load():
+        with self._inflight_lock(cache_key):
+            cached = cache_store.get(cache_key)
+            if isinstance(cached, dict):
+                if not force_refresh:
+                    if place_id and place_id not in self._dish_store.load():
                         self._record_dish_note(place_id, cached.get("ai_analysis"))
-                return {**cached, "cached": True, "dish_note": dish_note_from_analysis(cached.get("ai_analysis"))}
-            analyzed_at = int(cached.get("analyzed_at") or 0)
-            if time.time() - analyzed_at < FORCE_REFRESH_COOLDOWN_SECONDS:
-                return {**cached, "cached": True, "cooldown_active": True}
+                    return {**cached, "cached": True, "dish_note": dish_note_from_analysis(cached.get("ai_analysis"))}
+                analyzed_at = int(cached.get("analyzed_at") or 0)
+                if time.time() - analyzed_at < FORCE_REFRESH_COOLDOWN_SECONDS:
+                    return {**cached, "cached": True, "cooldown_active": True}
 
-        if defer_when_ai_blocked and GEMINI_API_KEY and gemini_budget.blocked_here():
-            # Fetching the Google details here would be wasted: the page is about to ask the
-            # other host (which fetches them again for its AI run). It comes back here with
-            # defer off only if the other host can't help.
-            return {
+            if defer_when_ai_blocked and GEMINI_API_KEY and gemini_budget.blocked_here():
+                return {
+                    "place_id": place_id,
+                    "name": name,
+                    "address": address,
+                    "deferred": True,
+                    "existence_signal": {"status": "warning", "label": "這台主機的 AI 額度已用完，請稍後再試", "final_verdict": "warning"},
+                    "recent_reviews": [],
+                    "sources": [],
+                    "ai_analysis": None,
+                    "place_details": None,
+                    "places_configured": bool(GOOGLE_PLACES_API_KEY),
+                    "gemini_configured": True,
+                }
+
+            place_details: Optional[dict[str, Any]] = None
+            reviews: list[dict[str, Any]] = []
+            existence_signal = {
+                "status": "warning",
+                "label": "尚未連接 Google Places API，僅供參考",
+                "business_status": None,
+                "days_since_latest_review": None,
+            }
+            places_error: Optional[str] = None
+            free_mode = not config.GEMINI_USE_SEARCH
+
+            # Run Google Place Details + food article web search in parallel when both are needed
+            want_details = bool(GOOGLE_PLACES_API_KEY and place_id)
+            can_presearch = bool(GEMINI_API_KEY and name and free_mode)
+            prefetched_articles: Optional[list[dict[str, str]]] = None
+            reserved_gemini = False
+            gemini_error: Optional[str] = None
+            if can_presearch and want_details:
+                try:
+                    gemini_budget.require(1)
+                    reserved_gemini = True
+                except PlacesBudgetExceeded as exc:
+                    gemini_error = f"{exc}，這次先不做食記與必點整理"
+                    can_presearch = False
+
+            if want_details and can_presearch and reserved_gemini:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    fut_det = pool.submit(self._fetch_place_details, place_id)  # type: ignore[arg-type]
+                    fut_art = pool.submit(search_service.search_food_articles, name, address)
+                    try:
+                        place_details, reviews, existence_signal = fut_det.result()
+                        name = place_details.get("name") or name
+                        address = place_details.get("address") or address
+                        lat = place_details.get("lat") if place_details.get("lat") is not None else lat
+                        lon = place_details.get("lon") if place_details.get("lon") is not None else lon
+                    except PlacesBudgetExceeded as exc:
+                        places_error = f"{exc}，這次先不查 Google 評論與營業狀態"
+                    except Exception:
+                        logger.exception("Google Places detail lookup failed")
+                        places_error = "Google Places 詳情暫時無法查詢，請稍後再試"
+                    try:
+                        prefetched_articles, _provider = fut_art.result()
+                    except Exception:
+                        prefetched_articles = []
+            elif want_details:
+                try:
+                    place_details, reviews, existence_signal = self._fetch_place_details(place_id)  # type: ignore[arg-type]
+                    name = place_details.get("name") or name
+                    address = place_details.get("address") or address
+                    lat = place_details.get("lat") if place_details.get("lat") is not None else lat
+                    lon = place_details.get("lon") if place_details.get("lon") is not None else lon
+                except PlacesBudgetExceeded as exc:
+                    places_error = f"{exc}，這次先不查 Google 評論與營業狀態"
+                except Exception:
+                    logger.exception("Google Places detail lookup failed")
+                    places_error = "Google Places 詳情暫時無法查詢，請稍後再試"
+
+            ai_analysis: Optional[dict[str, Any]] = None
+            sources: list[dict[str, str]] = []
+            no_google_data = not reviews and not place_details
+            if gemini_error is None:
+                if GEMINI_API_KEY and name and free_mode and no_google_data and not search_service.has_providers():
+                    if reserved_gemini:
+                        gemini_budget.refund(1)
+                    gemini_error = NO_MATERIAL_MESSAGE
+                elif GEMINI_API_KEY and name:
+                    try:
+                        if not reserved_gemini:
+                            gemini_budget.require(1)
+                            reserved_gemini = True
+                        articles: list[dict[str, str]] = []
+                        if free_mode:
+                            if prefetched_articles is not None:
+                                articles = prefetched_articles
+                            else:
+                                articles, _provider = search_service.search_food_articles(name, address)
+                            if no_google_data and not articles:
+                                gemini_budget.refund(1)
+                                reserved_gemini = False
+                                raise NoAnalysisMaterial(NO_MATERIAL_MESSAGE)
+                        ai_analysis, sources = self._run_gemini_grounding(
+                            name=name,
+                            address=address,
+                            place_details=place_details,
+                            reviews=reviews,
+                            articles=articles,
+                        )
+                    except PlacesBudgetExceeded as exc:
+                        gemini_error = f"{exc}，這次先不做食記與必點整理"
+                    except NoAnalysisMaterial as exc:
+                        gemini_error = str(exc)
+                    except Exception:
+                        logger.exception("Gemini grounding food analysis failed")
+                        gemini_error = "Gemini 食記分析暫時無法回應，請稍後再試"
+                elif reserved_gemini:
+                    gemini_budget.refund(1)
+
+            final_verdict = existence_signal["status"]
+            if ai_analysis and ai_analysis.get("existence_verdict") in ("verified", "warning", "closed_risk"):
+                ai_v = ai_analysis["existence_verdict"]
+                if existence_signal.get("business_status") in ("CLOSED_PERMANENTLY", "CLOSED_TEMPORARILY"):
+                    final_verdict = "closed_risk"
+                elif ai_v == "closed_risk":
+                    final_verdict = "closed_risk"
+                elif final_verdict == "warning" and ai_v == "verified" and not place_id:
+                    final_verdict = "verified"
+
+            closure_flag = self._closure_flag_from_analysis(existence_signal, ai_analysis)
+            if place_id and (place_details is not None or ai_analysis is not None):
+                try:
+                    self._record_closure_flag(place_id, closure_flag)
+                    self._record_dish_note(place_id, ai_analysis)
+                except Exception:
+                    logger.warning("Could not store place notes", exc_info=True)
+
+            maps_url = (
+                (place_details or {}).get("google_maps_url")
+                or _maps_search_url(name, address, lat, lon)
+            )
+
+            payload = {
                 "place_id": place_id,
                 "name": name,
                 "address": address,
-                "deferred": True,
-                "existence_signal": {"status": "warning", "label": "這台主機的 AI 額度已用完，請稍後再試", "final_verdict": "warning"},
-                "recent_reviews": [],
-                "sources": [],
-                "ai_analysis": None,
-                "place_details": None,
+                "lat": lat,
+                "lon": lon,
+                "google_maps_url": maps_url,
+                "place_details": place_details,
+                "recent_reviews": reviews,
+                "existence_signal": {
+                    **existence_signal,
+                    "final_verdict": final_verdict,
+                },
+                "ai_analysis": ai_analysis,
+                "closure_flag": closure_flag,
+                "dish_note": dish_note_from_analysis(ai_analysis),
+                "sources": sources,
                 "places_configured": bool(GOOGLE_PLACES_API_KEY),
-                "gemini_configured": True,
+                "gemini_configured": bool(GEMINI_API_KEY),
+                "places_error": places_error,
+                "gemini_error": gemini_error,
+                "analyzed_at": int(time.time()),
+                "cached": False,
             }
 
-        place_details: Optional[dict[str, Any]] = None
-        reviews: list[dict[str, Any]] = []
-        existence_signal = {
-            "status": "warning",
-            "label": "尚未連接 Google Places API，僅供參考",
-            "business_status": None,
-            "days_since_latest_review": None,
-        }
-        places_error: Optional[str] = None
-
-        if GOOGLE_PLACES_API_KEY and place_id:
-            try:
-                place_details, reviews, existence_signal = self._fetch_place_details(place_id)
-                name = place_details.get("name") or name
-                address = place_details.get("address") or address
-                lat = place_details.get("lat") if place_details.get("lat") is not None else lat
-                lon = place_details.get("lon") if place_details.get("lon") is not None else lon
-            except PlacesBudgetExceeded as exc:
-                places_error = f"{exc}，這次先不查 Google 評論與營業狀態"
-            except Exception:
-                logger.exception("Google Places detail lookup failed")
-                places_error = "Google Places 詳情暫時無法查詢，請稍後再試"
-
-        ai_analysis: Optional[dict[str, Any]] = None
-        sources: list[dict[str, str]] = []
-        gemini_error: Optional[str] = None
-
-        free_mode = not config.GEMINI_USE_SEARCH
-        no_google_data = not reviews and not place_details
-        if GEMINI_API_KEY and name and free_mode and no_google_data and not search_service.has_providers():
-            # Without any material the AI would only be guessing from the shop name.
-            gemini_error = NO_MATERIAL_MESSAGE
-        elif GEMINI_API_KEY and name:
-            try:
-                gemini_budget.require(1)
-                articles: list[dict[str, str]] = []
-                if free_mode:
-                    articles, _provider = search_service.search_food_articles(name, address)
-                    if no_google_data and not articles:
-                        gemini_budget.refund(1)  # reserved above, but Gemini is never called
-                        raise NoAnalysisMaterial(NO_MATERIAL_MESSAGE)
-                ai_analysis, sources = self._run_gemini_grounding(
-                    name=name,
-                    address=address,
-                    place_details=place_details,
-                    reviews=reviews,
-                    articles=articles,
-                )
-            except PlacesBudgetExceeded as exc:
-                gemini_error = f"{exc}，這次先不做食記與必點整理"
-            except NoAnalysisMaterial as exc:
-                gemini_error = str(exc)
-            except Exception:
-                logger.exception("Gemini grounding food analysis failed")
-                gemini_error = "Gemini 食記分析暫時無法回應，請稍後再試"
-
-        # Combine final traffic-light verdict
-        final_verdict = existence_signal["status"]
-        if ai_analysis and ai_analysis.get("existence_verdict") in ("verified", "warning", "closed_risk"):
-            ai_v = ai_analysis["existence_verdict"]
-            if existence_signal.get("business_status") in ("CLOSED_PERMANENTLY", "CLOSED_TEMPORARILY"):
-                final_verdict = "closed_risk"
-            elif ai_v == "closed_risk":
-                final_verdict = "closed_risk"
-            elif final_verdict == "warning" and ai_v == "verified" and not place_id:
-                final_verdict = "verified"
-
-        closure_flag = self._closure_flag_from_analysis(existence_signal, ai_analysis)
-        if place_id and (place_details is not None or ai_analysis is not None):
-            try:
-                self._record_closure_flag(place_id, closure_flag)
-                self._record_dish_note(place_id, ai_analysis)
-            except Exception:
-                logger.warning("Could not store place notes", exc_info=True)
-
-        maps_url = (
-            (place_details or {}).get("google_maps_url")
-            or _maps_search_url(name, address, lat, lon)
-        )
-
-        payload = {
-            "place_id": place_id,
-            "name": name,
-            "address": address,
-            "lat": lat,
-            "lon": lon,
-            "google_maps_url": maps_url,
-            "place_details": place_details,
-            "recent_reviews": reviews,
-            "existence_signal": {
-                **existence_signal,
-                "final_verdict": final_verdict,
-            },
-            "ai_analysis": ai_analysis,
-            "closure_flag": closure_flag,
-            "dish_note": dish_note_from_analysis(ai_analysis),
-            "sources": sources,
-            "places_configured": bool(GOOGLE_PLACES_API_KEY),
-            "gemini_configured": bool(GEMINI_API_KEY),
-            "places_error": places_error,
-            "gemini_error": gemini_error,
-            "analyzed_at": int(time.time()),
-            "cached": False,
-        }
-
-        if place_details is not None or ai_analysis is not None:
-            # If AI was configured but skipped (budget spent / error), keep the partial
-            # result only briefly so a later visit can fill in the AI part.
-            incomplete = bool(GEMINI_API_KEY) and (ai_analysis is None or bool(ai_analysis.get("format_error")))
-            cache_store.set(cache_key, payload, 6 * 3600 if incomplete else SEVEN_DAYS_SECONDS)
-        return payload
+            if place_details is not None or ai_analysis is not None:
+                incomplete = bool(GEMINI_API_KEY) and (ai_analysis is None or bool(ai_analysis.get("format_error")))
+                cache_store.set(cache_key, payload, 6 * 3600 if incomplete else SEVEN_DAYS_SECONDS)
+            return payload
 
     def _fetch_place_details(
         self, place_id: str

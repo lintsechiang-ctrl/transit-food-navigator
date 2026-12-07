@@ -95,6 +95,17 @@ def _safe_float(val: Any) -> Optional[float]:
         return None
 
 
+def _safe_azimuth(val: Any) -> Optional[float]:
+    """Parse bus compass azimuth in [0, 360] (preserving 0 deg North and >180 deg West)."""
+    try:
+        v = float(val)
+        if not (0.0 <= v <= 360.0):
+            return None
+        return v
+    except (TypeError, ValueError):
+        return None
+
+
 def _safe_int(val: Any, default: int = 0) -> int:
     try:
         return int(val)
@@ -601,8 +612,19 @@ class BusService:
                     f_ntpc_b = pool.submit(_fetch_gz_json, "NTPC", "GetBusData.gz")
                     f_tpe_c = pool.submit(_fetch_gz_json_safe, "TPE", "BusSeatEvent.gz")
 
-                    eta_raw = {"TPE": f_tpe_e.result(), "NTPC": f_ntpc_e.result()}
-                    bus_raw = {"TPE": f_tpe_b.result(), "NTPC": f_ntpc_b.result()}
+                    eta_raw: dict[str, list[dict[str, Any]]] = {}
+                    bus_raw: dict[str, list[dict[str, Any]]] = {}
+                    errs: list[Exception] = []
+                    for city, f_e, f_b in (("TPE", f_tpe_e, f_tpe_b), ("NTPC", f_ntpc_e, f_ntpc_b)):
+                        try:
+                            eta_raw[city] = f_e.result()
+                            bus_raw[city] = f_b.result()
+                        except Exception as exc:
+                            errs.append(exc)
+                    if not eta_raw:
+                        raise errs[0]
+                    if errs:
+                        logger.warning("Partial bus feed refresh error (kept available city): %s", errs[0])
                     crowd_raw = f_tpe_c.result()
             except Exception:
                 if self._eta_by_stop:
@@ -658,6 +680,9 @@ class BusService:
                     if stops:
                         nearest_d = 450.0
                         for st in stops:
+                            # Fast bounding-box pre-filter (~550m) to skip expensive trig haversine_m
+                            if abs(lat - st["lat"]) > 0.005 or abs(lon - st["lon"]) > 0.005:
+                                continue
                             d = haversine_m(lat, lon, st["lat"], st["lon"])
                             if d < nearest_d:
                                 nearest_d = d
@@ -673,7 +698,7 @@ class BusService:
                             "nearest_seq": nearest_seq,
                             "nearest_pos": nearest_pos,
                             "nearest_name": nearest_name,
-                            "azimuth": _safe_float(b.get("Azimuth")),
+                            "azimuth": _safe_azimuth(b.get("Azimuth")),
                             "lat": lat,
                             "lon": lon,
                             "speed": b.get("Speed"),
@@ -1509,6 +1534,7 @@ class BusService:
                 key = (r["route_key"], r["go_back"])
                 cand = {
                     "stop_key": r["stop_key"],
+                    "seq": r["seq"],
                     "pos": r.get("pos", r["seq"]),
                     "cum_min": r.get("cum_min", 0.0),
                     "name": dpole["name"],
@@ -1558,7 +1584,7 @@ class BusService:
                         "go_back": board_gb,
                         "dest_go_back": gb,
                         "dest_stop_key": d_info["stop_key"],
-                        "dest_seq": st["seq"],
+                        "dest_seq": d_info["seq"],
                         "dest_pos": d_info["pos"],
                         "dest_lat": d_info["lat"],
                         "dest_lon": d_info["lon"],

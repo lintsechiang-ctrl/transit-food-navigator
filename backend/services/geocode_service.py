@@ -13,6 +13,7 @@ import requests
 
 from backend.config import GOOGLE_PLACES_API_KEY, cache_store
 from backend.geo import haversine_m
+from backend.http_client import pooled_get
 from backend.places_budget import PlacesBudgetExceeded, places_budget
 
 logger = logging.getLogger(__name__)
@@ -22,9 +23,19 @@ PHOTON_URL = "https://photon.komoot.io/api/"
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OSM_USER_AGENT = "tw-transit-food-pwa/1.0 (personal-taiwan-transit-tool)"
 GEOCODE_CACHE_SECONDS = 86400
+GEOCODE_NEGATIVE_CACHE_SECONDS = 900
 
 _nominatim_lock = threading.Lock()
 _nominatim_last_call = 0.0
+_geo_sf_guard = threading.Lock()
+_geo_sf_locks: dict[str, threading.Lock] = {}
+
+
+def _geo_lock(key: str) -> threading.Lock:
+    with _geo_sf_guard:
+        if len(_geo_sf_locks) > 512:
+            _geo_sf_locks.clear()
+        return _geo_sf_locks.setdefault(key, threading.Lock())
 
 
 def normalize_tw_address(query: str) -> str:
@@ -48,24 +59,27 @@ def _maps_url(name: str, address: str, lat: float, lon: float) -> str:
 
 def _call_nominatim(q: str, limit: int) -> list[dict[str, Any]]:
     global _nominatim_last_call
+    # Hold the pacing lock only while computing & recording the rate-limit slot, not during network I/O
     with _nominatim_lock:
-        elapsed = time.monotonic() - _nominatim_last_call
-        if elapsed < 1.05:
-            time.sleep(1.05 - elapsed)
+        now = time.monotonic()
+        wait = 1.05 - (now - _nominatim_last_call)
+        if wait > 0:
+            time.sleep(wait)
         _nominatim_last_call = time.monotonic()
-        resp = requests.get(
-            NOMINATIM_URL,
-            params={
-                "q": q,
-                "format": "jsonv2",
-                "countrycodes": "tw",
-                "limit": limit,
-                "accept-language": "zh-TW",
-                "addressdetails": 1,
-            },
-            headers={"User-Agent": OSM_USER_AGENT},
-            timeout=10,
-        )
+    resp = pooled_get(
+        requests,
+        NOMINATIM_URL,
+        params={
+            "q": q,
+            "format": "jsonv2",
+            "countrycodes": "tw",
+            "limit": limit,
+            "accept-language": "zh-TW",
+            "addressdetails": 1,
+        },
+        headers={"User-Agent": OSM_USER_AGENT},
+        timeout=10,
+    )
     resp.raise_for_status()
     rows = resp.json()
     if not isinstance(rows, list):
@@ -224,8 +238,10 @@ def search_address_or_shop(
     if len(q) < 2:
         return {"places": [], "source": "none"}
 
+    bias_key = f"{round(bias_lat, 1)}:{round(bias_lon, 1)}" if (bias_lat is not None and bias_lon is not None) else "tw"
+
     if autocomplete:
-        ac_key = f"geocode:ac:{q.lower()}"
+        ac_key = f"geocode:ac:{bias_key}:{q.lower()}"
         cached = cache_store.get(ac_key)
         if isinstance(cached, dict):
             return {**cached, "places": prefer_nearby(cached.get("places") or [], bias_lat, bias_lon)}
@@ -237,60 +253,67 @@ def search_address_or_shop(
             cache_store.set(ac_key, payload, GEOCODE_CACHE_SECONDS)
         return payload
 
-    cache_key = f"geocode:v2:{q.lower()}"
+    cache_key = f"geocode:v3:{bias_key}:{q.lower()}"
     cached = cache_store.get(cache_key)
     if isinstance(cached, dict):
         return {**cached, "places": prefer_nearby(cached.get("places") or [], bias_lat, bias_lon)}
 
-    results: list[dict[str, Any]] = []
-    source = "osm"
+    with _geo_lock(cache_key):
+        cached = cache_store.get(cache_key)
+        if isinstance(cached, dict):
+            return {**cached, "places": prefer_nearby(cached.get("places") or [], bias_lat, bias_lon)}
 
-    if GOOGLE_PLACES_API_KEY:
-        try:
-            results = _call_google_places_text(q, bias_lat, bias_lon, limit)
-            source = "google_places"
-        except PlacesBudgetExceeded:
-            logger.info("Places budget spent; geocoding with free OSM sources")
-        except Exception:
-            logger.exception("Google Places text geocode failed")
+        results: list[dict[str, Any]] = []
+        source = "osm"
 
-    if not results:
-        seen: set[tuple[str, int, int]] = set()
-        merged: list[dict[str, Any]] = []
-        for item in _safe_photon(q, bias_lat, bias_lon, limit) + _safe_nominatim(q, limit):
-            key = (item["name"], round(item["lat"] * 2000), round(item["lon"] * 2000))
-            if key not in seen:
-                seen.add(key)
-                merged.append(item)
-        if not merged:
-            norm_q = normalize_tw_address(q)
-            if norm_q and norm_q != q:
-                for item in _safe_nominatim(norm_q, limit):
-                    key = (item["name"], round(item["lat"] * 2000), round(item["lon"] * 2000))
-                    if key not in seen:
-                        seen.add(key)
-                        merged.append(item)
-        results = merged[:limit]
-        source = "osm_free"
+        if GOOGLE_PLACES_API_KEY:
+            try:
+                results = _call_google_places_text(q, bias_lat, bias_lon, limit)
+                source = "google_places"
+            except PlacesBudgetExceeded:
+                logger.info("Places budget spent; geocoding with free OSM sources")
+            except Exception:
+                logger.exception("Google Places text geocode failed")
 
-    results = prefer_nearby(results, bias_lat, bias_lon)
-    # Deduplicate same-name places within ~300m (e.g. Photon + Nominatim returning two identical 駁二 entries)
-    deduped: list[dict[str, Any]] = []
-    for item in results:
-        norm_n = (item.get("name") or "").strip().lower().replace("臺", "台").replace(" ", "")
-        is_dup = False
-        for kept in deduped:
-            kept_n = (kept.get("name") or "").strip().lower().replace("臺", "台").replace(" ", "")
-            if norm_n == kept_n and haversine_m(item["lat"], item["lon"], kept["lat"], kept["lon"]) <= 550.0:
-                is_dup = True
-                break
-        if not is_dup:
-            deduped.append(item)
-    results = deduped[:limit]
-    payload = {"places": results, "source": source}
-    if results:
-        cache_store.set(cache_key, payload, GEOCODE_CACHE_SECONDS)
-    return payload
+        if not results:
+            seen: set[tuple[str, int, int]] = set()
+            merged: list[dict[str, Any]] = []
+            for item in _safe_photon(q, bias_lat, bias_lon, limit) + _safe_nominatim(q, limit):
+                key = (item["name"], round(item["lat"] * 2000), round(item["lon"] * 2000))
+                if key not in seen:
+                    seen.add(key)
+                    merged.append(item)
+            if not merged:
+                norm_q = normalize_tw_address(q)
+                if norm_q and norm_q != q:
+                    for item in _safe_nominatim(norm_q, limit):
+                        key = (item["name"], round(item["lat"] * 2000), round(item["lon"] * 2000))
+                        if key not in seen:
+                            seen.add(key)
+                            merged.append(item)
+            results = merged[:limit]
+            source = "osm_free"
+
+        results = prefer_nearby(results, bias_lat, bias_lon)
+        # Deduplicate same-name places within ~550m (e.g. Photon + Nominatim returning two identical entries)
+        deduped: list[dict[str, Any]] = []
+        for item in results:
+            norm_n = (item.get("name") or "").strip().lower().replace("臺", "台").replace(" ", "")
+            is_dup = False
+            for kept in deduped:
+                kept_n = (kept.get("name") or "").strip().lower().replace("臺", "台").replace(" ", "")
+                if norm_n == kept_n and haversine_m(item["lat"], item["lon"], kept["lat"], kept["lon"]) <= 550.0:
+                    is_dup = True
+                    break
+            if not is_dup:
+                deduped.append(item)
+        results = deduped[:limit]
+        payload = {"places": results, "source": source}
+        if results:
+            cache_store.set(cache_key, payload, GEOCODE_CACHE_SECONDS)
+        else:
+            cache_store.set(cache_key, payload, GEOCODE_NEGATIVE_CACHE_SECONDS)
+        return payload
 
 
 def _safe_photon(

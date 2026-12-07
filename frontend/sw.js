@@ -1,58 +1,92 @@
-const CACHE_NAME = "tw-transit-food-v47";
+const CACHE_NAME = "tw-transit-food-v48";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
-  "/css/styles.css?v=47",
+  "/css/styles.css?v=48",
+  "/js/theme-init.js",
   "/js/api.js",
-  "/js/alerts.js",
+  "/js/app.js",
   "/js/map.js",
-  "/js/bus.js",
   "/js/mrt.js",
+  "/js/bus.js",
   "/js/food.js",
   "/js/food-rank.js",
-  "/js/new-shops.js",
-  "/js/location.js",
   "/js/food-personal.js",
-  "/js/theme.js",
-  "/js/nav-history.js",
+  "/js/location.js",
   "/js/place-picker.js",
+  "/js/alerts.js",
+  "/js/new-shops.js",
+  "/js/nav-history.js",
+  "/js/theme.js",
   "/js/sync.js",
-  "/js/app.js",
   "/manifest.json",
-  "/icon.svg"
+  "/icon.svg",
+  "/vendor/leaflet/leaflet.css",
+  "/vendor/leaflet/leaflet.js",
+  "/vendor/leaflet/images/marker-icon.png",
+  "/vendor/leaflet/images/marker-icon-2x.png",
+  "/vendor/leaflet/images/marker-shadow.png",
+  "/vendor/leaflet/images/layers.png",
+  "/vendor/leaflet/images/layers-2x.png",
 ];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_ASSETS)).catch(() => {})
+    caches
+      .open(CACHE_NAME)
+      .then((cache) => cache.addAll(SHELL_ASSETS))
+      .then(() => self.skipWaiting())
   );
-  self.skipWaiting();
 });
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    )
+    caches
+      .keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim())
   );
-  self.clients.claim();
 });
 
 self.addEventListener("fetch", (event) => {
+  if (event.request.method !== "GET") return;
   const url = new URL(event.request.url);
   if (url.pathname.startsWith("/api/") || url.origin !== self.location.origin) {
     return;
   }
+
+  const isNavigation =
+    event.request.mode === "navigate" || url.pathname === "/" || url.pathname === "/index.html";
+
+  if (isNavigation) {
+    event.respondWith(
+      fetch(event.request)
+        .then((resp) => {
+          if (resp && resp.ok) {
+            const clone = resp.clone();
+            caches.open(CACHE_NAME).then((c) => c.put(event.request, clone));
+          }
+          return resp;
+        })
+        .catch(() => caches.match(event.request).then((m) => m || caches.match("/index.html")))
+    );
+    return;
+  }
+
+  // Stale-While-Revalidate for same-origin static assets (JS / CSS / vendor / icons)
   event.respondWith(
-    fetch(event.request)
-      .then((resp) => {
-        if (resp && resp.ok && event.request.method === "GET") {
-          const clone = resp.clone();
-          caches.open(CACHE_NAME).then((c) => c.put(event.request, clone));
-        }
-        return resp;
-      })
-      .catch(() => caches.match(event.request))
+    caches.match(event.request).then((cached) => {
+      const netPromise = fetch(event.request)
+        .then((resp) => {
+          if (resp && resp.ok) {
+            const clone = resp.clone();
+            caches.open(CACHE_NAME).then((c) => c.put(event.request, clone));
+          }
+          return resp;
+        })
+        .catch(() => cached);
+      return cached || netPromise;
+    })
   );
 });
 

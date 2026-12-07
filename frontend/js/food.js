@@ -79,6 +79,15 @@ let openOnlyFilter = false;
 let foldMallAddress = false;
 let showFoodMap = false;
 let foodMapInstance = null;
+function destroyFoodMap() {
+  if (!foodMapInstance) return;
+  try {
+    foodMapInstance.remove();
+  } catch {
+    /* ignore */
+  }
+  foodMapInstance = null;
+}
 let luckyPickKey = null;
 const HIDE_EXTRA_KEY = "twtf_food_hide_extra";
 const parseKeywords = (text) =>
@@ -459,6 +468,7 @@ export async function searchFood(opts = {}) {
   const signature = searchSignature();
   lastListData = null; // other actions must not redraw the previous place's list over this search
   luckyPickKey = null;
+  destroyFoodMap();
   const radiusLabel = `步行 ${currentWalkMin} 分鐘`;
   const usesGps = currentAnchor.lat == null;
   noteEl.innerHTML = "";
@@ -936,25 +946,21 @@ function renderPlaceList(listEl, data) {
     showFoodMap = !showFoodMap;
     renderPlaceList(listEl, data);
   });
+  if (!showFoodMap) destroyFoodMap();
   if (showFoodMap && window.L) {
     const mapEl = listEl.querySelector("#food-leaflet-map");
     if (mapEl) {
-      if (foodMapInstance) {
-        try {
-          foodMapInstance.remove();
-        } catch {
-          /* ignore */
-        }
-        foodMapInstance = null;
-      }
+      destroyFoodMap();
       const centerLat = currentAnchor.lat ?? state.userLat;
       const centerLon = currentAnchor.lon ?? state.userLon;
       const m = window.L.map(mapEl, { zoomControl: true }).setView([centerLat, centerLon], 16);
       foodMapInstance = m;
-      window.L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-        maxZoom: 19,
-        attribution: "© OpenStreetMap",
-      }).addTo(m);
+      const tileUrl =
+        state.mapLayer === "osm"
+          ? "https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png"
+          : "https://wmts.nlsc.gov.tw/wmts/EMAP/default/GoogleMapsCompatible/{z}/{x}/{y}";
+      const tileAttr = state.mapLayer === "osm" ? "© OpenStreetMap © CARTO" : "© 內政部國土測繪中心";
+      window.L.tileLayer(tileUrl, { maxZoom: 19, attribution: tileAttr }).addTo(m);
       window.L.circleMarker([centerLat, centerLon], {
         radius: 8,
         color: "#ffffff",

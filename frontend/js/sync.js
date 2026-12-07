@@ -217,7 +217,7 @@ export async function syncNow({ announce = false } = {}) {
     try {
       res = await apiFetch("/api/sync", { method: "POST", body: JSON.stringify({ changes }) });
     } catch (err) {
-      if (/登入已失效/.test(err.message || "")) {
+      if (err?.code === "LOGIN_EXPIRED" || /登入已失效/.test(err?.message || "")) {
         signOut();
         showToast("Google 登入已失效，請到設定頁重新登入");
       }

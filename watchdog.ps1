@@ -126,7 +126,7 @@ function Resolve-PythonExe {
 function Test-AppHealth {
     param([int]$TargetPort)
     try {
-        $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$TargetPort/api/health" -TimeoutSec 5 -ErrorAction Stop
+        $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$TargetPort/api/ping" -TimeoutSec 8 -ErrorAction Stop
         return [bool]($resp -and $resp.ok -eq $true)
     } catch {
         return $false

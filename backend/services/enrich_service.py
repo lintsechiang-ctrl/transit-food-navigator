@@ -117,9 +117,24 @@ def address_key(address: str) -> tuple[str, str]:
     return district, f"{road}{m.group(2) or ''}{m.group(3) or ''}{m.group(4)}"
 
 
+_NON_TAIPEI_CITIES = (
+    "新北市", "基隆市", "桃園市", "新竹市", "新竹縣", "苗栗縣", "台中市", "彰化縣",
+    "南投縣", "雲林縣", "嘉義市", "嘉義縣", "台南市", "高雄市", "屏東縣", "宜蘭縣",
+    "花蓮縣", "台東縣", "澎湖縣", "金門縣", "連江縣",
+)
+
+
 def is_taipei_city(address: str) -> bool:
     s = str(address or "").replace("臺", "台")
     return "台北市" in s
+
+
+def _could_be_taipei_city(address: str) -> bool:
+    """Return True if address is Taipei City or a city-less street address (like OSM tags)."""
+    s = str(address or "").replace("臺", "台")
+    if "台北市" in s:
+        return True
+    return not any(city in s for city in _NON_TAIPEI_CITIES)
 
 
 # ---- Taipei hygiene grading ----
@@ -204,7 +219,7 @@ class HygieneIndex:
                 self._download()
 
     def lookup(self, name: str, address: str) -> Optional[dict[str, str]]:
-        if not is_taipei_city(address) and address:
+        if address and not _could_be_taipei_city(address):
             return None
         district, road = address_key(address)
         with self._lock:
