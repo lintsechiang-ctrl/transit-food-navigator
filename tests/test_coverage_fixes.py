@@ -113,7 +113,7 @@ class ScanMoreTests(unittest.TestCase):
 
     def test_scan_adds_sub_area_shops_inside_radius_only(self) -> None:
         res, n, cache_set = self._run(budget_left=10)
-        self.assertEqual(n, 2 + fs.TILE_COUNT)
+        self.assertEqual(n, 3 + fs.TILE_COUNT)  # popular + nearest + inner-ring popular, then tiles
         ids = [p["place_id"] for p in res["places"]]
         self.assertEqual(ids.count("base"), 1)
         self.assertNotIn("far", ids)  # ~3.3 km away, outside the 850 m radius
@@ -122,14 +122,14 @@ class ScanMoreTests(unittest.TestCase):
         self.assertTrue(any(c.args[0].startswith("places_tiles:") for c in cache_set.call_args_list))
 
     def test_scan_stops_when_budget_runs_out_and_is_not_cached(self) -> None:
-        res, n, cache_set = self._run(budget_left=3)  # 1 for distance track, 2 tiles
-        self.assertEqual(n, 2 + 2)
+        res, n, cache_set = self._run(budget_left=3)  # distance + inner-ring tracks, then 1 tile
+        self.assertEqual(n, 3 + 1)
         self.assertFalse(res["expanded"]["complete"])
         self.assertFalse(any(c.args[0].startswith("places_tiles:") for c in cache_set.call_args_list))
 
     def test_normal_search_does_not_scan(self) -> None:
         res, n, _ = self._run(budget_left=10, more=False)
-        self.assertEqual(n, 2)
+        self.assertEqual(n, 3)  # 850 m range: popular + nearest + inner-ring popular
         self.assertNotIn("expanded", res)
 
     def test_unknown_category_cannot_create_new_cache_keys(self) -> None:

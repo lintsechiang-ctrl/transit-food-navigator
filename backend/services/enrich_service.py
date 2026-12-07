@@ -247,6 +247,10 @@ hygiene_index = HygieneIndex()
 
 
 # ---- OpenStreetMap ----
+OSM_AMENITIES = ("restaurant", "cafe", "fast_food", "food_court", "ice_cream", "bar", "pub")
+OSM_SHOPS = ("bakery", "pastry", "confectionery", "tea", "beverages")
+
+
 def _osm_query(lat: float, lon: float, radius: int) -> str:
     around = f"(around:{radius},{lat},{lon})"
     return f"""
@@ -327,6 +331,12 @@ def osm_area(
     """
     radius = int(min(2000, max(200, radius_m)) // 100 * 100 + 100)
     glat, glon = round(lat * 500) / 500, round(lon * 500) / 500
+    # 本機 OSM 資料（tools/build_osm_food.py）優先，查得到就不碰 Overpass 與快取
+    from backend.services.osm_local import osm_local_index
+
+    local = osm_local_index.nearby(glat, glon, radius + 150, amenities=OSM_AMENITIES, shops=OSM_SHOPS)
+    if local is not None:
+        return osm_entries(local), False
     key = f"{OSM_ENRICH_CACHE_PREFIX}{glat}:{glon}:{radius}"
     cached = cache_store.get(key)
     if isinstance(cached, dict) and isinstance(cached.get("entries"), list):

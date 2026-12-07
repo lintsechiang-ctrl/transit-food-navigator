@@ -67,6 +67,10 @@ def _paid_api_pin_guard():
 
 if not config.SKIP_WARMUP:
     bus_service.start_background_warmup()
+    # 家裡主機裝了 osmium 時，每 7 天背景重建本機 OSM 店家資料（雲端只用部署時上傳的檔）
+    from backend.services.osm_local import start_auto_rebuild
+
+    start_auto_rebuild(config.HOST_ROLE)
 
 
 def _parse_float_arg(name: str, default: Optional[float] = None) -> Optional[float]:

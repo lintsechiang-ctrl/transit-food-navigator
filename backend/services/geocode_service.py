@@ -24,6 +24,9 @@ NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OSM_USER_AGENT = "tw-transit-food-pwa/1.0 (personal-taiwan-transit-tool)"
 GEOCODE_CACHE_SECONDS = 86400
 GEOCODE_NEGATIVE_CACHE_SECONDS = 900
+# Google answers are also kept per query regardless of where the user is (places don't move);
+# another bias cell reuses them when they include something near the user, instead of paying again
+GEOCODE_ANY_BIAS_SECONDS = 7 * 86400
 
 _nominatim_lock = threading.Lock()
 _nominatim_last_call = 0.0
@@ -215,6 +218,17 @@ FAR_RESULT_KM = 60.0
 _TAIPEI_CENTER = (25.0478, 121.5170)
 
 
+def _query_key(q: str) -> str:
+    """'臺北  車站 ' / '台北車站' -> one cache key: 臺/台, case, spaces and trailing punctuation."""
+    k = re.sub(r"\s+", "", q.replace("　", " ")).lower().replace("臺", "台")
+    return k.rstrip("。.,，!！?？")
+
+
+def _has_nearby(places: list[dict[str, Any]], bias_lat: Optional[float], bias_lon: Optional[float]) -> bool:
+    lat, lon = (bias_lat, bias_lon) if bias_lat is not None and bias_lon is not None else _TAIPEI_CENTER
+    return any(haversine_m(lat, lon, p["lat"], p["lon"]) <= FAR_RESULT_KM * 1000 for p in places)
+
+
 def prefer_nearby(
     places: list[dict[str, Any]], bias_lat: Optional[float], bias_lon: Optional[float]
 ) -> list[dict[str, Any]]:
@@ -255,7 +269,9 @@ def search_address_or_shop(
             cache_store.set(ac_key, payload, GEOCODE_CACHE_SECONDS)
         return payload
 
-    cache_key = f"geocode:v3:{bias_key}:{q.lower()}"
+    qk = _query_key(q)
+    cache_key = f"geocode:v4:{bias_key}:{qk}"
+    any_key = f"geocode:v4:any:{qk}"
     cached = cache_store.get(cache_key)
     if isinstance(cached, dict):
         return {**cached, "places": prefer_nearby(cached.get("places") or [], bias_lat, bias_lon)}
@@ -267,6 +283,12 @@ def search_address_or_shop(
 
         results: list[dict[str, Any]] = []
         source = "osm"
+
+        shared = cache_store.get(any_key)
+        if isinstance(shared, dict) and _has_nearby(shared.get("places") or [], bias_lat, bias_lon):
+            payload = {**shared, "places": prefer_nearby(shared.get("places") or [], bias_lat, bias_lon)}
+            cache_store.set(cache_key, payload, GEOCODE_CACHE_SECONDS)
+            return payload
 
         if GOOGLE_PLACES_API_KEY:
             try:
@@ -313,6 +335,8 @@ def search_address_or_shop(
         payload = {"places": results, "source": source}
         if results:
             cache_store.set(cache_key, payload, GEOCODE_CACHE_SECONDS)
+            if source == "google_places":
+                cache_store.set(any_key, payload, GEOCODE_ANY_BIAS_SECONDS)
         else:
             cache_store.set(cache_key, payload, GEOCODE_NEGATIVE_CACHE_SECONDS)
         return payload

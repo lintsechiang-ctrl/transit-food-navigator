@@ -23,6 +23,7 @@ from backend.http_client import pooled_get, pooled_post
 from backend.places_budget import PlacesBudgetExceeded, gemini_budget, places_budget, places_sku_for
 from backend.security import is_valid_place_id
 from backend.services import search_service
+from backend.services.osm_local import osm_local_index
 from backend.services.walking_service import attach_walking
 
 logger = logging.getLogger(__name__)
@@ -40,6 +41,10 @@ PLACES_NEARBY_CACHE_SECONDS = 24 * 3600
 GRID_PER_DEGREE = 500
 GRID_SLACK_M = 150
 REUSE_MIN_PLACES = 20
+# Third Places track: the most popular shops of the inner ring, so the middle distances aren't
+# empty between "20 nearest" (often one building) and "20 most popular" (mostly at the edge).
+INNER_POP_RADIUS_M = 500.0
+INNER_POP_MIN_WANTED_M = 650.0  # smaller ranges: the full-range popular track already covers it
 OPEN_NOW_TRUST_SECONDS = 3 * 3600  # Google's own openNow (shops without weekly hours)
 
 # "Scan more": a ring of sub-area searches around the centre (one Places call each).
@@ -75,6 +80,7 @@ GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:ge
 
 SEVEN_DAYS_SECONDS = 7 * 86400
 OSM_CACHE_SECONDS = 600
+OSM_PREVIEW_AMENITIES = ("restaurant", "cafe", "fast_food", "food_court", "ice_cream", "bakery")
 # Last good OSM answer per area, shown (marked as older) when every Overpass server is down.
 OSM_STALE_SECONDS = 7 * 86400
 
@@ -220,6 +226,25 @@ def _normalize_weekly_hours(opening_hours: Optional[dict[str, Any]]) -> Optional
         return None
     spans.sort()
     return {"always_open": False, "spans": spans}
+
+
+def _merge_tracks(*tracks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge search tracks in order, one entry per place id; a shop found by a richer
+    (Enterprise) track too keeps its position but gets the full fields."""
+    merged: list[dict[str, Any]] = []
+    by_id: dict[str, int] = {}
+    for track in tracks:
+        for p in track:
+            pid = p.get("id")
+            if not pid:
+                merged.append(p)
+                continue
+            if pid not in by_id:
+                by_id[pid] = len(merged)
+                merged.append(p)
+            elif merged[by_id[pid]].get("_basic") and not p.get("_basic"):
+                merged[by_id[pid]] = p
+    return merged
 
 
 def _grid(value: float) -> float:
@@ -997,9 +1022,13 @@ class FoodService:
         return {**result, "places": places}
 
     @staticmethod
-    def _places_request_setup(mode: str) -> tuple[str, dict[str, str]]:
-        """(cache tier, request headers) for a nearby/text search in this mode."""
-        pro_only = config.PLACES_PRO_ONLY_NEARBY
+    def _places_request_setup(mode: str, force_pro: bool = False) -> tuple[str, dict[str, str]]:
+        """(cache tier, request headers) for a nearby/text search in this mode.
+
+        force_pro: basic fields only (Pro SKU, 5x the free calls of Enterprise), used for the
+        "closest shops" track; rating / hours / price then come from the other tracks or OSM.
+        """
+        pro_only = config.PLACES_PRO_ONLY_NEARBY or force_pro
         # Group-friendly / reservable flags cost a higher Places tier, so only the
         # gathering mode asks for them.
         want_group_fields = mode == "gathering" and not pro_only
@@ -1060,7 +1089,7 @@ class FoodService:
         radius_m = float(math.ceil((wanted_r + GRID_SLACK_M) / 50.0) * 50)
         keep_r = None if keyword else wanted_r  # text search results may be anywhere nearby
         base_key = (
-            f"places_nearby:v7:{tier}:"  # v7: includedTypes + food_court + real-pos distance track
+            f"places_nearby:v9:{tier}:"  # v9: distance track on Pro fields (v8: inner-ring popularity track)
             f"{lat}:{lon}:{'-' if keyword else category}:{keyword.lower()}"
         )
         cache_key = f"{base_key}:{int(radius_m)}"
@@ -1111,9 +1140,18 @@ class FoodService:
                     "languageCode": "zh-TW",
                     "locationRestriction": {"circle": circle},
                 }
-                # Dual-track search: combine top 20 popular places + 20 closest alley places
-                # centered at the user's actual coordinates so dense malls don't crowd out nearby alleys.
-                run_dist = places_budget.try_consume(1, sku=sku)
+                # Up to three tracks (Google returns at most 20 per call): the 20 closest shops around
+                # the user's real position, the 20 most popular of the inner ~500 m, and the 20 most
+                # popular of the whole range. Each extra track runs only while the budget allows it.
+                # The closest-shops track only needs basic fields: Pro SKU unless everything is Pro already
+                dist_tier, dist_headers = (tier, headers) if tier == "pro" else self._places_request_setup(mode, force_pro=True)
+                dist_sku = places_sku_for("nearby", dist_tier)
+                run_dist = places_budget.try_consume(1, sku=dist_sku)
+                run_inner = (
+                    run_dist
+                    and wanted_r >= INNER_POP_MIN_WANTED_M
+                    and places_budget.try_consume(1, sku=sku)
+                )
                 if run_dist:
                     dist_circle = {
                         "center": {"latitude": user_lat, "longitude": user_lon},
@@ -1125,14 +1163,31 @@ class FoodService:
                         "locationRestriction": {"circle": dist_circle},
                     }
 
-                    def _fetch_track(payload: dict[str, Any]) -> list[dict[str, Any]]:
-                        r = pooled_post(requests, PLACES_NEARBY_URL, headers=headers, json=payload, timeout=12)
+                    inner_body = {
+                        **pop_body,
+                        "locationRestriction": {
+                            "circle": {
+                                "center": {"latitude": lat, "longitude": lon},
+                                "radius": float(math.ceil((INNER_POP_RADIUS_M + GRID_SLACK_M) / 50.0) * 50),
+                            }
+                        },
+                    }
+
+                    def _fetch_track(payload: dict[str, Any], hdrs: dict[str, str] = headers) -> list[dict[str, Any]]:
+                        r = pooled_post(requests, PLACES_NEARBY_URL, headers=hdrs, json=payload, timeout=12)
                         r.raise_for_status()
                         return r.json().get("places", [])
 
-                    with ThreadPoolExecutor(max_workers=2) as pool:
+                    with ThreadPoolExecutor(max_workers=3) as pool:
                         fut_pop = pool.submit(_fetch_track, pop_body)
-                        fut_dist = pool.submit(_fetch_track, dist_body)
+                        fut_dist = pool.submit(_fetch_track, dist_body, dist_headers)
+                        fut_inner = pool.submit(_fetch_track, inner_body) if run_inner else None
+                        inner_list: list[dict[str, Any]] = []
+                        if fut_inner is not None:
+                            try:
+                                inner_list = fut_inner.result()
+                            except Exception:
+                                logger.warning("Inner-ring Places search failed; keeping the other tracks")
                         pop_err: Optional[Exception] = None
                         try:
                             pop_list = fut_pop.result()
@@ -1147,15 +1202,9 @@ class FoodService:
                             logger.warning("Distance-track Places search failed; keeping popularity results")
                             dist_list = []
 
-                    seen_ids: set[str] = set()
-                    places_raw = []
-                    for p in pop_list + dist_list:
-                        pid = p.get("id")
-                        if pid:
-                            if pid in seen_ids:
-                                continue
-                            seen_ids.add(pid)
-                        places_raw.append(p)
+                    if dist_tier != tier:
+                        dist_list = [{**p, "_basic": True} for p in dist_list]
+                    places_raw = _merge_tracks(dist_list, inner_list, pop_list)
                 else:
                     resp = pooled_post(requests, PLACES_NEARBY_URL, headers=headers, json=pop_body, timeout=12)
                     resp.raise_for_status()
@@ -1313,10 +1362,81 @@ class FoodService:
                     "google_maps_url": p.get("googleMapsUri")
                     or _maps_search_url(name, address, float(plat), float(plon)),
                     "source": "google_places",
+                    # Closest-shops track on Pro fields: no rating / hours / price from Google
+                    **({"basic_info": True} if p.get("_basic") else {}),
                 }
             )
 
         items.sort(key=lambda x: (x["business_status"] != "OPERATIONAL", x["distance_m"]))
+        return items
+
+    @staticmethod
+    def _osm_preview_items(
+        elements: list[dict[str, Any]], lat: float, lon: float, keyword: str, max_results: int
+    ) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        for el in elements:
+            tags = el.get("tags") or {}
+            name = (tags.get("name") or "").strip()
+            if not name:
+                continue
+            if keyword and keyword.lower() not in name.lower():
+                continue
+            plat = el.get("lat") or (el.get("center") or {}).get("lat")
+            plon = el.get("lon") or (el.get("center") or {}).get("lon")
+            if plat is None or plon is None:
+                continue
+            dist_m = round(haversine_m(lat, lon, float(plat), float(plon)))
+            addr_parts = [tags.get("addr:street", ""), tags.get("addr:housenumber", "")]
+            address = "".join(addr_parts).strip()
+            amenity = tags.get("cuisine") or tags.get("amenity") or "餐飲"
+            items.append(
+                {
+                    "place_id": None,
+                    "name": name,
+                    "address": address,
+                    "lat": float(plat),
+                    "lon": float(plon),
+                    "distance_m": dist_m,
+                    "walk_min": estimate_walk_minutes(dist_m),
+                    "rating": None,
+                    "review_count": None,
+                    "business_status": "UNVERIFIED_OSM",
+                    "open_now": None,
+                    "price_hint": "",
+                    "type_label": amenity,
+                    "google_maps_url": _maps_search_url(name, address, float(plat), float(plon)),
+                    "source": "osm_preview",
+                }
+            )
+        items.sort(key=lambda x: x["distance_m"])
+        if max_results > 20 and len(items) > max_results:
+            # Spread picks across 4 distance bands so one mall at 0-120m doesn't crowd out
+            # nearby food courts (120-300m) and alley shops (300m+).
+            bands: list[list[dict[str, Any]]] = [[], [], [], []]
+            for it in items:
+                d = it["distance_m"]
+                if d <= 120:
+                    bands[0].append(it)
+                elif d <= 300:
+                    bands[1].append(it)
+                elif d <= 520:
+                    bands[2].append(it)
+                else:
+                    bands[3].append(it)
+            picked: list[dict[str, Any]] = []
+            quota = max(1, max_results // 4)
+            leftovers: list[dict[str, Any]] = []
+            for b in bands:
+                picked.extend(b[:quota])
+                leftovers.extend(b[quota:])
+            if len(picked) < max_results:
+                leftovers.sort(key=lambda x: x["distance_m"])
+                picked.extend(leftovers[: max_results - len(picked)])
+            picked.sort(key=lambda x: x["distance_m"])
+            items = picked[:max_results]
+        else:
+            items = items[:max_results]
         return items
 
     def _search_osm_preview(
@@ -1324,6 +1444,20 @@ class FoodService:
     ) -> dict[str, Any]:
         suffix = f":m{max_results}" if max_results != 20 else ""
         cache_key = f"osm_food:{round(lat, 3)}:{round(lon, 3)}:{int(radius_m)}:{keyword.lower()}{suffix}"
+        # 本機 OSM 資料（tools/build_osm_food.py 產生）優先：毫秒級、不受 Overpass 伺服器狀況影響，
+        # 也不寫快取（雲端快取是 Firestore）。沒有資料檔才走下面的 Overpass。
+        local = osm_local_index.nearby(
+            lat, lon, radius_m, amenities=OSM_PREVIEW_AMENITIES, node_only_amenities=("ice_cream", "bakery")
+        )
+        if local is not None:
+            return {
+                "mode": "osm_preview",
+                "needs_places_key": True,
+                "gemini_configured": bool(GEMINI_API_KEY),
+                "places": self._osm_preview_items(local, lat, lon, keyword, max_results),
+                "osm_error": None,
+                "osm_source": "local",
+            }
         cached = cache_store.get(cache_key)
         if cached is not None:
             return cached
@@ -1342,68 +1476,7 @@ class FoodService:
         osm_error: Optional[str] = None
         try:
             elements = _fetch_overpass_elements(query)
-            for el in elements:
-                tags = el.get("tags") or {}
-                name = (tags.get("name") or "").strip()
-                if not name:
-                    continue
-                if keyword and keyword.lower() not in name.lower():
-                    continue
-                plat = el.get("lat") or (el.get("center") or {}).get("lat")
-                plon = el.get("lon") or (el.get("center") or {}).get("lon")
-                if plat is None or plon is None:
-                    continue
-                dist_m = round(haversine_m(lat, lon, float(plat), float(plon)))
-                addr_parts = [tags.get("addr:street", ""), tags.get("addr:housenumber", "")]
-                address = "".join(addr_parts).strip()
-                amenity = tags.get("cuisine") or tags.get("amenity") or "餐飲"
-                items.append(
-                    {
-                        "place_id": None,
-                        "name": name,
-                        "address": address,
-                        "lat": float(plat),
-                        "lon": float(plon),
-                        "distance_m": dist_m,
-                        "walk_min": estimate_walk_minutes(dist_m),
-                        "rating": None,
-                        "review_count": None,
-                        "business_status": "UNVERIFIED_OSM",
-                        "open_now": None,
-                        "price_hint": "",
-                        "type_label": amenity,
-                        "google_maps_url": _maps_search_url(name, address, float(plat), float(plon)),
-                        "source": "osm_preview",
-                    }
-                )
-            items.sort(key=lambda x: x["distance_m"])
-            if max_results > 20 and len(items) > max_results:
-                # Spread picks across 4 distance bands so one mall at 0-120m doesn't crowd out
-                # nearby food courts (120-300m) and alley shops (300m+).
-                bands: list[list[dict[str, Any]]] = [[], [], [], []]
-                for it in items:
-                    d = it["distance_m"]
-                    if d <= 120:
-                        bands[0].append(it)
-                    elif d <= 300:
-                        bands[1].append(it)
-                    elif d <= 520:
-                        bands[2].append(it)
-                    else:
-                        bands[3].append(it)
-                picked: list[dict[str, Any]] = []
-                quota = max(1, max_results // 4)
-                leftovers: list[dict[str, Any]] = []
-                for b in bands:
-                    picked.extend(b[:quota])
-                    leftovers.extend(b[quota:])
-                if len(picked) < max_results:
-                    leftovers.sort(key=lambda x: x["distance_m"])
-                    picked.extend(leftovers[: max_results - len(picked)])
-                picked.sort(key=lambda x: x["distance_m"])
-                items = picked[:max_results]
-            else:
-                items = items[:max_results]
+            items = self._osm_preview_items(elements, lat, lon, keyword, max_results)
         except Exception:
             logger.warning("OpenStreetMap Overpass food preview failed", exc_info=True)
             osm_error = "店家資料來源（OpenStreetMap）暫時無法連線，請稍後再試"

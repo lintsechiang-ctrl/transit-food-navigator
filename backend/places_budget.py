@@ -368,7 +368,7 @@ def _google_places_usage() -> Optional[dict[str, Any]]:
 PLACES_SKUS: dict[str, tuple[str, str, int]] = {
     "nearby_enterprise": ("附近美食搜尋＋新店偵測", "SearchNearby", 1000),
     "nearby_atmosphere": ("聚餐模式附近搜尋", "SearchNearby", 1000),
-    "nearby_pro": ("附近搜尋（只用基本欄位）", "SearchNearby", 5000),
+    "nearby_pro": ("附近美食「最近」那一輪（基本欄位）", "SearchNearby", 5000),
     "text_enterprise": ("關鍵字找美食＋新店偵測", "SearchText", 1000),
     "text_atmosphere": ("聚餐模式關鍵字", "SearchText", 1000),
     "text_pro": ("地點搜尋", "SearchText", 5000),
@@ -377,6 +377,19 @@ PLACES_SKUS: dict[str, tuple[str, str, int]] = {
 DEFAULT_PLACES_SKU = "nearby_enterprise"
 LEGACY_PLACES_KEY = "places_budget:v1"  # the old single shared counter
 PLACES_METHODS = ("SearchNearby", "SearchText", "GetPlace")
+
+
+BILLING_STOP_MESSAGE = "Google 帳單出現 Places 費用，本月已自動停用 Google 地圖查詢（改用免費來源），請到設定頁查看帳單對帳"
+
+
+def places_billing_stop() -> bool:
+    """The billing export shows Places costing money this month: stop every Places call."""
+    try:
+        from backend.billing_export import get_billing_usage, places_charged  # lazy: avoids import cycle
+
+        return places_charged(get_billing_usage())
+    except Exception:
+        return False
 
 
 def places_sku_for(kind: str, tier: str) -> str:
@@ -445,8 +458,6 @@ class PlacesBudgets:
         for key, (_label, m, free) in PLACES_SKUS.items():
             if m != method:
                 continue
-            if key == "nearby_pro" and not config.PLACES_PRO_ONLY_NEARBY:
-                continue  # never used unless the Pro-only switch is on
             frees.append(free)
         return frees
 
@@ -462,12 +473,13 @@ class PlacesBudgets:
         return self.skus.get(sku or DEFAULT_PLACES_SKU) or self.skus[DEFAULT_PLACES_SKU]
 
     def try_consume(self, calls: int = 1, sku: Optional[str] = None, now: Optional[datetime] = None) -> bool:
+        if calls > 0 and places_billing_stop():
+            return False
         return self._budget(sku).try_consume(calls, now=now)
 
     def require(self, calls: int = 1, sku: Optional[str] = None) -> None:
-        budget = self._budget(sku)
-        if not budget.try_consume(calls):
-            raise PlacesBudgetExceeded(budget.exhausted_message(), sku or DEFAULT_PLACES_SKU)
+        if not self.try_consume(calls, sku=sku):
+            raise PlacesBudgetExceeded(self.exhausted_message(sku), sku or DEFAULT_PLACES_SKU)
 
     def reserve(self, wants: dict[str, int]) -> Optional[str]:
         """Reserve calls on several SKUs, all or nothing. Returns the SKU that is spent, or None."""
@@ -481,9 +493,13 @@ class PlacesBudgets:
         return None
 
     def blocked_here(self, sku: Optional[str] = None) -> bool:
+        if places_billing_stop():
+            return False  # the other host stops too: don't send the request there
         return self._budget(sku).blocked_here()
 
     def exhausted_message(self, sku: Optional[str] = None) -> str:
+        if places_billing_stop():
+            return BILLING_STOP_MESSAGE
         return self._budget(sku).exhausted_message()
 
     def status(self) -> dict[str, Any]:
@@ -493,7 +509,7 @@ class PlacesBudgets:
             st = budget.status()
             for k in ("google", "total_daily_limit", "total_monthly_limit"):
                 st.pop(k, None)  # reported once per method below
-            in_use = key != "nearby_pro" or bool(config.PLACES_PRO_ONLY_NEARBY)
+            in_use = True
             skus[key] = {**st, "label": label, "method": method, "free_monthly": free, "in_use": in_use}
         tight_key = max(skus, key=lambda k: skus[k]["used_month"] / max(1, skus[k]["monthly_limit"]))
         tight = skus[tight_key]
@@ -509,8 +525,9 @@ class PlacesBudgets:
             "daily_limit": tight["daily_limit"],
             "used_month": tight["used_month"],
             "monthly_limit": tight["monthly_limit"],
-            "exhausted": tight["exhausted"],
+            "exhausted": tight["exhausted"] or places_billing_stop(),
             "tightest": tight_key,
+            "billing_stop": places_billing_stop(),
             "shared": {
                 "configured": shared_counter.configured(),
                 "online": shared_counter.online(),

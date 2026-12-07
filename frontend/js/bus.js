@@ -17,9 +17,11 @@ import {
   state,
   toggleFavoriteRoute,
 } from "./api.js";
-import { getFreshLocation, locationIsDefault, locationStatusText, pickLocationButtonHtml } from "./location.js";
+import { distanceFromLabel, getFreshLocation, locationIsDefault, locationStatusText, pickLocationButtonHtml } from "./location.js";
 import { openAlightModal, openBoardingModal, openStopBoardingModal } from "./alerts.js";
 import { currentLocationPreset, pickPlace } from "./place-picker.js";
+import { THSR_TRANSFER_HINTS } from "./mrt.js";
+import { metroLegTitle, metroStationLabel, viaStopsHtml } from "./plan-format.js";
 
 // Route page: past this, walking to the nearest stop is worse than planning a trip there
 const FAR_STOP_M = 1500;
@@ -717,8 +719,14 @@ function transferPoints(plan) {
   const rides = (plan.legs || []).filter((leg) => leg.type === "bus_pole" || leg.type === "mrt");
   return rides.slice(1).map((leg) => {
     const p = leg.type === "mrt" ? leg.from_station || {} : leg.pole || {};
-    return { name: leg.type === "mrt" ? `捷運${p.name}站` : p.name, lat: p.lat, lon: p.lon };
+    return { name: leg.type === "mrt" ? metroStationLabel(p) : p.name, lat: p.lat, lon: p.lon };
   }).filter((p) => p.name && p.lat != null && p.lon != null);
+}
+
+/** Line badge text: Taipei uses the line id (BL, R…); other cities send a short badge (O, R, C…). */
+function lineBadgeHtml(s) {
+  const dark = s.line === "Y";
+  return `<span class="mrt-code-badge" style="background:${safeHexColor(s.color)};color:${dark ? "#16242b" : "#fff"};">${escapeHtml(s.badge || s.line)}</span>`;
 }
 
 /** "🍜 轉乘時順便吃" buttons: open the food page anchored at each transfer point. */
@@ -739,7 +747,16 @@ function planStripHtml(plan) {
   const parts = (plan.legs || [])
     .map((leg) => {
       if (leg.type === "walk") {
-        return `<span class="strip-walk">🚶${leg.minutes}分</span>`;
+        return leg.minutes ? `<span class="strip-walk">🚶${leg.minutes}分</span>` : "";
+      }
+      if (leg.type === "station_access") {
+        const accIcon = leg.by === "taxi" ? "🚕" : leg.shuttle ? "🚆" : "🚌🚇";
+        return `<span class="strip-bus">${accIcon} ${leg.minutes}分</span>`;
+      }
+      if (leg.type === "intercity_rail") {
+        const icon = leg.mode === "THSR" ? "🚄" : "🚆";
+        const train = leg.estimated ? "" : ` ${escapeHtml(leg.dep_time || "")}`;
+        return `<span class="strip-mrt-wrap">${icon}<span class="strip-mrt">${escapeHtml(leg.origin_name)}→${escapeHtml(leg.dest_name)}${train}</span></span>`;
       }
       if (leg.type === "bus_pole") {
         const rlist = leg.routes || [];
@@ -749,12 +766,7 @@ function planStripHtml(plan) {
       }
       if (leg.type === "mrt") {
         const segs = leg.segments || [];
-        const badges = segs
-          .map(
-            (s) =>
-              `<span class="mrt-code-badge" style="background:${safeHexColor(s.color)};color:${s.line === "Y" ? "#16242b" : "#fff"};">${escapeHtml(s.line)}</span>`
-          )
-          .join("");
+        const badges = segs.map(lineBadgeHtml).join("");
         const from = segs[0]?.from_name || leg.from_station?.name || "";
         const to = segs[segs.length - 1]?.to_name || leg.to_station?.name || "";
         const names = from && to ? ` <span class="strip-mrt">${escapeHtml(from)}→${escapeHtml(to)}</span>` : "";
@@ -798,11 +810,15 @@ function renderMultiModalPlans(data) {
     tMode !== "now" && data.target_label
       ? `<div class="mrt-exit-hint" style="margin-bottom:8px;">📅 ${tMode === "arrive" ? `設定 <strong>${escapeHtml(data.target_label)} 前抵達</strong>（已反推建議出發時間）` : `設定 <strong>${escapeHtml(data.target_label)} 出發</strong>`}・公車與捷運依一般班距估算</div>`
       : "";
-  const summaryBanner = `${defaultOriginWarning}${timeModeBanner}
+  const cityNotes = (data.city?.notices || []).filter(Boolean);
+  const cityBanner = cityNotes.length
+    ? `<div class="mrt-exit-hint" style="margin-bottom:8px;">🏙️ ${cityNotes.map((n) => escapeHtml(n)).join("<br/>")}</div>`
+    : "";
+  const summaryBanner = `${defaultOriginWarning}${timeModeBanner}${cityBanner}
     <div class="plan-results-bar">
       <span><strong>${plans.length}</strong> 套多元方案・${escapeHtml(data.now_time || "")} 更新</span>
       <div class="plan-results-actions">
-        ${directTo && (hasDirectBus || hasAnyBus) ? `<button id="btn-board-alert-plan" class="btn btn-primary btn-sm" type="button">🔔 有車提醒上車</button>` : ""}
+        ${directTo && !data.city && (hasDirectBus || hasAnyBus) ? `<button id="btn-board-alert-plan" class="btn btn-primary btn-sm" type="button">🔔 有車提醒上車</button>` : ""}
         ${directTo ? `<button id="btn-dest-food-plan" class="btn btn-soft btn-sm" type="button">🍜 目的地美食</button>` : ""}
         ${directTo ? `<a class="btn btn-dark btn-sm" href="${buildWalkNavUrl(directTo.lat, directTo.lon, directTo.name)}" target="_blank" rel="noopener">🧭 導航終點</a>` : ""}
         <button id="btn-refresh-direct" class="btn btn-soft btn-sm" type="button">↻ 更新</button>
@@ -828,15 +844,38 @@ function renderMultiModalPlans(data) {
               </div>
             `;
           }
+          if (leg.type === "station_access") {
+            const hint =
+              leg.direction === "from_station" && leg.by !== "taxi" && plan.legs?.some((l) => l.type === "intercity_rail" && l.mode === "THSR")
+                ? THSR_TRANSFER_HINTS[leg.station_id]
+                : null;
+            const accIcon = leg.by === "taxi" ? "🚕" : leg.shuttle ? "🚆" : "🚌🚇";
+            return `
+              <div class="plan-leg-walk">
+                <span>${accIcon} ${escapeHtml(leg.text)}</span>
+                <strong>約 ${leg.minutes} 分</strong>
+              </div>
+              ${hint ? `<div class="mrt-exit-hint">🚉 <strong>${escapeHtml(leg.station_name)}站進市區：</strong>${escapeHtml(hint.text)}</div>` : ""}
+            `;
+          }
           if (leg.type === "intercity_rail") {
             const isThsr = leg.mode === "THSR";
+            const icon = isThsr ? "🚄" : "🚆";
+            const x = leg.transfer;
+            const title = leg.estimated
+              ? `${icon} ${escapeHtml(leg.origin_name)}站 → ${escapeHtml(leg.dest_name)}站（車程約 ${leg.est_ride_min} 分・估算）`
+              : `${icon} ${escapeHtml(leg.train_type || "")} ${escapeHtml(leg.train_no || "")} 次${leg.next_day ? "（明天）" : ""}`;
+            const timeLine = leg.estimated
+              ? `<div class="meta-line" style="margin-top:4px;">⚠️ 暫時取不到時刻表，時間為估算；請按右邊按鈕查實際班次</div>`
+              : `<div style="margin-top:4px;"><strong style="font-size:14.5px;">${escapeHtml(leg.dep_time)} ${escapeHtml(leg.origin_name)}站 → ${escapeHtml(leg.arr_time)} ${escapeHtml(leg.dest_name)}站</strong>・車程 ${leg.ride_min} 分</div>
+                 ${x ? `<div class="meta-line" style="margin-top:2px;">🔁 ${escapeHtml(x.leg1.arr_time)} 在<strong>${escapeHtml(x.station.name)}站</strong>下車，等 ${x.wait_min} 分轉 ${escapeHtml(x.leg2.train_type)} ${escapeHtml(x.leg2.train_no)} 次（${escapeHtml(x.leg2.dep_time)} 開）</div>` : ""}`;
             return `
               <div class="plan-leg-mrt">
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-                  <strong>${isThsr ? "🚄" : "🚆"} ${escapeHtml(leg.origin_name)}站 → ${escapeHtml(leg.dest_name)}站（車程約 ${leg.est_ride_min} 分）</strong>
+                  <strong>${title}</strong>
                   <button class="btn btn-primary btn-sm js-open-intercity-rail" data-mode="${escapeHtml(leg.mode)}" data-orig="${escapeHtml(leg.origin_id)}" data-dest="${escapeHtml(leg.dest_id)}" data-date="${escapeHtml(leg.target_date || data.target_date || "")}" type="button">${isThsr ? "🚄 查高鐵班次與票價" : "🚆 查台鐵班次與票價"}</button>
                 </div>
-                <div class="meta-line" style="margin-top:4px;">起點距${escapeHtml(leg.origin_name)}站約 ${((leg.origin_dist_m || 0) / 1000).toFixed(1)} 公里・終點距${escapeHtml(leg.dest_name)}站約 ${((leg.dest_dist_m || 0) / 1000).toFixed(1)} 公里</div>
+                ${timeLine}
               </div>
             `;
           }
@@ -847,7 +886,7 @@ function renderMultiModalPlans(data) {
               .map(
                 (s) => `
               <div class="mrt-seg-row">
-                <span class="mrt-code-badge" style="background:${safeHexColor(s.color)};color:${s.line === "Y" ? "#16242b" : "#fff"};">${escapeHtml(s.line)}</span>
+                ${lineBadgeHtml(s)}
                 <span><strong>${escapeHtml(s.from_name)}</strong> → <strong>${escapeHtml(s.to_name)}</strong></span>
                 <span class="meta-line" style="margin:0;">（${s.stops}站・約${s.est_min}分・往${escapeHtml(s.headsign)}）</span>
               </div>
@@ -860,10 +899,10 @@ function renderMultiModalPlans(data) {
             return `
               <div class="plan-leg-mrt">
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-                  <strong>🚇 捷運（${escapeHtml(leg.wait_text || "")}・車程約 ${leg.ride_min} 分）</strong>
+                  <strong>${metroLegTitle(leg)}（${escapeHtml(leg.wait_text || "")}・車程約 ${leg.ride_min} 分）</strong>
                   <div style="display:flex;gap:6px;">
-                    <a class="btn btn-outline btn-sm" href="${buildWalkNavUrl(fromSt.lat, fromSt.lon, fromSt.name + "捷運站")}" target="_blank" rel="noopener">🧭 導航去進站</a>
-                    <button class="btn btn-soft btn-sm js-plan-open-mrt" data-uid="${escapeHtml(fromSt.uid || "")}" type="button">🚇 看進站倒數</button>
+                    <a class="btn btn-outline btn-sm" href="${buildWalkNavUrl(fromSt.lat, fromSt.lon, metroStationLabel(fromSt))}" target="_blank" rel="noopener">🧭 導航去進站</a>
+                    <button class="btn btn-soft btn-sm js-plan-open-mrt" data-sys="${escapeHtml(fromSt.system || "TRTC")}" data-uid="${escapeHtml(fromSt.uid || "")}" type="button">🚇 看進站倒數</button>
                   </div>
                 </div>
                 ${segsHtml}
@@ -896,7 +935,7 @@ function renderMultiModalPlans(data) {
                 const aIdx = routesForAlight.length;
                 routesForAlight.push(r);
                 return `
-              <div class="route-row js-direct-open-route ${rIdx >= ROUTES_PREVIEW_COUNT ? "route-extra" : ""} ${isMissed(r) ? "is-missed" : ""}" data-route="${escapeHtml(r.route_key)}" data-gb="${escapeHtml(r.go_back || r.dest_go_back)}">
+              <div class="route-row ${r.nationwide ? "" : "js-direct-open-route"} ${rIdx >= ROUTES_PREVIEW_COUNT ? "route-extra" : ""} ${isMissed(r) ? "is-missed" : ""}" data-route="${escapeHtml(r.route_key)}" data-gb="${escapeHtml(r.go_back || r.dest_go_back)}">
                 <div style="display:flex;align-items:flex-start;gap:10px;min-width:0;flex:1;">
                   ${etaPillHtml(r.eta)}
                   <div style="min-width:0;flex:1;">
@@ -911,13 +950,18 @@ function renderMultiModalPlans(data) {
                       搭 <strong>${r.stops_count}</strong> 站（約 ${r.est_ride_min} 分）→ 下車：<strong>${escapeHtml(r.dest_stop_name)}</strong>
                     </div>
                     ${outlierNote(r)}
+                    ${viaStopsHtml(r)}
                     ${r.approaching_bus ? `<div>${crowdBadgeHtml(r.approaching_bus)}</div>` : ""}
                   </div>
                 </div>
-                <div style="display:flex;flex-direction:column;align-items:flex-end;gap:5px;flex-shrink:0;">
+                ${
+                  r.nationwide
+                    ? ""
+                    : `<div style="display:flex;flex-direction:column;align-items:flex-end;gap:5px;flex-shrink:0;">
                   <button class="btn btn-outline btn-sm js-route-alight" data-aidx="${aIdx}" type="button">🎯 下車提醒</button>
                   <span style="color:var(--brand);font-weight:700;font-size:12px;">站序 ›</span>
-                </div>
+                </div>`
+                }
               </div>
             `;
               })
@@ -977,7 +1021,9 @@ function renderMultiModalPlans(data) {
                   ? `<div class="plan-arrive-at" style="${plan.is_past_departure ? "color:var(--danger-text);font-weight:700;" : "font-weight:700;"}">${plan.is_past_departure ? "⚠️ 建議已過" : `建議 ${escapeHtml(plan.departure_time || "")} 出發`}</div><div class="meta-line" style="margin:0;font-size:11px;">${escapeHtml(plan.arrival_time || "")} 抵達</div>`
                   : tMode === "depart"
                   ? `<div class="plan-arrive-at">${escapeHtml(plan.departure_time || "")} → ${escapeHtml(plan.arrival_time || "")}${plan.crosses_midnight ? "(隔日)" : ""}</div>`
-                  : `<div class="plan-arrive-at">${escapeHtml(plan.arrival_time || "")} 抵達</div>`
+                  : plan.next_day
+                  ? `<div class="plan-arrive-at" style="font-weight:700;">明天 ${escapeHtml(plan.departure_time || "")} 出發</div><div class="meta-line" style="margin:0;font-size:11px;">${escapeHtml(plan.arrival_time || "")} 抵達</div>`
+                  : `<div class="plan-arrive-at">${escapeHtml(plan.arrival_time || "")}${plan.crosses_midnight ? "(隔日)" : ""} 抵達</div>`
               }
               <div class="plan-chevron" aria-hidden="true">▾</div>
             </div>
@@ -1125,7 +1171,7 @@ function renderMultiModalPlans(data) {
   resultsEl.querySelectorAll(".js-plan-open-mrt").forEach((btn) => {
     btn.addEventListener("click", () => {
       window.dispatchEvent(
-        new CustomEvent("twtf:open-mrt", { detail: { system: "TRTC", uid: btn.dataset.uid } })
+        new CustomEvent("twtf:open-mrt", { detail: { system: btn.dataset.sys || "TRTC", uid: btn.dataset.uid } })
       );
     });
   });
@@ -1570,7 +1616,7 @@ function renderDirectionDetail(route, curDir, scrollNearest = false) {
           </div>
           ${etaPillHtml(rec.eta)}
         </div>
-        <div class="meta-line">📍 站牌位置：${escapeHtml(rec.address || "請見地圖綠點位置")}${rec.distance_m != null ? `・距你 ${formatDistance(rec.distance_m)}` : ""}</div>
+        <div class="meta-line">📍 站牌位置：${escapeHtml(rec.address || "請見地圖綠點位置")}${rec.distance_m != null ? `・${escapeHtml(distanceFromLabel())} ${formatDistance(rec.distance_m)}` : ""}</div>
         ${locationIsDefault() ? `<div class="loc-status is-warn">${escapeHtml(locationStatusText())}・「最近站牌」是依預設位置算的 ${pickLocationButtonHtml()}</div>` : ""}
         ${
           rec.distance_m != null && rec.distance_m > FAR_STOP_M

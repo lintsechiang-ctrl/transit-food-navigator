@@ -30,7 +30,7 @@ const railOdState = {
 };
 
 // Official transfer tips for all 12 THSR stations (many are outside city centers)
-const THSR_TRANSFER_HINTS = {
+export const THSR_TRANSFER_HINTS = {
   "0990": { text: "三鐵共構：可轉乘台北捷運板南線（BL22）與台鐵南港站", link: { kind: "mrt", sys: "TRTC", uid: "BL22", label: "🚇 看北捷南港站" } },
   "1000": { text: "四鐵共構：可轉乘台北捷運紅／藍線、台鐵台北站與機捷 A1", link: { kind: "mrt", sys: "TRTC", uid: "BL12", label: "🚇 看北捷台北車站" } },
   "1010": { text: "三鐵共構：可轉乘台北捷運板南線／環狀線與台鐵板橋站", link: { kind: "mrt", sys: "TRTC", uid: "BL07", label: "🚇 看北捷板橋站" } },

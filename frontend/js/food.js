@@ -26,7 +26,7 @@ import {
   toggleFavorite,
   unmarkEaten,
 } from "./food-personal.js";
-import { getFreshLocation, locationIsDefault, locationStatusText, pickLocationButtonHtml } from "./location.js";
+import { distanceFromLabel, getFreshLocation, locationIsDefault, locationStatusText, pickLocationButtonHtml } from "./location.js";
 import { getSignedInUser } from "./sync.js";
 
 const MODE_STORAGE_KEY = "twtf_food_mode_choice";
@@ -76,7 +76,10 @@ function searchSignature() {
 }
 let showOtherPlaces = false;
 let openOnlyFilter = false;
-let foldMallAddress = false;
+// Fold big same-building clusters (food courts / malls) by default so one building can't fill the list
+let foldMallAddress = true;
+const MALL_FOLD_MIN = 5; // shops at one street number before it counts as a cluster
+const MALL_FOLD_KEEP = 3; // shops still shown per cluster while folded
 let showFoodMap = false;
 let foodMapInstance = null;
 function destroyFoodMap() {
@@ -196,7 +199,7 @@ function sourceNoteHtml(data) {
   }
   const fallback = data.places_error ? "Google 暫時無法查詢，" : "";
   const stale = data.osm_stale ? `<div class="food-source-note">🕘 ${escapeHtml(data.osm_error || "顯示較舊資料")}</div>` : "";
-  return `${stale}<div class="food-source-note">${fallback}資料來源：OpenStreetMap（免費圖資，店家可能不完整或已歇業，建議點「AI 驗證」確認）</div>`;
+  return `${stale}<div class="food-source-note">${fallback}資料來源：© OpenStreetMap 貢獻者（ODbL 授權免費圖資，店家可能不完整或已歇業，建議點「AI 驗證」確認）</div>`;
 }
 
 const FILTERS_OPEN_KEY = "twtf_food_filters_open";
@@ -591,6 +594,7 @@ function placeCardHtml(row, idx) {
     : "";
   const facts = [];
   if (p.rating != null) facts.push(`⭐ <strong>${Number(p.rating).toFixed(1)}</strong><span class="food-fact-sub">（${(p.review_count ?? 0).toLocaleString()}）</span>`);
+  else if (p.basic_info) facts.push(`<span class="food-fact-sub" title="最近店家這一輪只取基本資料（省額度），評分可在店家詳細或 Google 地圖查看">⭐ 未取評分</span>`);
   facts.push(
     p.walk_source === "route"
       ? `🚶 <strong>${p.walk_min}</strong> 分<span class="food-fact-sub">・${p.walk_m}m</span>`
@@ -788,31 +792,29 @@ function renderPlaceList(listEl, data) {
   const shownAll = sortRows(matched);
   const rest = sortRows(others);
 
-  // Detect if a single mall/building floods the top list (>= 5 shops at the same street number)
+  // Detect malls / food courts flooding the list (>= MALL_FOLD_MIN shops at the same street number)
   const bCounts = new Map();
   for (const r of shownAll) {
     const bk = buildingKey(r.place.address);
     if (bk) bCounts.set(bk, (bCounts.get(bk) || 0) + 1);
   }
-  let topBuilding = "";
-  let topBuildingCount = 0;
-  for (const [bk, cnt] of bCounts.entries()) {
-    if (cnt >= 5 && cnt > topBuildingCount) {
-      topBuilding = bk;
-      topBuildingCount = cnt;
-    }
-  }
+  const clusters = [...bCounts.entries()].filter(([, cnt]) => cnt >= MALL_FOLD_MIN).sort((a, b) => b[1] - a[1]);
+  const clusterSet = new Set(clusters.map(([bk]) => bk));
+  const topBuilding = clusters.length ? clusters[0][0] : "";
+  const clusterShopCount = clusters.reduce((sum, [, cnt]) => sum + cnt, 0);
 
   let shown = shownAll;
   let foldedMallRows = [];
-  if (foldMallAddress && topBuilding) {
-    let kept = 0;
+  if (foldMallAddress && clusters.length) {
+    const kept = new Map();
     shown = [];
     for (const r of shownAll) {
-      if (buildingKey(r.place.address) === topBuilding) {
-        if (kept < 3) {
+      const bk = buildingKey(r.place.address);
+      if (bk && clusterSet.has(bk)) {
+        const n = kept.get(bk) || 0;
+        if (n < MALL_FOLD_KEEP) {
           shown.push(r);
-          kept += 1;
+          kept.set(bk, n + 1);
         } else {
           foldedMallRows.push(r);
         }
@@ -821,6 +823,7 @@ function renderPlaceList(listEl, data) {
       }
     }
   }
+  const clusterLabel = clusters.length > 1 ? `${clusters.length} 棟共 ${clusterShopCount} 家` : `${topBuilding} ${clusterShopCount} 家`;
   const combinedRest = foldedMallRows.length ? [...foldedMallRows, ...rest] : rest;
   lastPlaces = [...shown, ...combinedRest].map((r) => r.place);
 
@@ -832,7 +835,7 @@ function renderPlaceList(listEl, data) {
       <button class="chip js-food-lucky" type="button">🎲 幫我抽一家</button>
       ${
         topBuilding
-          ? `<button class="chip js-food-fold-mall ${foldMallAddress ? "active" : ""}" type="button">🏢 ${foldMallAddress ? "展開" : "摺疊"}同棟（${escapeHtml(topBuilding)} ${topBuildingCount} 家）</button>`
+          ? `<button class="chip js-food-fold-mall ${foldMallAddress ? "active" : ""}" type="button">🏢 ${foldMallAddress ? "展開" : "摺疊"}同棟（${escapeHtml(clusterLabel)}）</button>`
           : ""
       }
     </div>
@@ -870,7 +873,7 @@ function renderPlaceList(listEl, data) {
   if (data.mode === "google_places" && !data.expanded && !kwVal && (data.places || []).length >= 20) {
     html += `
       <div class="food-source-note" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-        <span>商圈店家密集（單次最多列 40 家），想看更多美食街／巷弄可免費補漏或掃描周邊</span>
+        <span>商圈店家密集（單次最多列 60 家），想看更多美食街／巷弄可免費補漏或掃描周邊</span>
         <span style="display:flex;gap:6px;flex-wrap:wrap;">
           ${!osmSup ? `<button class="btn btn-soft btn-sm js-food-osm-extra" type="button">🗺️ 免費補齊巷弄（0 額度）</button>` : ""}
           <button class="btn btn-outline btn-sm js-food-scan-more" type="button">🔎 掃描周邊更多</button>
@@ -1115,7 +1118,7 @@ function personalRowHtml(p, idx, kind, extra) {
       <div class="food-card-title"><span class="food-card-name">${escapeHtml(p.name)}</span>${savedOpenBadge(p)}</div>
       <div class="food-facts">
         ${p.rating != null ? `<span class="food-fact">⭐ ${Number(p.rating).toFixed(1)}</span><span class="food-dot">・</span>` : ""}
-        <span class="food-fact">📍 距${locationIsDefault() ? "預設位置" : "你"} ${distanceText(p)}</span>
+        <span class="food-fact">📍 ${escapeHtml(distanceFromLabel())} ${distanceText(p)}</span>
         ${extra ? `<span class="food-dot">・</span><span class="food-fact">${escapeHtml(extra)}</span>` : ""}
       </div>
       ${closureWarningHtml(extrasCache.get(placeKey(p))?.closure_flag)}

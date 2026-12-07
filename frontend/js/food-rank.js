@@ -227,7 +227,8 @@ export function mismatchReasons(place, mode, info) {
     else if (info.state === "closing_soon" && info.minsLeft < 20) reasons.push("快打烊了");
     if (price != null && price > 250) reasons.push("價位偏高");
   } else if (mode === "gathering") {
-    if (place.rating == null || place.rating < 4.2) reasons.push("評分未達 4.2");
+    if (place.basic_info && place.rating == null) reasons.push("沒有評分資料");
+    else if (place.rating == null || place.rating < 4.2) reasons.push("評分未達 4.2");
     else if ((place.review_count ?? 0) < 100) reasons.push("評論數偏少");
     if (price != null && price < 300) reasons.push("偏平價");
     if (info.state === "closed") reasons.push("現在沒營業");

@@ -5,3 +5,4 @@ requests==2.32.*
 python-dotenv==1.2.*
 cryptography>=42.0
 google-cloud-firestore==2.19.*
+google-auth>=2.30,<3  # used directly (billing_export, google_usage, user_sync); was only pulled in by firestore

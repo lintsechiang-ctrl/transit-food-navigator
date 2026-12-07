@@ -76,14 +76,24 @@ class AutoCalibrationTests(unittest.TestCase):
     def test_calibrate_counter_settled_replaces_prior_but_keeps_today(self) -> None:
         from backend.shared_budget import calibrate_counter
 
-        # Inflated legacy seed (118) vs settled prior days (8) + today's real-time calls (3) -> 11
+        # Inflated legacy seed (118) vs settled prior days (8) + today's real-time calls (3) -> 11 + margin 3
         doc = {"month": "2026-12", "day": "2026-12-06", "month_count": 118, "day_count": 3, "hosts": {}}
         new_doc, changed = calibrate_counter(
             doc, day="2026-12-06", month="2026-12", billed_prior=8, billed_today=1, billed_total=9, allow_down=True
         )
         self.assertTrue(changed)
-        self.assertEqual(new_doc["month_count"], 11)
+        self.assertEqual(new_doc["month_count"], 14)
         self.assertEqual(new_doc["day_count"], 3)
+        self.assertEqual(new_doc["calibrated_down_day"], "2026-12-06")
+        self.assertEqual(new_doc["calibrated_down_from"], 118)
+
+        # At most once a day: a second lowering the same day is refused
+        again, changed_again = calibrate_counter(
+            {**new_doc, "month_count": 60}, day="2026-12-06", month="2026-12",
+            billed_prior=8, billed_today=1, billed_total=9, allow_down=True,
+        )
+        self.assertFalse(changed_again)
+        self.assertEqual(again["month_count"], 60)
 
         # Undercounted counter (158) vs settled prior days (181) + today (4) -> 185
         doc2 = {"month": "2026-12", "day": "2026-12-06", "month_count": 158, "day_count": 4, "hosts": {}}
@@ -93,6 +103,25 @@ class AutoCalibrationTests(unittest.TestCase):
         self.assertTrue(changed2)
         self.assertEqual(new_doc2["month_count"], 185)
         self.assertEqual(new_doc2["day_count"], 4)
+
+    def test_small_gaps_are_not_lowered(self) -> None:
+        from backend.shared_budget import calibrate_counter
+
+        # 262 vs bill 199 + today 55 (+ margin 6 = 260): within max(5, 5%) -> leave it alone
+        doc = {"month": "2026-12", "day": "2026-12-07", "month_count": 262, "day_count": 55, "hosts": {}}
+        _new, changed = calibrate_counter(
+            doc, day="2026-12-07", month="2026-12", billed_prior=199, billed_today=47, billed_total=246, allow_down=True
+        )
+        self.assertFalse(changed)
+
+    def test_counter_calls_keep_the_calibration_notes(self) -> None:
+        from backend.shared_budget import next_counter
+
+        doc = {"month": "2026-12", "day": "2026-12-06", "month_count": 14, "day_count": 3, "hosts": {},
+               "calibrated_down_day": "2026-12-06", "calibrated_at": 1}
+        _ok, new_doc, _write = next_counter(doc, 1, day="2026-12-06", month="2026-12", daily_limit=99, monthly_limit=999)
+        self.assertEqual(new_doc["calibrated_down_day"], "2026-12-06")
+        self.assertEqual(new_doc["month_count"], 15)
 
     def test_calibrate_counter_unsettled_only_adjusts_upward(self) -> None:
         from backend.shared_budget import calibrate_counter
@@ -105,23 +134,20 @@ class AutoCalibrationTests(unittest.TestCase):
         self.assertFalse(changed)
         self.assertEqual(new_doc["month_count"], 118)
 
-        # But if billed_total > counter, still raises upward to 181
+        # But if the bill is ahead, still raises: billed days 181 + today's live 2 -> 183
         doc2 = {"month": "2026-12", "day": "2026-12-06", "month_count": 158, "day_count": 2, "hosts": {}}
         new_doc2, changed2 = calibrate_counter(
             doc2, day="2026-12-06", month="2026-12", billed_prior=181, billed_today=0, billed_total=181, allow_down=False
         )
         self.assertTrue(changed2)
-        self.assertEqual(new_doc2["month_count"], 181)
+        self.assertEqual(new_doc2["month_count"], 183)
 
-    def test_calibrate_shared_counters_uses_exported_until_cutoff(self) -> None:
-        from unittest import mock
-        from backend.shared_budget import shared_counter
-
-        now_dt = datetime(2026, 12, 6, 19, 30, tzinfo=be.TAIPEI_TZ)
-        exported_after_midnight = str(datetime(2026, 12, 6, 17, 0, tzinfo=be.TAIPEI_TZ).timestamp())
-        billing = {
+    @staticmethod
+    def _billing(now_dt: datetime, **over) -> dict:
+        b = {
             "status": "ok",
-            "exported_until": exported_after_midnight,
+            "exported_until": str(now_dt.replace(hour=17, minute=0).timestamp()),
+            "usage_until": str(now_dt.replace(hour=13, minute=0).timestamp()),
             "days": [
                 {"day": "2026-12-05", "nearby_enterprise": 181, "nearby_atmosphere": 8},
                 {"day": "2026-12-06", "text_pro": 1},
@@ -131,7 +157,16 @@ class AutoCalibrationTests(unittest.TestCase):
                 "nearby_atmosphere": {"amount": 8},
                 "text_pro": {"amount": 9},
             },
+            "net_cost": 0,
+            "charge": 0,
         }
+        b.update(over)
+        return b
+
+    def _run(self, billing: dict, now_dt: datetime, official: int = 0) -> tuple[dict, dict]:
+        from unittest import mock
+        from backend.shared_budget import shared_counter
+
         calls: dict[str, dict] = {}
 
         def fake_cal(key: str, **kw):
@@ -141,14 +176,69 @@ class AutoCalibrationTests(unittest.TestCase):
         with (
             mock.patch.object(shared_counter, "online", return_value=True),
             mock.patch.object(shared_counter, "calibrate", side_effect=fake_cal),
+            mock.patch.object(shared_counter, "read", return_value={}),
+            mock.patch.object(pb.places_budget, "method_usage", return_value={"today": 0, "month": official}),
         ):
             out = be.calibrate_shared_counters(billing, now=now_dt)
+        return calls, out
 
+    def test_calibrate_shared_counters_splits_settled_days(self) -> None:
+        now_dt = datetime(2026, 12, 6, 19, 30, tzinfo=be.TAIPEI_TZ)
+        calls, out = self._run(self._billing(now_dt), now_dt, official=0)
         self.assertTrue(calls["places_nearby_enterprise"]["allow_down"])
         self.assertEqual(calls["places_nearby_enterprise"]["billed_prior"], 181)
         self.assertEqual(calls["places_nearby_enterprise"]["billed_today"], 0)
         self.assertEqual(calls["places_text_pro"]["billed_today"], 1)
         self.assertIn("nearby_enterprise", out)
+
+    def test_each_guard_blocks_lowering_but_not_raising(self) -> None:
+        now_dt = datetime(2026, 12, 6, 19, 30, tzinfo=be.TAIPEI_TZ)
+        early = datetime(2026, 12, 6, 2, 0, tzinfo=be.TAIPEI_TZ)
+        old_export = str(datetime(2026, 12, 4, 6, 0, tzinfo=be.TAIPEI_TZ).timestamp())
+        cases = {
+            "yesterday not fully in the bill": (self._billing(now_dt, usage_until=str(now_dt.replace(hour=1).timestamp())), now_dt),
+            "no coverage info (older cloud)": (self._billing(now_dt, usage_until=None), now_dt),
+            "bill older than 36 h": (self._billing(now_dt, exported_until=old_export), now_dt),
+            "first days of the month": (self._billing(now_dt), now_dt.replace(day=2)),
+            "unknown SKU": (self._billing(now_dt, month={"other:Autocomplete": {"amount": 4}}), now_dt),
+            "charged": (self._billing(now_dt, charge=3.2), now_dt),
+            "before 03:00": (self._billing(early, usage_until=str(early.timestamp())), early),
+        }
+        for name, (billing, when) in cases.items():
+            with self.subTest(name):
+                calls, _ = self._run(billing, when, official=0)
+                self.assertTrue(calls, name)
+                self.assertFalse(any(kw["allow_down"] for kw in calls.values()), name)
+
+    def test_lowering_never_goes_below_cloud_monitoring(self) -> None:
+        now_dt = datetime(2026, 12, 6, 19, 30, tzinfo=be.TAIPEI_TZ)
+        # Google's own count says 400 calls per method, the bill far less: don't lower anything
+        calls, _ = self._run(self._billing(now_dt), now_dt, official=400)
+        self.assertFalse(any(kw["allow_down"] for kw in calls.values()))
+
+
+class ChargeStopTests(unittest.TestCase):
+    def test_summary_counts_trial_credits_as_charge(self) -> None:
+        rows = [{"sku": "Nearby Search Enterprise", "day": "2026-12-05", "amount": "1200", "cost": "40",
+                 "credits": "-40", "credits_kept": "0", "currency": "TWD", "exported": "1", "usage_until": "1796500000"}]
+        out = be.summarize(rows)
+        self.assertEqual(out["net_cost"], 0)
+        self.assertEqual(out["charge"], 40)
+        self.assertEqual(out["usage_until"], 1796500000.0)
+        self.assertTrue(be.places_charged({"status": "ok", **out}))
+        self.assertFalse(be.places_charged({"status": "ok", "net_cost": 0, "charge": 0}))
+        self.assertTrue(be.places_charged({"status": "ok", "net_cost": 2}))  # older cloud without "charge"
+
+    def test_charge_stops_every_places_call(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(pb, "places_billing_stop", return_value=True):
+            self.assertFalse(pb.places_budget.try_consume(1, sku="text_pro"))
+            self.assertFalse(pb.places_budget.blocked_here("nearby_enterprise"))
+            with self.assertRaises(pb.PlacesBudgetExceeded) as ctx:
+                pb.places_budget.require(1, sku="nearby_enterprise")
+            self.assertIn("帳單", str(ctx.exception))
+        self.assertTrue(pb.places_budget.try_consume(0))
 
 
 if __name__ == "__main__":

@@ -80,8 +80,9 @@ class QuotaFailoverFlagTests(_SharedStore):
             self.assertTrue(pb.places_budget.blocked_here())
 
     def test_not_blocked_here_when_shared_total_is_spent(self) -> None:
-        # SearchNearby's two Enterprise SKUs: 200 + 200 calls a day for both hosts together
-        official = {"today": 400, "month": 500, "by_method": {"SearchNearby": {"today": 400, "month": 500}}}
+        # SearchNearby's SKUs (2 Enterprise + Pro) together, both hosts: the method's whole daily cap
+        cap_day = pb.places_budget.method_cap("SearchNearby")[0]
+        official = {"today": cap_day, "month": cap_day + 100, "by_method": {"SearchNearby": {"today": cap_day, "month": cap_day + 100}}}
         with self.limits(1, 10), mock.patch.object(pb.places_budget, "_official", return_value=official):
             pb.places_budget.try_consume(1)
             self.assertFalse(pb.places_budget.blocked_here())  # the other host is out too

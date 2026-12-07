@@ -15,6 +15,7 @@ import {
 import {
   bearingDeg,
   compassNeedsPermission,
+  distanceFromLabel,
   distanceM,
   enableCompass,
   getFreshLocation,
@@ -656,7 +657,7 @@ function renderStopsSheet() {
                 <span class="dir-badge">${escapeHtml(pole.compass?.arrow || "")} ${escapeHtml(pole.compass?.label || "")}</span>
               </div>
               <div class="meta-line">
-                📍 距你 ${pole.distance_m}m（走路約 ${pole.walk_min} 分）${pole.address ? `｜${escapeHtml(pole.address)}` : ""}
+                📍 ${escapeHtml(distanceFromLabel())} ${pole.distance_m}m（走路約 ${pole.walk_min} 分）${pole.address ? `｜${escapeHtml(pole.address)}` : ""}
               </div>
               ${hasOpp ? `<div class="meta-line" style="color:var(--danger-text);">⚠️ 對向另有同名站牌，請確認下個經過站或按路線鎖定</div>` : ""}
             </div>

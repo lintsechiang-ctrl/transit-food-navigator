@@ -1,0 +1,1 @@
+osmium==4.3.*  # 只給 tools/build_osm_food.py 建置本機 OSM 店家資料用；雲端執行不需要

@@ -264,6 +264,12 @@ export function locationIsDefault() {
   return !state.hasRealGps && state.gpsStatus !== "manual";
 }
 
+/** "距你" / "距預設位置" / "距「picked place」": what distances to the user are measured from. */
+export function distanceFromLabel() {
+  if (state.gpsStatus === "manual") return `距「${state.manualPlaceName || "你選的位置"}」`;
+  return locationIsDefault() ? "距預設位置" : "距你";
+}
+
 /** Use a picked place as "my location" for this visit (GPS denied / unavailable indoors). */
 export function setManualLocation({ name, lat, lon }) {
   state.userLat = lat;

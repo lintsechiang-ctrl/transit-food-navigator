@@ -168,3 +168,84 @@ test("sw.js calls event.waitUntil synchronously inside fetch handler", async () 
   const res = await responded;
   assert.equal(res.fromCache, true);
 });
+
+test("plan-format labels city metro legs and folds city bus stops", async () => {
+  const pf = await import("../frontend/js/plan-format.js");
+  assert.equal(pf.metroStationLabel({ name: "美麗島", system: "KRTC" }), "捷運美麗島站");
+  assert.equal(pf.metroStationLabel({ name: "環北站", system: "TYMC" }), "機捷環北站");
+  assert.equal(pf.metroStationLabel({ name: "駁二蓬萊", system: "KLRT" }), "輕軌駁二蓬萊站");
+  assert.equal(pf.metroLegTitle({ segments: [{ line: "KL_C" }] }), "🚈 輕軌");
+  assert.equal(pf.metroLegTitle({ segments: [{ line: "KR_O" }, { line: "KL_C" }] }), "🚇 捷運＋輕軌");
+  assert.equal(pf.metroLegTitle({ segments: [{ line: "BL" }] }), "🚇 捷運");
+  const html = pf.viaStopsHtml({ nationwide: true, stops_count: 2, via_stops: ["甲", "<乙>", "丙"] });
+  assert.match(html, /經過 2 站/);
+  assert.match(html, /&lt;乙&gt;/);
+  assert.equal(pf.viaStopsHtml({ nationwide: false, via_stops: ["甲", "乙"] }), "");
+});
+
+// ---- food-rank: opening hours, price and mode rules (pure functions) ----
+const MON = 1 * 1440; // Monday 00:00 as minute of week
+
+test("openInfo: open, closing soon, closed with next opening, past midnight and 24h", () => {
+  const lunch = { hours: { spans: [[MON + 11 * 60, MON + 14 * 60]] } };
+  assert.equal(rank.openInfo(lunch, MON + 12 * 60).state, "open");
+  assert.match(rank.openInfo(lunch, MON + 12 * 60).label, /14:00 打烊/);
+  assert.equal(rank.openInfo(lunch, MON + 13 * 60 + 30).state, "closing_soon");
+  const closed = rank.openInfo(lunch, MON + 15 * 60);
+  assert.equal(closed.state, "closed");
+  assert.match(closed.label, /週一 11:00 開門|下週|11:00 開門/);
+  // Google splits a late-night shop into Mon 18:00–24:00 + Tue 00:00–02:00: one span ending 02:00
+  const night = { hours: { spans: [[MON + 18 * 60, MON + 1440], [MON + 1440, MON + 1440 + 120]] } };
+  const late = rank.openInfo(night, MON + 23 * 60);
+  assert.equal(late.state, "open");
+  assert.equal(late.minsLeft, 180);
+  assert.equal(rank.openInfo({ hours: { always_open: true, spans: [] } }, 0).label, "24 小時營業");
+  assert.equal(rank.openInfo({ business_status: "CLOSED_TEMPORARILY" }, 0).label, "暫停營業");
+  assert.equal(rank.openInfo({ open_now: true }, 0).state, "open");
+  assert.equal(rank.openInfo({}, 0).state, "unknown");
+});
+
+test("effectiveHours prefers dated holiday hours only while they are valid", () => {
+  const now = Date.UTC(2026, 11, 7, 4, 0); // 2026-12-07 12:00 Taipei
+  const hours = {
+    spans: [[MON, MON + 60]],
+    current: { spans: [[0, 10]], valid_until: now / 1000 + 3600, special_dates: ["2026-12-07"] },
+  };
+  const eff = rank.effectiveHours(hours, now);
+  assert.deepEqual(eff.spans, [[0, 10]]);
+  assert.equal(eff.special, true);
+  assert.deepEqual(rank.effectiveHours(hours, now + 2 * 3600 * 1000).spans, [[MON, MON + 60]]);
+  assert.equal(rank.effectiveHours({ spans: [] }), null);
+});
+
+test("pricePerPerson uses range, then level, then the AI note", () => {
+  assert.equal(rank.pricePerPerson({ price_from: 200, price_to: 400 }), 300);
+  assert.equal(rank.pricePerPerson({ price_level: 2 }), 350);
+  assert.equal(rank.pricePerPerson({ dish_note: { price_from: 100, price_to: 200 } }), 150);
+  assert.equal(rank.pricePerPerson({}), null);
+});
+
+test("mode rules: basic-info shops say no rating instead of a low rating", () => {
+  const info = { state: "open", minsLeft: 300 };
+  assert.deepEqual(rank.mismatchReasons({ basic_info: true }, "gathering", info).slice(0, 1), ["沒有評分資料"]);
+  assert.deepEqual(rank.mismatchReasons({ rating: 3.9, review_count: 500 }, "gathering", info).slice(0, 1), ["評分未達 4.2"]);
+  assert.ok(rank.mismatchReasons({ price_from: 400, price_to: 600 }, "cheap", info).includes("價位偏高"));
+  assert.equal(rank.suggestModeForTime(MON + 22 * 60), "late_night");
+  assert.equal(rank.suggestModeForTime(MON + 12 * 60), "all");
+});
+
+test("closure reasons and name matching ignore width and spacing", () => {
+  assert.equal(rank.closureReason({ closure_flag: { source: "google" } }), rank.GOOGLE_CLOSED_REASON);
+  assert.equal(rank.closureReason({ closure_flag: { level: "moved" } }), "可能已搬遷");
+  assert.equal(rank.closureReason({}), null);
+  assert.ok(rank.matchesKeywords("ＭＯＳ Burger 摩斯", ["mos burger"]));
+  assert.ok(!rank.matchesKeywords("麥味登", ["麥當勞"]));
+  assert.equal(rank.walkMetres({ distance_m: 400 }), 500);
+  assert.equal(rank.walkMetres({ walk_m: 620, distance_m: 400 }), 620);
+});
+
+test("taipeiMinuteOfWeek uses Taiwan time", () => {
+  // 2026-12-07 is a Monday; 03:30 UTC = 11:30 Taipei
+  assert.equal(rank.taipeiMinuteOfWeek(new Date(Date.UTC(2026, 11, 7, 3, 30))), MON + 11 * 60 + 30);
+  assert.equal(rank.taipeiDate(new Date(Date.UTC(2026, 11, 6, 17, 0))), "2026-12-07");
+});

@@ -22,6 +22,10 @@ def _future_date(days: int = 3) -> str:
     return (datetime.now() + timedelta(days=days)).strftime("%Y-%m-%d")
 
 
+def _rail_leg(plan: dict) -> dict:
+    return next(leg for leg in plan["legs"] if leg["type"] == "intercity_rail")
+
+
 class RailServiceTests(unittest.TestCase):
     def test_station_catalog_loads_thsr_and_tra(self) -> None:
         svc = RailService()
@@ -324,7 +328,7 @@ class GeocodeAndIntercityPlannerTests(unittest.TestCase):
 
         plans = PlannerService._build_intercity_rail_plans(25.0478, 121.5170, 24.1369, 120.6850, 132000.0)
         self.assertGreaterEqual(len(plans), 2)
-        modes = {p["legs"][0]["mode"] for p in plans}
+        modes = {_rail_leg(p)["mode"] for p in plans}
         self.assertIn("THSR", modes)
         self.assertIn("TRA", modes)
         self.assertEqual(plans[0]["kind"], "intercity_rail")
@@ -348,13 +352,172 @@ class GeocodeAndIntercityPlannerTests(unittest.TestCase):
         self.assertEqual(dep_res["target_date"], d)
         p_dep = dep_res["plans"][0]
         self.assertEqual(p_dep["departure_time"], "08:30")
-        self.assertEqual(p_dep["legs"][0]["target_date"], d)
+        self.assertEqual(_rail_leg(p_dep)["target_date"], d)
 
         self.assertEqual(arr_res["time_mode"], "arrive")
         p_arr = arr_res["plans"][0]
         self.assertEqual(p_arr["arrival_time"], "10:00")
         self.assertNotEqual(p_arr["departure_time"], "10:00")
         self.assertFalse(p_arr["is_past_departure"])
+
+
+class TimedIntercityPlanTests(unittest.TestCase):
+    """Cross-city plans use the real daily timetable instead of distance / fixed speed."""
+
+    THSR = [
+        {"no": "0601", "dir": 0, "end": "左營", "stops": [["1000", "07:00", "07:00"], ["1060", "08:45", "08:46"]]},
+        {"no": "0803", "dir": 0, "end": "左營", "stops": [["1000", "08:10", "08:11"], ["1060", "09:40", "09:41"]]},
+        {"no": "0699", "dir": 0, "end": "左營", "stops": [["1000", "23:30", "23:31"], ["1060", "00:55", "00:56"]]},
+    ]
+    TRA = [
+        {"no": "111", "type": "自強號", "stops": [["1000", "08:00", "08:02"], ["4220", "12:10", "12:12"]]},
+        {"no": "2133", "type": "區間車", "stops": [["1000", "08:05", "08:05"], ["4220", "13:30", "13:30"]]},
+        # 沙崙線 shuttle from the 台南 THSR station into town (last one 23:40)
+        {"no": "3001", "type": "區間車", "stops": [["4272", "09:55", "09:55"], ["4220", "10:17", "10:17"]]},
+        {"no": "3099", "type": "區間車", "stops": [["4272", "23:40", "23:40"], ["4220", "00:02", "00:02"]]},
+    ]
+
+    def _schedule(self, mode: str, _date: str):
+        return self.THSR if mode == "THSR" else self.TRA
+
+    def test_find_trips_best_arrival_overnight_and_arrive_by(self) -> None:
+        from backend.services.rail_service import rail_service
+
+        with mock.patch.object(rail_service, "daily_schedule", side_effect=self._schedule):
+            dep = rail_service.find_trips("THSR", "1000", "1060", "2026-12-08", earliest_dep_min=7 * 60 + 30)
+            late = rail_service.find_trips("THSR", "1000", "1060", "2026-12-08", earliest_dep_min=23 * 60)
+            arr = rail_service.find_trips("TRA", "1000", "4220", "2026-12-08", latest_arr_min=13 * 60)
+            none_left = rail_service.find_trips("TRA", "1000", "4220", "2026-12-08", earliest_dep_min=20 * 60)
+        self.assertEqual(dep[0]["train_no"], "0803")
+        self.assertEqual(late[0]["arr_min"], 24 * 60 + 55)  # arrives after midnight
+        self.assertEqual(arr[0]["train_no"], "111")
+        self.assertEqual(none_left, [])
+
+    def test_find_trips_none_without_timetable(self) -> None:
+        from backend.services.rail_service import rail_service
+
+        with mock.patch.object(rail_service, "daily_schedule", return_value=None):
+            self.assertIsNone(rail_service.find_trips("THSR", "1000", "1060", "2026-12-08"))
+
+    def _plans(self, t_mode: str, when: datetime):
+        from backend.geo import haversine_m
+        from backend.services.planner_service import PlannerService
+        from backend.services.rail_service import rail_service
+
+        a, b = (25.0478, 121.5170), (22.9975, 120.2025)  # 台北車站 -> 赤崁樓
+        with mock.patch.object(rail_service, "daily_schedule", side_effect=self._schedule):
+            return PlannerService._build_intercity_rail_plans(
+                a[0], a[1], b[0], b[1], haversine_m(a[0], a[1], b[0], b[1]), t_mode=t_mode, target_dt=when
+            )
+
+    def test_planner_uses_real_train_times(self) -> None:
+        from backend.services.planner_service import TAIPEI_TZ
+
+        when = datetime(2026, 12, 8, 7, 40, tzinfo=TAIPEI_TZ)
+        plans = {_rail_leg(p)["mode"]: p for p in self._plans("now", when)}
+        thsr = plans["THSR"]
+        leg = _rail_leg(thsr)
+        self.assertFalse(leg["estimated"])
+        self.assertEqual(leg["train_no"], "0803")
+        self.assertEqual(thsr["fixed_departure_dt"], when)
+        # 09:40 arrival + local transit from the out-of-town 台南 THSR station
+        self.assertGreater(thsr["fixed_arrival_dt"], when.replace(hour=9, minute=40))
+        egress = thsr["legs"][-1]
+        self.assertEqual(egress["type"], "station_access")
+        self.assertEqual(egress["direction"], "from_station")
+        self.assertEqual(_rail_leg(plans["TRA"])["train_no"], "111")
+
+    def test_no_train_tonight_leaves_tomorrow_not_now(self) -> None:
+        from backend.services.planner_service import TAIPEI_TZ, _effective_min
+
+        when = datetime(2026, 12, 8, 23, 50, tzinfo=TAIPEI_TZ)
+        tra = next(p for p in self._plans("now", when) if _rail_leg(p)["mode"] == "TRA")
+        self.assertTrue(tra["next_day"])
+        self.assertEqual(tra["fixed_departure_dt"].date().isoformat(), "2026-12-09")
+        self.assertIn("明天", tra["summary_text"])
+        self.assertGreater(_effective_min(tra), tra["total_min"])  # ranked by the overnight wait
+
+    def test_station_list_hides_non_passenger_rows(self) -> None:
+        from backend.services.rail_service import rail_service
+
+        names = [s["name"] for s in rail_service.list_stations(mode="TRA", limit=400)["stations"]]
+        self.assertFalse([n for n in names if "環島" in n or "基地" in n])
+        self.assertIn("臺北", names)
+
+    def test_next_departures_skips_terminating_trains(self) -> None:
+        from backend.services.rail_service import rail_service
+
+        with mock.patch.object(rail_service, "daily_schedule", side_effect=self._schedule):
+            deps = rail_service.next_departures("TRA", "4272", "2026-12-08", 9 * 60 + 48, 60)
+            arriving_only = rail_service.next_departures("TRA", "4220", "2026-12-08", 10 * 60, 60)
+            late = rail_service.next_departures("TRA", "4272", "2026-12-08", 24 * 60 + 63, 60)
+        self.assertEqual([d["train_no"] for d in deps], ["3001"])
+        self.assertEqual(arriving_only, [])
+        self.assertEqual(late, [])
+
+    def test_thsr_egress_uses_real_shuttle(self) -> None:
+        from backend.services.planner_service import TAIPEI_TZ
+
+        when = datetime(2026, 12, 8, 7, 40, tzinfo=TAIPEI_TZ)
+        thsr = next(p for p in self._plans("now", when) if _rail_leg(p)["mode"] == "THSR")
+        egress = thsr["legs"][-1]
+        self.assertEqual(egress["shuttle"]["train_no"], "3001")
+        self.assertIn("沙崙", egress["text"])
+        self.assertIn("09:55", egress["text"])
+
+    def test_thsr_after_last_shuttle_goes_by_taxi(self) -> None:
+        from backend.services.planner_service import TAIPEI_TZ
+
+        when = datetime(2026, 12, 8, 23, 0, tzinfo=TAIPEI_TZ)
+        thsr = next(p for p in self._plans("now", when) if _rail_leg(p)["mode"] == "THSR")
+        self.assertEqual(_rail_leg(thsr)["train_no"], "0699")  # arrives 00:55
+        egress = thsr["legs"][-1]
+        self.assertEqual(egress["by"], "taxi")
+        self.assertEqual(egress["late_reason"], "shuttle_ended")
+        self.assertIn("計程車", egress["text"])
+        self.assertNotIn("shuttle", egress)
+
+    def test_late_night_local_transit_becomes_taxi(self) -> None:
+        from backend.services.planner_service import _station_access, _timed_access, _timed_egress
+
+        ride = _station_access(6000)
+        st = {"id": "4220", "name": "臺南"}
+        evening = _timed_egress(None, "TRA", st, ride, "2026-12-08", 21 * 60)
+        night = _timed_egress(None, "TRA", st, ride, "2026-12-08", 24 * 60 + 10)
+        self.assertIs(evening, ride)
+        self.assertEqual(night["by"], "taxi")
+        self.assertLess(night["minutes"], ride["minutes"])
+        self.assertEqual(_timed_access(ride, 4 * 60 + 50)["by"], "taxi")
+        self.assertIs(_timed_access(ride, 6 * 60), ride)
+        walk = _station_access(300)
+        self.assertIs(_timed_egress(None, "TRA", st, walk, "2026-12-08", 24 * 60), walk)  # walking stays walking
+
+    def test_arrive_by_picks_latest_departure(self) -> None:
+        from backend.services.planner_service import TAIPEI_TZ
+
+        when = datetime(2026, 12, 8, 11, 0, tzinfo=TAIPEI_TZ)
+        thsr = next(p for p in self._plans("arrive", when) if _rail_leg(p)["mode"] == "THSR")
+        self.assertEqual(_rail_leg(thsr)["train_no"], "0803")
+        self.assertLessEqual(thsr["fixed_arrival_dt"], when)
+
+    def test_estimate_is_labelled_when_timetable_missing(self) -> None:
+        from backend.geo import haversine_m
+        from backend.services.planner_service import PlannerService
+        from backend.services.rail_service import rail_service
+
+        with mock.patch.object(rail_service, "daily_schedule", return_value=None):
+            plans = PlannerService._build_intercity_rail_plans(25.0478, 121.5170, 22.9975, 120.2025, 263000.0)
+        self.assertTrue(plans)
+        self.assertTrue(all(_rail_leg(p)["estimated"] for p in plans))
+        self.assertTrue(all("估算" in p["summary_text"] for p in plans))
+
+    def test_round_island_codes_are_not_candidates(self) -> None:
+        from backend.services.planner_service import _rail_candidates
+        from backend.services.rail_service import rail_service
+
+        names = [s["name"] for s in _rail_candidates(rail_service, "TRA", 25.0478, 121.5170)]
+        self.assertTrue(names)
+        self.assertFalse(any("環島" in n for n in names))
 
 
 if __name__ == "__main__":

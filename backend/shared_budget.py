@@ -14,6 +14,7 @@ Set SHARED_BUDGET=0 to turn it off.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 import time
@@ -29,6 +30,11 @@ COLLECTION = "shared_budgets"
 CALL_TIMEOUT_SECONDS = 5.5
 RETRY_AFTER_ERROR_SECONDS = 60.0
 READ_CACHE_SECONDS = 180.0
+# Lowering a counter from the bill: only when it is clearly too high, keeping a safety margin
+DOWN_MIN_DIFF = 5
+DOWN_MIN_RATIO = 0.05
+DOWN_MARGIN_MIN = 3
+DOWN_MARGIN_RATIO = 0.02
 
 
 def next_counter(
@@ -61,6 +67,8 @@ def next_counter(
     mine["updated_at"] = int(time.time())
     hosts[host] = mine
     new_doc = {
+        # Keep the billing-calibration notes (e.g. the once-a-day downward limit) across calls
+        **{k: v for k, v in doc.items() if k.startswith("calibrated")},
         "month": month,
         "day": day,
         "month_count": month_count + used,
@@ -85,9 +93,10 @@ def calibrate_counter(
 
     - ``billed_prior``: official billed calls for settled days strictly before ``day`` in ``month``.
     - ``billed_today``: official billed calls already exported for ``day``.
-    - ``allow_down``: True only when ``exported_until`` has passed yesterday 23:59 Taipei time;
-      when True, settled prior days replace inflated legacy seeds while keeping today's real-time
-      calls (``max(cur_day, billed_today)``). When False, only adjusts upward to prevent undercount.
+    - ``allow_down``: True only when the caller's billing-level guards all pass (see
+      billing_export.calibrate_shared_counters). Even then the counter is lowered only when it is
+      clearly too high (more than max(5, 5%)), at most once a day, and keeps a safety margin of
+      max(3, 2%) above the bill. Otherwise only adjusts upward, so it never undercounts.
     Returns ``(new_doc, changed)``.
     """
     created = not doc or doc.get("month") != month
@@ -101,10 +110,15 @@ def calibrate_counter(
     cur_month = max(0, int(base.get("month_count") or 0))
     cur_day = max(0, int(base.get("day_count") or 0))
     new_day = max(cur_day, max(0, int(billed_today)))
-    if allow_down:
-        new_month = max(0, int(billed_prior)) + new_day
-    else:
-        new_month = max(cur_month, max(0, int(billed_total)), new_day)
+    # Billed days before today + today's live count is a lower bound of the truth: always safe
+    settled = max(0, int(billed_prior)) + new_day
+    new_month = max(cur_month, max(0, int(billed_total)), settled)
+    lowered = False
+    if allow_down and base.get("calibrated_down_day") != day:
+        target = settled + max(DOWN_MARGIN_MIN, math.ceil(settled * DOWN_MARGIN_RATIO))
+        if cur_month - target > max(DOWN_MIN_DIFF, cur_month * DOWN_MIN_RATIO):
+            new_month = max(target, new_day)
+            lowered = True
 
     changed = created or new_month != cur_month or new_day != cur_day
     if not changed:
@@ -121,6 +135,9 @@ def calibrate_counter(
         "calibrated_at": now_ts,
         "calibrated_billed": max(0, int(billed_total)),
     }
+    if lowered:
+        new_doc["calibrated_down_day"] = day
+        new_doc["calibrated_down_from"] = cur_month
     return new_doc, True
 
 

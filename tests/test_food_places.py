@@ -92,8 +92,10 @@ class ModeFieldMaskTests(unittest.TestCase):
             def json(self) -> dict:
                 return {"places": []}
 
-        def fake_post(url, headers=None, **_kw):
-            captured["mask"] = headers["X-Goog-FieldMask"]
+        def fake_post(url, headers=None, json=None, **_kw):
+            # The popularity track carries the mode's full fields (the closest-shops track is Pro)
+            if (json or {}).get("rankPreference") != "DISTANCE":
+                captured["mask"] = headers["X-Goog-FieldMask"]
             return _Resp()
 
         with (
@@ -110,6 +112,31 @@ class ModeFieldMaskTests(unittest.TestCase):
         self.assertNotIn("goodForGroups", self._run("cheap"))
         self.assertIn("places.goodForGroups", self._run("gathering"))
         self.assertIn("places.regularOpeningHours.periods", self._run("cheap"))
+
+    def test_closest_track_uses_pro_sku(self) -> None:
+        sku_calls: list = []
+        real = fs.places_budget.try_consume
+
+        def spy(calls=1, sku=None, now=None):
+            sku_calls.append(sku)
+            return real(calls, sku=sku, now=now)
+
+        with mock.patch.object(fs.places_budget, "try_consume", side_effect=spy):
+            self._run("gathering")
+        self.assertIn("nearby_pro", sku_calls)
+
+    def test_merge_prefers_full_fields_but_keeps_order(self) -> None:
+        basic = [{"id": "a", "_basic": True}, {"id": "b", "_basic": True}]
+        full = [{"id": "b", "rating": 4.5}, {"id": "c", "rating": 4.1}]
+        merged = fs._merge_tracks(basic, [], full)
+        self.assertEqual([p["id"] for p in merged], ["a", "b", "c"])
+        self.assertEqual(merged[1].get("rating"), 4.5)
+        self.assertTrue(merged[0].get("_basic"))
+        items = fs.FoodService._places_to_items(
+            [{"id": "a", "_basic": True, "displayName": {"text": "巷口麵"}, "location": {"latitude": 25.04, "longitude": 121.51}}],
+            25.04, 121.51,
+        )
+        self.assertTrue(items[0]["basic_info"])
 
     def test_unknown_mode_falls_back_to_all(self) -> None:
         self.assertNotIn("goodForGroups", self._run("<script>"))

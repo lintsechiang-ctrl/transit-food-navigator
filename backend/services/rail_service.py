@@ -136,6 +136,10 @@ def _duration_min(dep: str, arr: str) -> Optional[int]:
     return diff
 
 
+# Station rows that are not for ordinary passengers (round-island tour code, depots)
+NON_PASSENGER_MARKERS = ("環島", "基地")
+
+
 class RailService:
     """Provides THSR (12 stations) & TRA (245 stations) discovery, OD timetables, fares, and liveboards."""
 
@@ -523,6 +527,8 @@ class RailService:
         q = (query or "").strip().lower().replace("臺", "台")
         items: list[dict[str, Any]] = []
         for st in self._by_mode[m]:
+            if any(k in st["name"] for k in NON_PASSENGER_MARKERS) and q != st["id"]:
+                continue  # 臺北-環島 tour code / 潮州基地 depot: ordinary riders can't board there
             name_norm = st["name"].lower().replace("臺", "台")
             addr_norm = (st.get("address") or "").lower().replace("臺", "台")
             if q and q not in name_norm and q not in addr_norm and q != st["id"]:
@@ -775,6 +781,128 @@ class RailService:
             return fares
         except Exception:
             return {}
+
+    def daily_schedule(self, mode: str, target_date: str) -> Optional[list[dict[str, Any]]]:
+        """Full-day timetable from the local daily cache (THSR: 1 TDX call/day, TRA: keyless ODS).
+
+        Returns None when it can't be obtained right now (no TDX key, rate limit, download failure).
+        """
+        try:
+            if (mode or "").upper() == "THSR":
+                return self._get_thsr_daily_schedule(target_date)
+            return self._get_tra_daily_schedule(target_date)
+        except Exception as exc:  # TdxRateLimitError, network errors
+            logger.info("Daily %s schedule unavailable for %s: %s", mode, target_date, exc)
+            return None
+
+    def next_departures(
+        self, mode: str, station_id: str, target_date: str, after_min: int, within_min: int = 60, limit: int = 3
+    ) -> Optional[list[dict[str, Any]]]:
+        """Trains leaving ``station_id`` in [after_min, after_min + within_min] (minutes past midnight).
+
+        Minutes may exceed 1440 (after midnight of ``target_date``); those are looked up in the
+        early-morning part of the same day's timetable only, which has no such trains, so they
+        simply don't match. Returns None if the timetable is unavailable.
+        """
+        daily = self.daily_schedule((mode or "").upper(), target_date)
+        if daily is None:
+            return None
+        sid = str(station_id)
+        out = []
+        for tr in daily:
+            stops = tr["stops"]
+            for i, s in enumerate(stops[:-1]):  # the last stop is an arrival only
+                if s[0] != sid:
+                    continue
+                dep_m = _hhmm_to_min(s[2])
+                if dep_m is not None and after_min <= dep_m <= after_min + within_min:
+                    out.append({"train_no": tr["no"], "train_type": tr.get("type") or "", "dep_time": s[2], "dep_min": dep_m})
+                break
+        out.sort(key=lambda t: t["dep_min"])
+        return out[:limit]
+
+    def find_trips(
+        self,
+        mode: str,
+        origin_id: str,
+        dest_id: str,
+        target_date: str,
+        *,
+        earliest_dep_min: Optional[int] = None,
+        latest_arr_min: Optional[int] = None,
+        limit: int = 3,
+    ) -> Optional[list[dict[str, Any]]]:
+        """Real trains between two stations on one day, from the daily timetable (no per-query TDX call).
+
+        ``earliest_dep_min``: only trains leaving at/after this minute of the day, best arrival first.
+        ``latest_arr_min``: only trips arriving at/before this minute, latest departure first.
+        Minutes past midnight may exceed 1440 for trains that arrive after midnight.
+        TRA falls back to one-transfer itineraries when the day has no direct train.
+        Returns None if the timetable is unavailable, [] if no train fits.
+        """
+        m = (mode or "").upper()
+        daily = self.daily_schedule(m, target_date)
+        if daily is None:
+            return None
+        oid, did = str(origin_id), str(dest_id)
+        trips: list[dict[str, Any]] = []
+        for tr in daily:
+            o_stop = None
+            for s in tr["stops"]:
+                if s[0] == oid:
+                    o_stop = s
+                elif s[0] == did and o_stop is not None:
+                    dep_m = _hhmm_to_min(o_stop[2])
+                    arr_m = _hhmm_to_min(s[1])
+                    if dep_m is None or arr_m is None:
+                        break
+                    if arr_m < dep_m:
+                        arr_m += 1440
+                    trips.append(
+                        {
+                            "train_no": tr["no"],
+                            "train_type": "台灣高鐵" if m == "THSR" else tr.get("type") or "台鐵列車",
+                            "dep_time": o_stop[2],
+                            "arr_time": s[1],
+                            "dep_min": dep_m,
+                            "arr_min": arr_m,
+                            "duration_min": arr_m - dep_m,
+                            "transfer": None,
+                        }
+                    )
+                    break
+        if not trips and m == "TRA":
+            xfers, _ = self._find_tra_transfers(daily, oid, did, target_date, "", 0, show_all=True)
+            for x in xfers:
+                dep_m = _hhmm_to_min(x["dep_time"])
+                if dep_m is None:
+                    continue
+                arr_m = dep_m + int(x["total_min"])
+                trips.append(
+                    {
+                        "train_no": x["leg1"]["train_no"],
+                        "train_type": x["leg1"]["train_type"],
+                        "dep_time": x["dep_time"],
+                        "arr_time": x["arr_time"],
+                        "dep_min": dep_m,
+                        "arr_min": arr_m,
+                        "duration_min": arr_m - dep_m,
+                        "transfer": {
+                            "station": x["transfer_station"],
+                            "wait_min": x["wait_min"],
+                            "leg1": x["leg1"],
+                            "leg2": x["leg2"],
+                        },
+                    }
+                )
+        if latest_arr_min is not None:
+            fit = [t for t in trips if t["arr_min"] <= latest_arr_min]
+            fit.sort(key=lambda t: (-t["dep_min"], t["arr_min"]))
+        else:
+            start = earliest_dep_min or 0
+            fit = [t for t in trips if t["dep_min"] >= start]
+            fit.sort(key=lambda t: (t["arr_min"], -t["dep_min"]))
+        return fit[: max(1, limit)]
 
     def search_timetable(
         self,

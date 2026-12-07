@@ -29,6 +29,11 @@ logger = logging.getLogger(__name__)
 TAIPEI_TZ = timezone(timedelta(hours=8))
 REFRESH_SECONDS = 6 * 3600
 RETRY_AFTER_ERROR_SECONDS = 30 * 60
+CHARGE_THRESHOLD = 0.005
+# Guards before LOWERING a shared counter from the bill (raising it is always allowed)
+DOWN_MAX_EXPORT_AGE_HOURS = 36  # the bill must be this fresh
+DOWN_COVERAGE_HOUR = 3  # bill must hold usage up to today 03:00 -> yesterday is settled
+DOWN_SKIP_MONTH_DAYS = 2  # not on the first days of a month (free-tier month boundary)
 QUERY_URL = "https://bigquery.googleapis.com/bigquery/v2/projects/{project}/queries"
 
 _lock = threading.Lock()
@@ -70,8 +75,10 @@ SELECT
   SUM(usage.amount) AS amount,
   SUM(cost) AS cost,
   SUM(IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c), 0)) AS credits,
+  SUM(IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c WHERE c.type != 'PROMOTION'), 0)) AS credits_kept,
   ANY_VALUE(currency) AS currency,
-  MAX(export_time) AS exported
+  MAX(export_time) AS exported,
+  MAX(usage_end_time) AS usage_until
 FROM `{project}.{dataset}.gcp_billing_export_v1_*`
 WHERE _PARTITIONTIME >= TIMESTAMP('{part_start}')
   AND LOWER(service.description) LIKE '%places%'
@@ -86,8 +93,10 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
     month: dict[str, dict[str, Any]] = {}
     days: dict[str, dict[str, float]] = {}
     net = 0.0
+    charge = 0.0
     currency = ""
     latest = ""
+    usage_until: Optional[float] = None
     for r in rows:
         key = sku_key(str(r.get("sku") or ""))
         amount = float(r.get("amount") or 0)
@@ -101,15 +110,36 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
         days.setdefault(day, {})
         days[day][key] = days[day].get(key, 0.0) + amount
         net += cost + credits
+        # Free-trial credits (PROMOTION) still mean we went past the free tier: count as a charge
+        kept = r.get("credits_kept")
+        charge += cost + (float(kept) if kept not in (None, "") else credits)
         currency = currency or str(r.get("currency") or "")
         latest = max(latest, str(r.get("exported") or ""))
+        u = _parse_exported_until(r.get("usage_until"))
+        if u is not None:
+            usage_until = u if usage_until is None else max(usage_until, u)
     return {
         "month": {k: {**v, "amount": round(v["amount"])} for k, v in month.items()},
         "days": [{"day": d, **{k: round(v) for k, v in vals.items()}} for d, vals in sorted(days.items())],
         "net_cost": round(net, 2),
+        "charge": round(charge, 2),
         "currency": currency,
         "exported_until": latest,
+        "usage_until": usage_until,
     }
+
+
+def places_charged(billing: Optional[dict[str, Any]]) -> bool:
+    """True when this month's bill shows Places costing anything (incl. free-trial credit use)."""
+    if not billing or billing.get("status") != "ok":
+        return False
+    value = billing.get("charge")
+    if value is None:  # bill summarized by an older version
+        value = billing.get("net_cost")
+    try:
+        return float(value or 0) > CHARGE_THRESHOLD
+    except (TypeError, ValueError):
+        return False
 
 
 def _rows(resp_json: dict[str, Any]) -> list[dict[str, Any]]:
@@ -205,10 +235,11 @@ def calibrate_shared_counters(
 ) -> dict[str, dict[str, int]]:
     """Auto-calibrate Firestore shared Places counters from BigQuery official billing export.
 
-    - Days strictly before today are settled once ``exported_until`` has passed today 00:00 Taipei time;
-      in that case, ``month_count = billed_prior + max(today_counter, billed_today)``.
-    - Before yesterday is fully exported, only adjusts upward (``max(counter, billed_total)``) so
-      recent unexported calls are never lost.
+    Raising a counter to the bill is always done. Lowering it (the counter is ahead of the
+    bill, e.g. a too-cautious seed) needs every guard in ``down_guards`` to pass; the
+    per-document limits (clear gap, once a day, safety margin) are in
+    shared_budget.calibrate_counter. Days before today count as settled then:
+    ``month_count = billed_prior + max(today_counter, billed_today)`` plus the margin.
     """
     if not billing or billing.get("status") != "ok":
         return {}
@@ -221,14 +252,13 @@ def calibrate_shared_counters(
     dt = (now or datetime.now(TAIPEI_TZ)).astimezone(TAIPEI_TZ)
     today_str = dt.strftime("%Y-%m-%d")
     month_str = dt.strftime("%Y-%m")
-    today_start_ts = dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-
-    exported_ts = _parse_exported_until(billing.get("exported_until"))
-    allow_down = exported_ts is not None and exported_ts >= today_start_ts
+    blocked = down_guards(billing, dt)
+    allow_down = not blocked
 
     days = billing.get("days") or []
     month_totals = billing.get("month") or {}
     adjusted: dict[str, dict[str, int]] = {}
+    plans: dict[str, tuple[int, int, int]] = {}
 
     for sku in PLACES_SKUS:
         billed_prior = 0
@@ -243,6 +273,15 @@ def calibrate_shared_counters(
             elif d == today_str:
                 billed_today += amt
         billed_total = int((month_totals.get(sku) or {}).get("amount") or (billed_prior + billed_today))
+        plans[sku] = (billed_prior, billed_today, billed_total)
+
+    if allow_down:
+        blocked += _monitoring_blocks(plans, shared_counter, today_str, month_str)
+    allow_methods = {m for _l, m, _f in PLACES_SKUS.values()} - {b.split(":", 1)[1] for b in blocked if b.startswith("monitoring:")}
+    if blocked:
+        logger.info("Billing calibration: only raising counters (%s)", ", ".join(blocked))
+
+    for sku, (billed_prior, billed_today, billed_total) in plans.items():
         res = shared_counter.calibrate(
             f"places_{sku}",
             day=today_str,
@@ -250,7 +289,7 @@ def calibrate_shared_counters(
             billed_prior=billed_prior,
             billed_today=billed_today,
             billed_total=billed_total,
-            allow_down=allow_down,
+            allow_down=allow_down and PLACES_SKUS[sku][1] in allow_methods,
         )
         if res is not None:
             new_doc, changed = res
@@ -261,8 +300,52 @@ def calibrate_shared_counters(
                     "billed_total": billed_total,
                 }
     if adjusted:
-        logger.info("Auto-calibrated shared Places counters from BigQuery (allow_down=%s): %s", allow_down, adjusted)
+        logger.info("Auto-calibrated shared Places counters from BigQuery (blocked=%s): %s", blocked, adjusted)
     return adjusted
+
+
+def down_guards(billing: dict[str, Any], dt: datetime) -> list[str]:
+    """Reasons NOT to lower counters from this bill (empty list = lowering allowed)."""
+    from backend.places_budget import PLACES_SKUS
+
+    reasons = []
+    if dt.day <= DOWN_SKIP_MONTH_DAYS:
+        reasons.append("month_start")
+    exported_ts = _parse_exported_until(billing.get("exported_until"))
+    if exported_ts is None or dt.timestamp() - exported_ts > DOWN_MAX_EXPORT_AGE_HOURS * 3600:
+        reasons.append("stale")
+    covered = _parse_exported_until(billing.get("usage_until"))
+    cutoff = dt.replace(hour=DOWN_COVERAGE_HOUR, minute=0, second=0, microsecond=0).timestamp()
+    if covered is None or covered < cutoff or dt.timestamp() < cutoff:
+        reasons.append("yesterday_not_settled")
+    if any(k not in PLACES_SKUS and int((v or {}).get("amount") or 0) > 0 for k, v in (billing.get("month") or {}).items()):
+        reasons.append("unknown_sku")
+    if places_charged(billing):
+        reasons.append("charged")
+    return reasons
+
+
+def _monitoring_blocks(plans: dict[str, tuple[int, int, int]], counter: Any, day: str, month: str) -> list[str]:
+    """Per API method: lowering must not end below Google's own (Cloud Monitoring) count."""
+    from backend.places_budget import PLACES_SKUS, places_budget
+
+    out = []
+    for method in {m for _l, m, _f in PLACES_SKUS.values()}:
+        usage = places_budget.method_usage(method)
+        if not usage:
+            out.append(f"monitoring:{method}")
+            continue
+        est = 0
+        for sku, (prior, today, _total) in plans.items():
+            if PLACES_SKUS[sku][1] != method:
+                continue
+            doc = counter.read(f"places_{sku}") or {}
+            cur_day = int(doc.get("day_count") or 0) if doc.get("day") == day and doc.get("month") == month else 0
+            est += prior + max(cur_day, today)
+        official = int(usage.get("month") or 0)
+        if est < official - max(5, official * 0.05):
+            out.append(f"monitoring:{method}")
+    return out
 
 
 def _refresh() -> None:
@@ -325,7 +408,7 @@ def reconcile(places_status: dict[str, Any], billing: Optional[dict[str, Any]]) 
         "unexpected": unexpected,
         "net_cost": billing.get("net_cost", 0),
         "currency": billing.get("currency", ""),
-        "charged": float(billing.get("net_cost") or 0) > 0.005,
+        "charged": places_charged(billing),
         "exported_until": billing.get("exported_until"),
         "as_of": billing.get("as_of"),
     }

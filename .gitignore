@@ -13,3 +13,6 @@ logs/
 
 # 個人筆記（Claude Code 本機說明）
 CLAUDE.local.md
+
+# 本機 OSM 店家資料（tools/build_osm_food.py 產生，部署時仍會上傳）
+backend/data/osm_food_tw.json.gz
