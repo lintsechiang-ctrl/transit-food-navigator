@@ -441,7 +441,7 @@ export async function locateUser(showFeedback = true) {
   loadNearbyStops(state.userLat, state.userLon);
 }
 
-export async function loadNearbyStops(lat, lon) {
+export async function loadNearbyStops(lat, lon, retryLeft = 1) {
   lastNearbyCenter = [lat, lon];
   // Only auto-refresh while the list is "around me", not after "search this map area"
   nearbyFollowsUser = lat === state.userLat && lon === state.userLon;
@@ -471,8 +471,18 @@ export async function loadNearbyStops(lat, lon) {
       }
     }
   } catch (err) {
+    const isAuthErr = err?.status === 401 || err?.status === 429 || String(err?.code || "").startsWith("PIN");
+    if (!isAuthErr && retryLeft > 0) {
+      setTimeout(() => loadNearbyStops(lat, lon, retryLeft - 1), 1200);
+      return;
+    }
     countEl.textContent = "載入失敗";
-    body.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
+    body.innerHTML = `
+      <div class="empty-state">
+        <div>${escapeHtml(err.message)}</div>
+        <button id="btn-retry-nearby" class="btn btn-outline btn-sm" style="margin-top:10px;" type="button">↻ 重新載入</button>
+      </div>`;
+    body.querySelector("#btn-retry-nearby")?.addEventListener("click", () => loadNearbyStops(lat, lon, 0));
   }
 }
 

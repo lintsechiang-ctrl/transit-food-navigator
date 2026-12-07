@@ -127,3 +127,44 @@ test("apiFetch does not trigger PIN modal on generic 429 rate limits", async () 
     globalThis.fetch = origFetch;
   }
 });
+
+test("sw.js calls event.waitUntil synchronously inside fetch handler", async () => {
+  const { readFileSync } = await import("node:fs");
+  const swSrc = readFileSync(new URL("../frontend/sw.js", import.meta.url), "utf8");
+  const listeners = {};
+  const fakeSelf = {
+    location: { origin: "https://example.test" },
+    addEventListener: (type, fn) => {
+      listeners[type] = fn;
+    },
+  };
+  const fakeCaches = {
+    match: async () => ({ ok: true, status: 200, fromCache: true }),
+    open: async () => ({ put: async () => {} }),
+  };
+  const fakeFetch = async () => ({ ok: true, status: 200, clone: () => ({ ok: true }) });
+  const fn = new Function("self", "caches", "fetch", "Response", "Request", swSrc);
+  fn(fakeSelf, fakeCaches, fakeFetch, { error: () => ({ ok: false }) }, function (u) {
+    return u;
+  });
+
+  let dispatchDone = false;
+  let waitUntilSync = false;
+  let responded = null;
+  const ev = {
+    request: { method: "GET", mode: "no-cors", url: "https://example.test/js/app.js" },
+    waitUntil(p) {
+      if (dispatchDone) throw new Error("InvalidStateError: waitUntil called after event finished");
+      waitUntilSync = true;
+      return p;
+    },
+    respondWith(p) {
+      responded = p;
+    },
+  };
+  listeners.fetch(ev);
+  dispatchDone = true;
+  assert.equal(waitUntilSync, true);
+  const res = await responded;
+  assert.equal(res.fromCache, true);
+});

@@ -1,8 +1,8 @@
-const CACHE_NAME = "tw-transit-food-v51";
+const CACHE_NAME = "tw-transit-food-v52";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
-  "/css/styles.css?v=51",
+  "/css/styles.css?v=52",
   "/js/theme-init.js",
   "/js/api.js",
   "/js/app.js",
@@ -74,20 +74,22 @@ self.addEventListener("fetch", (event) => {
   }
 
   // Stale-While-Revalidate for same-origin static assets (JS / CSS / vendor / icons)
-  event.respondWith(
-    caches.match(event.request).then((cached) => {
-      const netPromise = fetch(event.request)
-        .then((resp) => {
-          if (resp && resp.ok) {
-            const clone = resp.clone();
-            return caches.open(CACHE_NAME).then((c) => c.put(event.request, clone)).then(() => resp);
-          }
-          return resp;
-        })
-        .catch(() => cached || Response.error());
-      event.waitUntil(netPromise.catch(() => {}));
-      return cached || netPromise;
+  // Note: event.waitUntil MUST be called synchronously inside the fetch event handler.
+  const netPromise = fetch(event.request)
+    .then((resp) => {
+      if (resp && resp.ok) {
+        const clone = resp.clone();
+        return caches
+          .open(CACHE_NAME)
+          .then((c) => c.put(event.request, clone))
+          .then(() => resp);
+      }
+      return resp;
     })
+    .catch(() => null);
+  event.waitUntil(netPromise.catch(() => {}));
+  event.respondWith(
+    caches.match(event.request).then((cached) => cached || netPromise.then((r) => r || Response.error()))
   );
 });
 
