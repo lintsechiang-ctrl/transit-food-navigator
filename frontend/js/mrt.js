@@ -454,6 +454,7 @@ async function loadAndRenderStationDetail(silent) {
       });
     });
   } catch (err) {
+    if (seq !== stationDetailSeq) return;
     if (!silent) {
       pane.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
     }
@@ -484,6 +485,7 @@ async function loadRailListAndOd(mode, q) {
       ),
       ensureRailCatalog(mode),
     ]);
+    mrtLoadedOnce = true;
     const od = railOdState[mode];
     if (!od.date) od.date = taipeiTodayStr(0);
 

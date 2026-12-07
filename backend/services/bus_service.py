@@ -619,8 +619,10 @@ class BusService:
                     errs: list[Exception] = []
                     for city, f_e, f_b in (("TPE", f_tpe_e, f_tpe_b), ("NTPC", f_ntpc_e, f_ntpc_b)):
                         try:
-                            eta_raw[city] = f_e.result()
-                            bus_raw[city] = f_b.result()
+                            e_res = f_e.result()
+                            b_res = f_b.result()
+                            eta_raw[city] = e_res
+                            bus_raw[city] = b_res
                         except Exception as exc:
                             errs.append(exc)
                     if not eta_raw:
@@ -644,10 +646,11 @@ class BusService:
                 if formatted is not None:
                     crowd_map[bid] = formatted
 
-            fetched_cities = set(eta_raw.keys())
+            fetched_eta_cities = set(eta_raw.keys())
+            fetched_bus_cities = set(bus_raw.keys())
             eta_map: dict[str, int] = {}
             for sk, prev_val in self._eta_by_stop.items():
-                if sk.split(":", 1)[0] not in fetched_cities:
+                if sk.split(":", 1)[0] not in fetched_eta_cities:
                     eta_map[sk] = prev_val
             for city, items in eta_raw.items():
                 for item in items:
@@ -666,7 +669,7 @@ class BusService:
 
             bus_map: dict[tuple[str, str], list[dict[str, Any]]] = {}
             for (rk, gb_prev), prev_buses in self._buses_by_route_dir.items():
-                if rk.split(":", 1)[0] not in fetched_cities:
+                if rk.split(":", 1)[0] not in fetched_bus_cities:
                     bus_map[(rk, gb_prev)] = prev_buses
             for city, items in bus_raw.items():
                 for b in items:
@@ -715,7 +718,7 @@ class BusService:
                         }
                     )
 
-            if crowd_map or "TPE" in fetched_cities:
+            if crowd_map or "TPE" in fetched_eta_cities:
                 self._crowd_by_bus_id = crowd_map or self._crowd_by_bus_id
             self._eta_by_stop = eta_map
             self._buses_by_route_dir = bus_map

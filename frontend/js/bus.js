@@ -11,12 +11,12 @@ import {
   getFavoriteRoutes,
   getSavedCommutes,
   removeCommutePair,
+  safeHexColor,
   saveCommutePair,
   showToast,
   state,
   toggleFavoriteRoute,
 } from "./api.js";
-import { safeHexColor } from "./api.js";
 import { getFreshLocation, locationIsDefault, locationStatusText, pickLocationButtonHtml } from "./location.js";
 import { openAlightModal, openBoardingModal, openStopBoardingModal } from "./alerts.js";
 import { currentLocationPreset, pickPlace } from "./place-picker.js";
@@ -496,7 +496,7 @@ export function resumeBusAutoRefresh() {
         loadAndRenderRouteDetail(true, false);
       }
     }, 20000);
-  } else if (currentMode === "direct" && directHasResult && directTo) {
+  } else if (currentMode === "direct" && currentTimeMode === "now" && directHasResult && directTo) {
     runDirectSearch(true);
     startDirectAutoRefresh();
   }
@@ -1460,7 +1460,7 @@ document.addEventListener("visibilitychange", () => {
   }
   if (activeRouteKey) {
     loadAndRenderRouteDetail(true, false);
-  } else if (currentMode === "direct" && directTo && directHasResult) {
+  } else if (currentMode === "direct" && currentTimeMode === "now" && directTo && directHasResult) {
     runDirectSearch(true);
   }
 });

@@ -398,8 +398,11 @@ export async function apiFetch(path, options = {}) {
     }
   }
 
-  // 401/429 from the PIN gate opens the PIN box; an expired Google login (LOGIN_EXPIRED) does not
-  if ((resp.status === 401 || resp.status === 429) && String(data.code || "PIN_REQUIRED").startsWith("PIN")) {
+  // 401 PIN_* or explicit 429 PIN_LOCKED opens the PIN box; generic 429 rate-limits & LOGIN_EXPIRED do not
+  if (
+    (resp.status === 401 && String(data.code || "PIN_REQUIRED").startsWith("PIN")) ||
+    (resp.status === 429 && data.code === "PIN_LOCKED")
+  ) {
     state.pinPending = true;
     window.dispatchEvent(
       new CustomEvent("twtf:pin-required", {

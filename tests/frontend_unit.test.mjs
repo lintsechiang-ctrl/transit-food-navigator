@@ -44,9 +44,9 @@ test("food-rank parseOsmHours and rankPlaces categorize correctly", () => {
 
   // Monday 12:00 Taipei minute of week = 1 * 1440 + 720 = 2160
   const mow = 2160;
-  const openShop = { place_id: "p1", name: "小麵館", rating: 4.3, reviews_count: 120, walk_min: 5, open_now: true, price_level: 1 };
-  const avoidShop = { place_id: "p2", name: "踩雷店", rating: 4.5, reviews_count: 200, walk_min: 4, open_now: true, price_level: 1 };
-  const hiddenShop = { place_id: "p3", name: "某連鎖店", rating: 4.2, reviews_count: 80, walk_min: 3, open_now: true, price_level: 1 };
+  const openShop = { place_id: "p1", name: "小麵館", rating: 4.3, review_count: 120, walk_min: 5, open_now: true, price_level: 1 };
+  const avoidShop = { place_id: "p2", name: "踩雷店", rating: 4.5, review_count: 200, walk_min: 4, open_now: true, price_level: 1 };
+  const hiddenShop = { place_id: "p3", name: "某連鎖店", rating: 4.2, review_count: 80, walk_min: 3, open_now: true, price_level: 1 };
 
   const { matched, others } = rank.rankPlaces([openShop, avoidShop, hiddenShop], "cheap", mow, {
     personal: {
@@ -89,4 +89,41 @@ test("food.js uses NLSC {z}/{y}/{x} tile coordinates", async () => {
   const foodSrc = readFileSync(new URL("../frontend/js/food.js", import.meta.url), "utf8");
   assert.ok(foodSrc.includes("wmts.nlsc.gov.tw/wmts/EMAP/default/GoogleMapsCompatible/{z}/{y}/{x}"));
   assert.equal(foodSrc.includes("GoogleMapsCompatible/{z}/{x}/{y}"), false);
+});
+
+test("apiFetch does not trigger PIN modal on generic 429 rate limits", async () => {
+  let pinEvents = 0;
+  globalThis.window.dispatchEvent = (ev) => {
+    if (ev?.type === "twtf:pin-required") pinEvents += 1;
+  };
+  globalThis.CustomEvent = class {
+    constructor(type, init) {
+      this.type = type;
+      this.detail = init?.detail;
+    }
+  };
+  const origFetch = globalThis.fetch;
+  try {
+    api.state.pinPending = false;
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 429,
+      json: async () => ({ ok: false, error: "查詢過於頻繁" }),
+    });
+    await assert.rejects(() => api.apiFetch("/api/bus/route/search?q=307"), /查詢過於頻繁/);
+    assert.equal(api.state.pinPending, false);
+    assert.equal(pinEvents, 0);
+
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 429,
+      json: async () => ({ ok: false, code: "PIN_LOCKED", error: "密碼錯誤次數過多" }),
+    });
+    await assert.rejects(() => api.apiFetch("/api/bus/route/search?q=307"), /密碼錯誤次數過多/);
+    assert.equal(api.state.pinPending, true);
+    assert.equal(pinEvents, 1);
+  } finally {
+    api.state.pinPending = false;
+    globalThis.fetch = origFetch;
+  }
 });

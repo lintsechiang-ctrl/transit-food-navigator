@@ -228,37 +228,35 @@ def api_health():
     else:
         authed = False
 
-    from backend.places_budget import PLACES_SKUS
-    from backend.shared_budget import shared_counter
-
-    if authed and shared_counter.online():
-        shared_keys = [f"places_{s}" for s in PLACES_SKUS]
-        if config.EXTERNAL_USAGE_TOKEN:
-            shared_keys.append("gemini_mail")
-        shared_counter.read_many(shared_keys)
     features = config.get_feature_status()
-    places = places_budget.status()
     if not authed:
-        # Before PIN unlock: omit billing financial amounts, official Google metrics, and internal Firestore error details
+        # Before PIN unlock: avoid reading Places counters from Firestore and omit billing/internal errors
         safe_features = {**features, "firestore": {"ok": (features.get("firestore") or {}).get("ok"), "error": ""}}
-        safe_shared = {**(places.get("shared") or {}), "error": ""}
-        safe_methods = {m: {**mv, "google": None} for m, mv in (places.get("methods") or {}).items()}
-        safe_places = {**places, "google": None, "shared": safe_shared, "methods": safe_methods}
         return jsonify(
             {
                 "ok": True,
                 "features": safe_features,
                 "usage": {
-                    "places": safe_places,
+                    "places": None,
                     "billing": None,
                     "billing_check": None,
-                    "gemini": gemini_budget.status(),
+                    "gemini": None,
                     "gemini_mail": gemini_mail_budget.status() if config.EXTERNAL_USAGE_TOKEN else None,
-                    "exa": exa_budget.status(),
-                    "tavily": tavily_budget.status(),
+                    "exa": None,
+                    "tavily": None,
                 },
             }
         )
+
+    from backend.places_budget import PLACES_SKUS
+    from backend.shared_budget import shared_counter
+
+    if shared_counter.online():
+        shared_keys = [f"places_{s}" for s in PLACES_SKUS]
+        if config.EXTERNAL_USAGE_TOKEN:
+            shared_keys.append("gemini_mail")
+        shared_counter.read_many(shared_keys)
+    places = places_budget.status()
 
     billing = get_billing_usage()
     return jsonify(

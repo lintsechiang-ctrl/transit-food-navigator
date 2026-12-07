@@ -70,6 +70,7 @@ def _is_safe_push_endpoint(endpoint: str) -> bool:
     """Restrict Web Push delivery to standard HTTPS push services and block SSRF/private IPs."""
     try:
         parsed = urlparse(endpoint)
+        port = parsed.port
     except Exception:
         return False
     if (
@@ -77,7 +78,7 @@ def _is_safe_push_endpoint(endpoint: str) -> bool:
         or not parsed.hostname
         or parsed.username
         or parsed.password
-        or parsed.port not in (None, 443)
+        or port not in (None, 443)
     ):
         return False
     host = parsed.hostname.lower().rstrip(".")
@@ -94,7 +95,7 @@ def _is_safe_push_endpoint(endpoint: str) -> bool:
         for info in infos:
             addr = info[4][0].split("%")[0]
             ip = ipaddress.ip_address(addr)
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            if not ip.is_global:
                 return False
     except OSError:
         return False

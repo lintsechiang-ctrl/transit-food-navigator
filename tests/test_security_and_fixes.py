@@ -64,7 +64,7 @@ class PingHealthAndHeadersTests(unittest.TestCase):
 
         self.assertIsNone(unauth["usage"]["billing"])
         self.assertIsNone(unauth["usage"]["billing_check"])
-        self.assertIsNone(unauth["usage"]["places"]["google"])
+        self.assertIsNone(unauth["usage"]["places"])
         self.assertEqual(unauth["features"]["firestore"]["error"], "")
 
         self.assertEqual(auth["usage"]["billing"], fake_billing)
@@ -320,16 +320,16 @@ class RegressionHardeningTests(unittest.TestCase):
         with (
             mock.patch.object(config, "APP_ACCESS_PIN", "654321"),
             mock.patch.object(config, "EXTERNAL_USAGE_TOKEN", ""),
-            mock.patch("backend.app.places_budget.status", return_value=fake_places),
+            mock.patch("backend.app.places_budget.status", return_value=fake_places) as status_mock,
             mock.patch("backend.shared_budget.shared_counter.online", return_value=True),
             mock.patch("backend.shared_budget.shared_counter.read_many") as read_many_mock,
             mock.patch("backend.app.get_billing_usage", return_value={"available": False}),
             mock.patch("backend.app.reconcile", return_value={}),
         ):
             unauth = self.client.get("/api/health").get_json()
-            self.assertEqual(unauth["usage"]["places"]["shared"]["error"], "")
-            self.assertIsNone(unauth["usage"]["places"]["methods"]["nearby"]["google"])
+            self.assertIsNone(unauth["usage"]["places"])
             read_many_mock.assert_not_called()
+            status_mock.assert_not_called()
 
             for _ in range(5):
                 r = self.client.get("/api/health", headers={"X-App-Pin": "wrong"})
@@ -441,6 +441,46 @@ class RegressionHardeningTests(unittest.TestCase):
     def test_push_ssrf_blocks_non_fcm_googleapis_and_ports(self) -> None:
         self.assertFalse(_is_safe_push_endpoint("https://storage.googleapis.com/bucket"))
         self.assertFalse(_is_safe_push_endpoint("https://fcm.googleapis.com:8443/fcm/send/a"))
+        self.assertFalse(_is_safe_push_endpoint("https://fcm.googleapis.com:99999/fcm/send/a"))
+        self.assertFalse(_is_safe_push_endpoint("https://fcm.googleapis.com:abc/fcm/send/a"))
+        with mock.patch(
+            "backend.services.alert_service.socket.getaddrinfo",
+            return_value=[(2, 1, 6, "", ("100.64.0.1", 443))],
+        ):
+            self.assertFalse(_is_safe_push_endpoint("https://fcm.googleapis.com/fcm/send/cgnat"))
+
+    def test_bus_partial_feed_keeps_buses_when_busdata_fails(self) -> None:
+        from backend.services.bus_service import BusService, StaticBusIndex
+
+        svc = BusService()
+        idx = StaticBusIndex(built_at=1.0)
+        svc._eta_by_stop = {"NTPC:stop1": 120, "TPE:stop1": 60}
+        svc._buses_by_route_dir = {("NTPC:100", "0"): [{"bus_id": "OLD-N"}], ("TPE:307", "0"): [{"bus_id": "OLD-T"}]}
+        svc._dynamic_at = 0.0
+
+        def fake_fetch(city, filename):
+            if city == "NTPC" and filename == "GetBusData.gz":
+                raise RuntimeError("ntpc busdata down")
+            if filename == "GetEstimateTime.gz":
+                return [{"StopID": "stop1", "EstimateTime": 30}]
+            return []
+
+        with mock.patch("backend.services.bus_service._fetch_gz_json", side_effect=fake_fetch):
+            svc._refresh_dynamic(idx)
+
+        self.assertIn(("NTPC:100", "0"), svc._buses_by_route_dir)
+        self.assertEqual(svc._eta_by_stop.get("NTPC:stop1"), 120)
+        self.assertEqual(svc._eta_by_stop.get("TPE:stop1"), 30)
+
+    def test_rate_limiter_prunes_expired_pin_entries_only_after_24h(self) -> None:
+        lim = RateLimiter()
+        lim._events[("pin_fail", "old-ip")] = lim._events.setdefault(("pin_fail", "old-ip"), __import__("collections").deque())
+        lim._events[("pin_fail", "old-ip")].append(-100000.0)
+        lim.record_failure("usage_token_fail", "1.1.1.1", window_sec=600)
+        for i in range(MAX_LIMITER_BUCKETS + 20):
+            lim.allow("other_bucket", f"ip-{i}", limit=5, window_sec=60)
+        self.assertNotIn(("pin_fail", "old-ip"), lim._events)
+        self.assertIn(("usage_token_fail", "1.1.1.1"), lim._events)
 
 
 if __name__ == "__main__":

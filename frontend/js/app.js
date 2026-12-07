@@ -622,12 +622,13 @@ document.addEventListener("DOMContentLoaded", () => {
 
   (async () => {
     await refreshHealth();
+    if (state.pinPending) return;
     if (state.features?.pin_protected) {
       try {
         await apiFetch("/api/mrt/stations?system=TRTC", { allowDuringPinPrompt: true });
         bootstrapAuthenticated();
       } catch (err) {
-        if (err?.status === 401 || err?.status === 429 || String(err?.code || "").startsWith("PIN")) {
+        if (err?.status === 401 || err?.code === "PIN_LOCKED" || String(err?.code || "").startsWith("PIN")) {
           // 401/429 PIN_* opens PIN modal; bootstrap runs once unlocked.
         } else {
           showToast("暫時無法連線後端，先使用離線與快取功能");
@@ -702,12 +703,10 @@ document.addEventListener("DOMContentLoaded", () => {
       pinErr.textContent = "";
       pinModal.classList.remove("open");
       showToast("解鎖成功！");
+      await refreshHealth();
       bootstrapAuthenticated();
       if (document.getElementById("view-bus")?.classList.contains("active")) resumeBusAutoRefresh();
-      if (document.getElementById("view-mrt")?.classList.contains("active")) {
-        ensureMrtLoaded();
-        resumeMrtAutoRefresh();
-      }
+      if (document.getElementById("view-mrt")?.classList.contains("active")) resumeMrtAutoRefresh();
       if (document.getElementById("view-food")?.classList.contains("active")) searchFood();
     } catch (err) {
       pinErr.textContent = err.message || "PIN 驗證失敗";
