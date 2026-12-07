@@ -126,18 +126,32 @@ def _fetch_area_places(area: dict[str, Any]) -> tuple[dict[str, dict[str, Any]],
             "circle": {"center": {"latitude": area["lat"], "longitude": area["lon"]}, "radius": AREA_RADIUS_M}
         },
     }
+    errs: list[Exception] = []
+    ok_calls = 0
+    text_hits: set[str] = set()
     with ThreadPoolExecutor(max_workers=6) as pool:
         nearby_futs = [pool.submit(_post_places, PLACES_NEARBY_URL, b) for b in nearby_bodies]
         text_fut = pool.submit(_post_places, PLACES_TEXT_URL, text_body)
         for fut in nearby_futs:
-            for p in fut.result():
+            try:
+                for p in fut.result():
+                    if p.get("id"):
+                        found[p["id"]] = p
+                ok_calls += 1
+            except Exception as exc:
+                errs.append(exc)
+                logger.warning("New-shop nearby grid call failed: %s", exc)
+        try:
+            for p in text_fut.result():
                 if p.get("id"):
-                    found[p["id"]] = p
-        text_hits: set[str] = set()
-        for p in text_fut.result():
-            if p.get("id"):
-                found.setdefault(p["id"], p)
-                text_hits.add(p["id"])
+                    found.setdefault(p["id"], p)
+                    text_hits.add(p["id"])
+            ok_calls += 1
+        except Exception as exc:
+            errs.append(exc)
+            logger.warning("New-shop text search failed: %s", exc)
+    if ok_calls == 0 and errs:
+        raise errs[0]
     return found, text_hits
 
 

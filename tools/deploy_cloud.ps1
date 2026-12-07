@@ -29,7 +29,8 @@ Set-Location $root
 $CloudEnvKeys = @(
     "TDX_CLIENT_ID", "TDX_CLIENT_SECRET", "GOOGLE_PLACES_API_KEY", "GEMINI_API_KEY", "GEMINI_MODEL",
     "GEMINI_FALLBACK_MODEL", "APP_ACCESS_PIN", "EXA_API_KEY", "TAVILY_API_KEY", "EXTERNAL_USAGE_TOKEN",
-    "AUTH_SESSION_SECRET", "GOOGLE_OAUTH_CLIENT_ID", "ALLOWED_LOGIN_EMAILS"
+    "AUTH_SESSION_SECRET", "GOOGLE_OAUTH_CLIENT_ID", "ALLOWED_LOGIN_EMAILS",
+    "CORS_ALLOWED_ORIGINS", "ALLOW_TAILSCALE_CORS", "TAILSCALE_CORS_SUFFIX"
 )
 # Fixed values for the cloud copy on first install
 $CloudFixed = [ordered]@{ "USE_FIRESTORE" = "true"; "REQUIRE_PIN_FOR_PAID_API" = "true" }
@@ -169,17 +170,22 @@ if ($SyncEnv) {
 }
 
 # ---- 測試 ----
-if (-not $SkipTests -and $doBackend) {
-    Write-Step "執行測試"
-    $python = Join-Path $root ".venv\Scripts\python.exe"
-    if (-not (Test-Path $python)) { $python = "py" }
-    & $python -m unittest discover -s tests -p "test_*.py"
-    if ($LASTEXITCODE -ne 0) { Stop-Deploy "後端測試沒過，不部署" }
-    $nodeExe = (Get-Command "node" -ErrorAction SilentlyContinue).Source
-    if (-not $nodeExe -and (Test-Path "C:\Program Files\nodejs\node.exe")) { $nodeExe = "C:\Program Files\nodejs\node.exe" }
-    if ($nodeExe -and (Test-Path (Join-Path $root "tests\frontend_unit.test.mjs"))) {
-        & $nodeExe --test (Join-Path $root "tests\frontend_unit.test.mjs")
-        if ($LASTEXITCODE -ne 0) { Stop-Deploy "前端單元測試沒過，不部署" }
+if (-not $SkipTests) {
+    if ($doBackend) {
+        Write-Step "執行後端測試"
+        $python = Join-Path $root ".venv\Scripts\python.exe"
+        if (-not (Test-Path $python)) { $python = "py" }
+        & $python -m unittest discover -s tests -p "test_*.py"
+        if ($LASTEXITCODE -ne 0) { Stop-Deploy "後端測試沒過，不部署" }
+    }
+    if ($doFrontend) {
+        $nodeExe = (Get-Command "node" -ErrorAction SilentlyContinue).Source
+        if (-not $nodeExe -and (Test-Path "C:\Program Files\nodejs\node.exe")) { $nodeExe = "C:\Program Files\nodejs\node.exe" }
+        if ($nodeExe -and (Test-Path (Join-Path $root "tests\frontend_unit.test.mjs"))) {
+            Write-Step "執行前端測試"
+            & $nodeExe --test (Join-Path $root "tests\frontend_unit.test.mjs")
+            if ($LASTEXITCODE -ne 0) { Stop-Deploy "前端單元測試沒過，不部署" }
+        }
     }
 }
 
@@ -217,6 +223,7 @@ if ($Setup) {
         & $gcloud firestore databases create --project $project --location=$region --type=firestore-native
         if ($LASTEXITCODE -ne 0) { Stop-Deploy "建立 Firestore 失敗" }
     } else { Write-Host "已有資料庫，略過" }
+    & $gcloud firestore fields ttls update expire_at --collection-group=tw_transit_cache --enable-ttl --project=$project --quiet 2>$null | Out-Null
 
     Write-Step "Cloud Run 權限"
     $number = & $gcloud projects describe $project --format="value(projectNumber)"

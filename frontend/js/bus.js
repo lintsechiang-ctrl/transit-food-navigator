@@ -575,10 +575,12 @@ function renderSavedCommutes() {
 
 function startDirectAutoRefresh() {
   stopBusAutoRefresh();
+  if (currentTimeMode !== "now") return;
   refreshTimer = setInterval(() => {
     if (
       !document.hidden &&
       currentMode === "direct" &&
+      currentTimeMode === "now" &&
       !activeRouteKey &&
       directTo &&
       document.getElementById("view-bus").classList.contains("active")

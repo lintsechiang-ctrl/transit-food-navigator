@@ -566,7 +566,6 @@ document.addEventListener("DOMContentLoaded", () => {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
 
-  startLocationTracking();
   initMapModule({
     onSwitchTab: switchTab,
     onOpenRoute: (routeKey, goBack) => {
@@ -606,7 +605,12 @@ document.addEventListener("DOMContentLoaded", () => {
   initAlertsModule({ skipInitialFetch: true });
 
   let syncInitialized = false;
+  let trackingStarted = false;
   const bootstrapAuthenticated = () => {
+    if (!trackingStarted) {
+      trackingStarted = true;
+      startLocationTracking();
+    }
     locateUser(false);
     refreshNewShops();
     refreshAlerts(true);
@@ -622,8 +626,13 @@ document.addEventListener("DOMContentLoaded", () => {
       try {
         await apiFetch("/api/mrt/stations?system=TRTC", { allowDuringPinPrompt: true });
         bootstrapAuthenticated();
-      } catch {
-        // Single preflight failed with 401 PIN_*: PIN modal opens without triggering 5x lockout.
+      } catch (err) {
+        if (err?.status === 401 || err?.status === 429 || String(err?.code || "").startsWith("PIN")) {
+          // 401/429 PIN_* opens PIN modal; bootstrap runs once unlocked.
+        } else {
+          showToast("暫時無法連線後端，先使用離線與快取功能");
+          bootstrapAuthenticated();
+        }
       }
     } else {
       bootstrapAuthenticated();
@@ -662,12 +671,18 @@ document.addEventListener("DOMContentLoaded", () => {
   window.addEventListener("twtf:pin-required", (e) => {
     stopBusAutoRefresh();
     stopMrtAutoRefresh();
+    const msg =
+      e.detail?.code === "PIN_INVALID" || e.detail?.code === "PIN_LOCKED"
+        ? e.detail.message || "密碼錯誤"
+        : "";
     if (!pinModal.classList.contains("open")) {
       pinInput.value = "";
       pinInput.placeholder = state.pin ? "本機密碼已過期或錯誤，請重新輸入" : "輸入後端設定的 APP_ACCESS_PIN";
-      pinErr.textContent = e.detail?.code === "PIN_INVALID" ? (e.detail.message || "密碼錯誤") : "";
+      pinErr.textContent = msg;
       pinModal.classList.add("open");
       setTimeout(() => pinInput.focus(), 120);
+    } else if (msg) {
+      pinErr.textContent = msg;
     }
   });
 
@@ -688,7 +703,11 @@ document.addEventListener("DOMContentLoaded", () => {
       pinModal.classList.remove("open");
       showToast("解鎖成功！");
       bootstrapAuthenticated();
-      if (document.getElementById("view-mrt")?.classList.contains("active")) ensureMrtLoaded();
+      if (document.getElementById("view-bus")?.classList.contains("active")) resumeBusAutoRefresh();
+      if (document.getElementById("view-mrt")?.classList.contains("active")) {
+        ensureMrtLoaded();
+        resumeMrtAutoRefresh();
+      }
       if (document.getElementById("view-food")?.classList.contains("active")) searchFood();
     } catch (err) {
       pinErr.textContent = err.message || "PIN 驗證失敗";

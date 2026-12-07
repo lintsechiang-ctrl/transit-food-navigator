@@ -83,3 +83,10 @@ test("sync diffItems and fromServer handle additions, deletions, and firstSync",
     ["TPE:262", "TPE:307"]
   );
 });
+
+test("food.js uses NLSC {z}/{y}/{x} tile coordinates", async () => {
+  const { readFileSync } = await import("node:fs");
+  const foodSrc = readFileSync(new URL("../frontend/js/food.js", import.meta.url), "utf8");
+  assert.ok(foodSrc.includes("wmts.nlsc.gov.tw/wmts/EMAP/default/GoogleMapsCompatible/{z}/{y}/{x}"));
+  assert.equal(foodSrc.includes("GoogleMapsCompatible/{z}/{x}/{y}"), false);
+});

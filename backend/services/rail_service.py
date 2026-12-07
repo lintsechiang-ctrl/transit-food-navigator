@@ -23,6 +23,7 @@ import requests
 
 from backend.config import DATA_DIR, cache_store
 from backend.geo import estimate_walk_minutes, haversine_m
+from backend.http_client import pooled_get
 from backend.services.tdx_service import TdxRateLimitError, tdx_service
 
 logger = logging.getLogger(__name__)
@@ -211,7 +212,7 @@ class RailService:
                 self._mem_cache[ck] = (now, now + 1800, disk)
             return disk
 
-        resp = requests.get(TRA_ODS_LIST_URL, timeout=12)
+        resp = pooled_get(requests, TRA_ODS_LIST_URL, timeout=12)
         resp.raise_for_status()
         mapping: dict[str, str] = {}
         for href, ymd in re.findall(r'href="(/tra-ods-web/ods/download/dataResource/[^"]+)"[^>]*>(\d{8})\.json<', resp.text):
@@ -258,7 +259,7 @@ class RailService:
                 dl_url = url_map.get(target_date)
                 if not dl_url:
                     return None
-                resp = requests.get(dl_url, timeout=20)
+                resp = pooled_get(requests, dl_url, timeout=20)
                 resp.raise_for_status()
                 raw = resp.json()
                 infos = raw.get("TrainInfos") or []

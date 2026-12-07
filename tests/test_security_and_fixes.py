@@ -299,5 +299,149 @@ class QuotaAndStorageFixesTests(unittest.TestCase):
         self.assertLessEqual(len(lim._events), MAX_LIMITER_BUCKETS)
 
 
+class RegressionHardeningTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.client = app.test_client()
+        rate_limiter.clear("pin_fail", "all")
+        rate_limiter.clear("pin_fail_global", "all")
+        rate_limiter.clear("pin_fail", "127.0.0.1")
+
+    def tearDown(self) -> None:
+        rate_limiter.clear("pin_fail", "127.0.0.1")
+        rate_limiter.clear("pin_fail_global", "all")
+
+    def test_health_pin_rate_limit_and_shared_redaction(self) -> None:
+        fake_places = {
+            "google": {"total": 10},
+            "shared": {"configured": True, "online": True, "error": "secret-shared-err"},
+            "methods": {"nearby": {"daily_limit": 10, "monthly_limit": 100, "google": {"total": 7}}},
+            "text_pro": {"month_count": 1},
+        }
+        with (
+            mock.patch.object(config, "APP_ACCESS_PIN", "654321"),
+            mock.patch.object(config, "EXTERNAL_USAGE_TOKEN", ""),
+            mock.patch("backend.app.places_budget.status", return_value=fake_places),
+            mock.patch("backend.shared_budget.shared_counter.online", return_value=True),
+            mock.patch("backend.shared_budget.shared_counter.read_many") as read_many_mock,
+            mock.patch("backend.app.get_billing_usage", return_value={"available": False}),
+            mock.patch("backend.app.reconcile", return_value={}),
+        ):
+            unauth = self.client.get("/api/health").get_json()
+            self.assertEqual(unauth["usage"]["places"]["shared"]["error"], "")
+            self.assertIsNone(unauth["usage"]["places"]["methods"]["nearby"]["google"])
+            read_many_mock.assert_not_called()
+
+            for _ in range(5):
+                r = self.client.get("/api/health", headers={"X-App-Pin": "wrong"})
+                self.assertEqual(r.status_code, 401)
+                self.assertEqual(r.get_json()["code"], "PIN_INVALID")
+            r6 = self.client.get("/api/health", headers={"X-App-Pin": "wrong"})
+            self.assertEqual(r6.status_code, 429)
+            self.assertEqual(r6.get_json()["code"], "PIN_LOCKED")
+
+            rate_limiter.clear("pin_fail", "127.0.0.1")
+            ok_resp = self.client.get("/api/health", headers={"X-App-Pin": "654321"})
+            self.assertEqual(ok_resp.status_code, 200)
+            read_many_mock.assert_called_once()
+            keys_read = read_many_mock.call_args[0][0]
+            self.assertNotIn("gemini", keys_read)
+            self.assertNotIn("exa", keys_read)
+            self.assertNotIn("tavily", keys_read)
+            self.assertNotIn("gemini_mail", keys_read)
+
+    def test_tailscale_cors_exact_host_match(self) -> None:
+        from backend.app import _allowed_cors_origin
+
+        with (
+            mock.patch.object(config, "ALLOW_TAILSCALE_CORS", True),
+            mock.patch.object(config, "TAILSCALE_CORS_SUFFIX", "pc.tail123.ts.net"),
+        ):
+            self.assertEqual(_allowed_cors_origin("https://pc.tail123.ts.net"), "https://pc.tail123.ts.net")
+            self.assertEqual(_allowed_cors_origin("https://api.pc.tail123.ts.net"), "https://api.pc.tail123.ts.net")
+            self.assertIsNone(_allowed_cors_origin("https://evilpc.tail123.ts.net"))
+
+    def test_cache_store_preserves_persistent_keys_under_eviction(self) -> None:
+        store = config.CacheStore.__new__(config.CacheStore)
+        import collections, threading, time
+        store._lock = threading.Lock()
+        store._mem = collections.OrderedDict()
+        store._neg_until = {}
+        store._firestore_client = None
+        store._backend_name = "memory"
+
+        now = time.time()
+        with store._lock:
+            store._mem_put_locked("places_budget:v1", now + 86400, {"used": 99}, now=now)
+            store._mem_put_locked("expired:old", now - 10, {"x": 1}, now=now)
+            for i in range(config.MEM_CACHE_MAX_ITEMS + 25):
+                store._mem_put_locked(f"tmp:{i}", now + 600, i, now=now)
+
+        self.assertIn("places_budget:v1", store._mem)
+        self.assertNotIn("expired:old", store._mem)
+        self.assertLessEqual(len(store._mem), config.MEM_CACHE_MAX_ITEMS)
+
+    def test_rate_limiter_preserves_pin_buckets_on_flood(self) -> None:
+        lim = RateLimiter()
+        lim.record_failure("pin_fail", "1.2.3.4", window_sec=600)
+        lim.record_failure("pin_fail_global", "all", window_sec=600)
+        for i in range(MAX_LIMITER_BUCKETS + 50):
+            lim.allow("other_bucket", f"ip-{i}", limit=5, window_sec=60)
+        self.assertIn(("pin_fail", "1.2.3.4"), lim._events)
+        self.assertIn(("pin_fail_global", "all"), lim._events)
+
+    def test_bus_partial_city_failure_keeps_cached_city(self) -> None:
+        from backend.services.bus_service import BusService, StaticBusIndex
+
+        svc = BusService()
+        idx = StaticBusIndex(built_at=1.0)
+        svc._eta_by_stop = {"NTPC:stop1": 120, "TPE:stop1": 60}
+        svc._buses_by_route_dir = {("NTPC:100", "0"): [{"bus_id": "OLD-N"}], ("TPE:307", "0"): [{"bus_id": "OLD-T"}]}
+        svc._dynamic_at = 0.0
+
+        def fake_fetch(city, filename):
+            if city == "NTPC":
+                raise RuntimeError("ntpc down")
+            if filename == "GetEstimateTime.gz":
+                return [{"StopID": "stop1", "EstimateTime": 30}]
+            return []
+
+        with mock.patch("backend.services.bus_service._fetch_gz_json", side_effect=fake_fetch):
+            svc._refresh_dynamic(idx)
+
+        self.assertEqual(svc._eta_by_stop.get("NTPC:stop1"), 120)
+        self.assertEqual(svc._eta_by_stop.get("TPE:stop1"), 30)
+        self.assertIn(("NTPC:100", "0"), svc._buses_by_route_dir)
+
+    def test_review_growth_uses_taipei_day(self) -> None:
+        from backend.services.food_service import FoodService
+
+        # 2026-12-07 16:30 UTC == 2026-12-08 00:30 UTC+8
+        now = datetime(2026, 12, 7, 16, 30, tzinfo=timezone.utc).timestamp()
+        tpe_day = int((now + 8 * 3600) // 86400)
+        growth = FoodService.review_growth([[tpe_day - 7, 100]], 114, now=now)
+        self.assertIsNotNone(growth)
+        self.assertEqual(growth["days"], 7)
+
+    def test_new_shop_partial_grid_failure_keeps_ok_results(self) -> None:
+        from backend.services.new_shop_service import _fetch_area_places
+
+        calls = 0
+
+        def fake_post(url, body):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("one grid tile blipped")
+            return [{"id": f"p{calls}", "displayName": {"text": f"Shop {calls}"}}]
+
+        with mock.patch("backend.services.new_shop_service._post_places", side_effect=fake_post):
+            found, _ = _fetch_area_places({"lat": 25.04, "lon": 121.52})
+        self.assertGreaterEqual(len(found), 4)
+
+    def test_push_ssrf_blocks_non_fcm_googleapis_and_ports(self) -> None:
+        self.assertFalse(_is_safe_push_endpoint("https://storage.googleapis.com/bucket"))
+        self.assertFalse(_is_safe_push_endpoint("https://fcm.googleapis.com:8443/fcm/send/a"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -46,6 +46,9 @@ def get_client_ip(req: Any, trusted_proxy_hops: int | None = None) -> str:
 MAX_LIMITER_BUCKETS = 4096
 
 
+_PROTECTED_LIMITER_BUCKETS = frozenset({"pin_fail", "pin_fail_global"})
+
+
 class RateLimiter:
     """Thread-safe sliding-window in-memory rate limiter & failure blocker."""
 
@@ -58,12 +61,19 @@ class RateLimiter:
         self._op_count += 1
         if len(self._events) <= MAX_LIMITER_BUCKETS and self._op_count % 256 != 0:
             return
-        empty_keys = [k for k, q in self._events.items() if not q or (now - q[-1]) > 86400]
+        empty_keys = [
+            k for k, q in self._events.items()
+            if k[0] not in _PROTECTED_LIMITER_BUCKETS and (not q or (now - q[-1]) > 86400)
+        ]
         for k in empty_keys:
             self._events.pop(k, None)
         if len(self._events) > MAX_LIMITER_BUCKETS:
-            oldest = sorted(self._events.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)
-            for k, _ in oldest[: len(self._events) - MAX_LIMITER_BUCKETS // 2]:
+            evictable = [
+                (k, q) for k, q in self._events.items() if k[0] not in _PROTECTED_LIMITER_BUCKETS
+            ]
+            oldest = sorted(evictable, key=lambda kv: kv[1][-1] if kv[1] else 0.0)
+            to_drop = min(len(oldest), len(self._events) - MAX_LIMITER_BUCKETS // 2)
+            for k, _ in oldest[:to_drop]:
                 self._events.pop(k, None)
 
     def allow(self, bucket: str, key: str, limit: int, window_sec: int) -> bool:

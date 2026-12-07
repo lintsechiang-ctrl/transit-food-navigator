@@ -13,7 +13,7 @@ import requests
 
 from backend.config import GOOGLE_PLACES_API_KEY, cache_store
 from backend.geo import haversine_m
-from backend.http_client import pooled_get
+from backend.http_client import pooled_get, pooled_post
 from backend.places_budget import PlacesBudgetExceeded, places_budget
 
 logger = logging.getLogger(__name__)
@@ -34,7 +34,9 @@ _geo_sf_locks: dict[str, threading.Lock] = {}
 def _geo_lock(key: str) -> threading.Lock:
     with _geo_sf_guard:
         if len(_geo_sf_locks) > 512:
-            _geo_sf_locks.clear()
+            idle = [k for k, lk in _geo_sf_locks.items() if k != key and not lk.locked()]
+            for k in idle[: len(idle) // 2 or len(idle)]:
+                _geo_sf_locks.pop(k, None)
         return _geo_sf_locks.setdefault(key, threading.Lock())
 
 
@@ -117,7 +119,7 @@ def _call_photon(q: str, bias_lat: Optional[float], bias_lon: Optional[float], l
         "lat": bias_lat if bias_lat is not None else 25.04,
         "lon": bias_lon if bias_lon is not None else 121.52,
     }
-    resp = requests.get(PHOTON_URL, params=params, headers={"User-Agent": OSM_USER_AGENT}, timeout=10)
+    resp = pooled_get(requests, PHOTON_URL, params=params, headers={"User-Agent": OSM_USER_AGENT}, timeout=10)
     resp.raise_for_status()
     feats = (resp.json() or {}).get("features") or []
     out: list[dict[str, Any]] = []
@@ -180,7 +182,7 @@ def _call_google_places_text(
             }
         }
     places_budget.require(1, sku="text_pro")  # ids, names, addresses, locations only
-    resp = requests.post(PLACES_TEXT_URL, headers=headers, json=body, timeout=10)
+    resp = pooled_post(requests, PLACES_TEXT_URL, headers=headers, json=body, timeout=10)
     resp.raise_for_status()
     places = (resp.json() or {}).get("places") or []
     out: list[dict[str, Any]] = []

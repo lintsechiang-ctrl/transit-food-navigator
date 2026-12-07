@@ -66,6 +66,7 @@ let showAllStations = false; // reset when switching system
 let mrtLoadedOnce = false;
 let mrtTimer = null;
 let searchDebounceTimer = null;
+let stationDetailSeq = 0;
 let onOpenRouteCb = null;
 let onOpenFoodCb = null;
 
@@ -160,11 +161,11 @@ function showStationListPane() {
 }
 
 export async function loadStationList() {
-  mrtLoadedOnce = true;
   const listEl = document.getElementById("mrt-station-list");
   const q = document.getElementById("mrt-search-input").value.trim();
   if (isRailSystem(activeSystem)) {
-    return loadRailListAndOd(activeSystem, q);
+    const res = await loadRailListAndOd(activeSystem, q);
+    return res;
   }
   listEl.innerHTML = '<div class="skeleton"></div>';
 
@@ -172,6 +173,7 @@ export async function loadStationList() {
     const data = await apiFetch(
       `/api/mrt/stations?system=${encodeURIComponent(activeSystem)}&lat=${state.userLat}&lon=${state.userLon}&q=${encodeURIComponent(q)}`
     );
+    mrtLoadedOnce = true;
     const stations = data.stations || [];
     if (!stations.length) {
       listEl.innerHTML = `<div class="empty-state">找不到符合條件的捷運站</div>`;
@@ -257,11 +259,15 @@ document.addEventListener("visibilitychange", () => {
 
 async function loadAndRenderStationDetail(silent) {
   if (!activeStationUid) return;
+  const seq = ++stationDetailSeq;
+  const targetSys = activeSystem;
+  const targetUid = activeStationUid;
   const pane = document.getElementById("mrt-detail-pane");
   try {
     const data = await apiFetch(
-      `/api/mrt/station/${encodeURIComponent(activeSystem)}/${encodeURIComponent(activeStationUid)}`
+      `/api/mrt/station/${encodeURIComponent(targetSys)}/${encodeURIComponent(targetUid)}`
     );
+    if (seq !== stationDetailSeq || activeStationUid !== targetUid || activeSystem !== targetSys) return;
     const st = data.station;
     state.selectedMrt = st;
 

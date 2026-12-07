@@ -115,9 +115,11 @@ def _allowed_cors_origin(origin: str) -> Optional[str]:
         if "/" in host or "@" in host or ":" in host:
             return None
         suffix = config.TAILSCALE_CORS_SUFFIX or ".ts.net"
-        if not suffix.startswith("."):
-            suffix = f".{suffix}"
-        if host.lower().endswith(suffix):
+        host_l = host.lower()
+        if suffix.startswith("."):
+            if host_l.endswith(suffix):
+                return cleaned
+        elif host_l == suffix or host_l.endswith(f".{suffix}"):
             return cleaned
     return None
 
@@ -209,26 +211,45 @@ def api_ping():
 def api_health():
     pin_secret = config.APP_ACCESS_PIN
     provided = (request.headers.get("X-App-Pin") or "").strip()
-    authed = (not pin_secret) or (bool(provided) and verify_pin_constant_time(provided, pin_secret))
+    if not pin_secret:
+        authed = True
+    elif provided:
+        ip = get_client_ip(request)
+        if rate_limiter.is_blocked("pin_fail", ip, limit=5, window_sec=600) or rate_limiter.is_blocked(
+            "pin_fail_global", "all", limit=30, window_sec=600
+        ):
+            return jsonify({"ok": False, "code": "PIN_LOCKED", "error": "密碼錯誤次數過多，請 10 分鐘後再試"}), 429
+        if not verify_pin_constant_time(provided, pin_secret):
+            rate_limiter.record_failure("pin_fail", ip, window_sec=600)
+            rate_limiter.record_failure("pin_fail_global", "all", window_sec=600)
+            return jsonify({"ok": False, "code": "PIN_INVALID", "error": "PIN 驗證失敗，請輸入正確存取密碼"}), 401
+        rate_limiter.clear("pin_fail", ip)
+        authed = True
+    else:
+        authed = False
 
     from backend.places_budget import PLACES_SKUS
     from backend.shared_budget import shared_counter
 
-    if shared_counter.online():
-        shared_counter.read_many(
-            [f"places_{s}" for s in PLACES_SKUS] + ["gemini", "gemini_mail", "exa", "tavily"]
-        )
+    if authed and shared_counter.online():
+        shared_keys = [f"places_{s}" for s in PLACES_SKUS]
+        if config.EXTERNAL_USAGE_TOKEN:
+            shared_keys.append("gemini_mail")
+        shared_counter.read_many(shared_keys)
     features = config.get_feature_status()
     places = places_budget.status()
     if not authed:
-        # Before PIN unlock: omit billing financial amounts and internal Firestore error details
+        # Before PIN unlock: omit billing financial amounts, official Google metrics, and internal Firestore error details
         safe_features = {**features, "firestore": {"ok": (features.get("firestore") or {}).get("ok"), "error": ""}}
+        safe_shared = {**(places.get("shared") or {}), "error": ""}
+        safe_methods = {m: {**mv, "google": None} for m, mv in (places.get("methods") or {}).items()}
+        safe_places = {**places, "google": None, "shared": safe_shared, "methods": safe_methods}
         return jsonify(
             {
                 "ok": True,
                 "features": safe_features,
                 "usage": {
-                    "places": {**places, "google": None},
+                    "places": safe_places,
                     "billing": None,
                     "billing_check": None,
                     "gemini": gemini_budget.status(),

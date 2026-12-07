@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 import requests
 
 from backend.config import cache_store
+from backend.http_client import pooled_post
 from backend.services.bus_service import bus_service
 
 TAIPEI_TZ = timezone(timedelta(hours=8))
@@ -57,7 +58,6 @@ def _b64url_decode(s: str) -> bytes:
 
 _ALLOWED_PUSH_SUFFIXES = (
     "fcm.googleapis.com",
-    ".googleapis.com",
     "updates.push.services.mozilla.com",
     ".push.apple.com",
     "push.apple.com",
@@ -72,7 +72,13 @@ def _is_safe_push_endpoint(endpoint: str) -> bool:
         parsed = urlparse(endpoint)
     except Exception:
         return False
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.port not in (None, 443)
+    ):
         return False
     host = parsed.hostname.lower().rstrip(".")
     # Reject raw IP addresses
@@ -219,7 +225,7 @@ class WebPushSender:
                 "Urgency": "high",
                 "Authorization": self._build_vapid_auth(endpoint),
             }
-            resp = requests.post(endpoint, data=body, headers=headers, timeout=10)
+            resp = pooled_post(requests, endpoint, data=body, headers=headers, timeout=10, allow_redirects=False)
             return 200 <= resp.status_code < 300
         except Exception:
             logger.warning("Web Push delivery failed", exc_info=True)
@@ -335,6 +341,13 @@ class AlertService:
             for aid, _ in oldest:
                 self._alerts.pop(aid, None)
 
+    def _eval_and_save_new_alert(self, alert: dict[str, Any]) -> None:
+        self._ensure_worker()
+        with self._eval_lock:
+            self._eval_one(alert)
+        with self._lock:
+            self._save_persisted_locked()
+
     def create_alight_alert(
         self,
         client_id: str,
@@ -393,10 +406,7 @@ class AlertService:
             self._alerts[alert_id] = alert
             self._save_persisted_locked()
 
-        self._ensure_worker()
-        self._eval_one(alert)
-        with self._lock:
-            self._save_persisted_locked()
+        self._eval_and_save_new_alert(alert)
         return self._public_alert(alert)
 
     def create_board_alert(
@@ -452,11 +462,8 @@ class AlertService:
             self._alerts[alert_id] = alert
             self._save_persisted_locked()
 
-        self._ensure_worker()
         bus_service.set_fast_polling(True)
-        self._eval_one(alert)
-        with self._lock:
-            self._save_persisted_locked()
+        self._eval_and_save_new_alert(alert)
         return self._public_alert(alert)
 
     def create_stop_board_alert(
@@ -513,11 +520,8 @@ class AlertService:
             self._alerts[alert_id] = alert
             self._save_persisted_locked()
 
-        self._ensure_worker()
         bus_service.set_fast_polling(True)
-        self._eval_one(alert)
-        with self._lock:
-            self._save_persisted_locked()
+        self._eval_and_save_new_alert(alert)
         return self._public_alert(alert)
 
     def cancel_alert(self, alert_id: str, client_id: str = "") -> bool:

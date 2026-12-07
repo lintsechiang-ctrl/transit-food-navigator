@@ -54,8 +54,11 @@ function refreshHeading(force = false) {
   }
   state.heading = heading;
   state.headingSource = source;
-  // Throttle: at most ~4 updates/s, and only when it turned a few degrees
-  const turned = heading == null || lastEmittedHeading == null ? true : Math.abs(((heading - lastEmittedHeading + 540) % 360) - 180) >= 4;
+  // Throttle: at most ~4 updates/s, and only when it turned a few degrees (don't re-emit null -> null)
+  const turned =
+    heading === lastEmittedHeading
+      ? false
+      : heading == null || lastEmittedHeading == null || Math.abs(((heading - lastEmittedHeading + 540) % 360) - 180) >= 4;
   if (force || (now - lastHeadingEmit > 250 && turned)) {
     lastHeadingEmit = now;
     lastEmittedHeading = heading;

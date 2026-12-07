@@ -29,6 +29,7 @@ import requests
 import backend.config as config
 from backend.config import cache_store
 from backend.geo import haversine_m
+from backend.http_client import pooled_get
 
 logger = logging.getLogger(__name__)
 
@@ -184,7 +185,7 @@ class HygieneIndex:
 
     def _download(self) -> None:
         try:
-            resp = requests.get(TAIPEI_HYGIENE_URL, timeout=(5, 30), headers={"User-Agent": "tw-transit-food-pwa/1.0"})
+            resp = pooled_get(requests, TAIPEI_HYGIENE_URL, timeout=(5, 30), headers={"User-Agent": "tw-transit-food-pwa/1.0"})
             resp.raise_for_status()
             text = resp.content.decode("utf-8-sig")
             rows = list(csv.DictReader(io.StringIO(text)))

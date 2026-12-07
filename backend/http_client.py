@@ -6,6 +6,7 @@ while honoring module-level `requests.get`/`requests.post` monkeypatches in unit
 
 from __future__ import annotations
 
+from http.cookiejar import DefaultCookiePolicy
 import threading
 from typing import Any
 
@@ -26,6 +27,8 @@ def get_session() -> requests.Session:
     with _session_lock:
         if _session is None:
             s = requests.Session()
+            # Stateles API calls must not share Set-Cookie state across concurrent threads/requests.
+            s.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
             adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32)
             s.mount("https://", adapter)
             s.mount("http://", adapter)

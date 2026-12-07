@@ -673,7 +673,9 @@ class FoodService:
     def _inflight_lock(self, key: str) -> threading.Lock:
         with self._sf_guard:
             if len(self._sf_locks) > 512:
-                self._sf_locks.clear()
+                idle = [k for k, lk in self._sf_locks.items() if k != key and not lk.locked()]
+                for k in idle[: len(idle) // 2 or len(idle)]:
+                    self._sf_locks.pop(k, None)
             return self._sf_locks.setdefault(key, threading.Lock())
 
     # ---- Review-count history ("recently popular") ----
@@ -713,7 +715,7 @@ class FoodService:
     @staticmethod
     def review_growth(samples: list[list[int]], current: Optional[int], now: Optional[float] = None) -> Optional[dict[str, int]]:
         """{per_30d, days} from the oldest sample at least a week old, or None."""
-        today = int((time.time() if now is None else now) // 86400)
+        today = int(((time.time() if now is None else now) + 8 * 3600) // 86400)
         old = [s for s in samples or [] if today - s[0] >= REVIEW_GROWTH_MIN_DAYS]
         if not old:
             return None
@@ -1190,52 +1192,59 @@ class FoodService:
         if isinstance(cached, dict):
             extra, calls, complete = cached.get("places") or [], 0, True
         else:
-            included = CATEGORY_TYPES.get(category, CATEGORY_TYPES["all"])
-            ring_m = radius_m * TILE_RING_FRACTION
-            tile_r = max(150.0, radius_m * TILE_RADIUS_FRACTION)
-            raw: list[dict[str, Any]] = []
-            calls = 0
-            tile_bodies: list[tuple[int, dict[str, Any]]] = []
-            tile_sku = places_sku_for("nearby", tier)
-            for i in range(TILE_COUNT):
-                if not places_budget.try_consume(1, sku=tile_sku):
-                    break
-                calls += 1
-                ang = math.radians(360.0 * i / TILE_COUNT)
-                clat = lat + (ring_m * math.cos(ang)) / 111_320.0
-                clon = lon + (ring_m * math.sin(ang)) / (111_320.0 * math.cos(math.radians(lat)))
-                tile_bodies.append((
-                    i,
-                    {
-                        "includedTypes": included,
-                        "maxResultCount": 20,
-                        "rankPreference": TILE_RANK,
-                        "languageCode": "zh-TW",
-                        "locationRestriction": {
-                            "circle": {"center": {"latitude": clat, "longitude": clon}, "radius": tile_r}
-                        },
-                    },
-                ))
+            with self._inflight_lock(f"expand:{cache_key}"):
+                cached = cache_store.get(cache_key)
+                if isinstance(cached, dict):
+                    extra, calls, complete = cached.get("places") or [], 0, True
+                else:
+                    included = CATEGORY_TYPES.get(category, CATEGORY_TYPES["all"])
+                    ring_m = radius_m * TILE_RING_FRACTION
+                    tile_r = max(150.0, radius_m * TILE_RADIUS_FRACTION)
+                    raw: list[dict[str, Any]] = []
+                    calls = 0
+                    failed_tiles = 0
+                    tile_bodies: list[tuple[int, dict[str, Any]]] = []
+                    tile_sku = places_sku_for("nearby", tier)
+                    for i in range(TILE_COUNT):
+                        if not places_budget.try_consume(1, sku=tile_sku):
+                            break
+                        calls += 1
+                        ang = math.radians(360.0 * i / TILE_COUNT)
+                        clat = lat + (ring_m * math.cos(ang)) / 111_320.0
+                        clon = lon + (ring_m * math.sin(ang)) / (111_320.0 * math.cos(math.radians(lat)))
+                        tile_bodies.append((
+                            i,
+                            {
+                                "includedTypes": included,
+                                "maxResultCount": 20,
+                                "rankPreference": TILE_RANK,
+                                "languageCode": "zh-TW",
+                                "locationRestriction": {
+                                    "circle": {"center": {"latitude": clat, "longitude": clon}, "radius": tile_r}
+                                },
+                            },
+                        ))
 
-            def _fetch_tile(body: dict[str, Any]) -> list[dict[str, Any]]:
-                r = pooled_post(requests, PLACES_NEARBY_URL, headers=headers, json=body, timeout=12)
-                r.raise_for_status()
-                return r.json().get("places", [])
+                    def _fetch_tile(body: dict[str, Any]) -> list[dict[str, Any]]:
+                        r = pooled_post(requests, PLACES_NEARBY_URL, headers=headers, json=body, timeout=12)
+                        r.raise_for_status()
+                        return r.json().get("places", [])
 
-            if tile_bodies:
-                with ThreadPoolExecutor(max_workers=len(tile_bodies)) as pool:
-                    futs = [(idx_tile, pool.submit(_fetch_tile, b)) for idx_tile, b in tile_bodies]
-                    for idx_tile, fut in futs:
-                        try:
-                            raw.extend(fut.result())
-                        except Exception:
-                            logger.warning("Sub-area Places search %d failed", idx_tile, exc_info=True)
-            self.note_business_status(raw)
-            self._record_review_counts(raw)
-            extra = self._stamp_fetched([p for p in self._places_to_items(raw, lat, lon) if p["distance_m"] <= radius_m])
-            complete = calls == TILE_COUNT
-            if extra and complete:
-                cache_store.set(cache_key, {"places": extra}, PLACES_NEARBY_CACHE_SECONDS)
+                    if tile_bodies:
+                        with ThreadPoolExecutor(max_workers=len(tile_bodies)) as pool:
+                            futs = [(idx_tile, pool.submit(_fetch_tile, b)) for idx_tile, b in tile_bodies]
+                            for idx_tile, fut in futs:
+                                try:
+                                    raw.extend(fut.result())
+                                except Exception:
+                                    failed_tiles += 1
+                                    logger.warning("Sub-area Places search %d failed", idx_tile, exc_info=True)
+                    self.note_business_status(raw)
+                    self._record_review_counts(raw)
+                    extra = self._stamp_fetched([p for p in self._places_to_items(raw, lat, lon) if p["distance_m"] <= radius_m])
+                    complete = calls == TILE_COUNT and failed_tiles == 0
+                    if extra and complete:
+                        cache_store.set(cache_key, {"places": extra}, PLACES_NEARBY_CACHE_SECONDS)
 
         extra = self._localize({"places": extra}, user_lat, user_lon, wanted_r)["places"]
         seen = {p.get("place_id") for p in base.get("places") or []}
@@ -1649,7 +1658,7 @@ class FoodService:
         }
         places_budget.require(1, sku="details_atmosphere")  # reviews / editorialSummary
         url = PLACES_DETAIL_URL.format(place_id=place_id)
-        resp = requests.get(url, params={"languageCode": "zh-TW"}, headers=headers, timeout=12)
+        resp = pooled_get(requests, url, params={"languageCode": "zh-TW"}, headers=headers, timeout=12)
         resp.raise_for_status()
         p = resp.json()
         self.note_business_status([p])
@@ -1837,7 +1846,8 @@ complaints 最多 3 項，依抱怨次數由多到少排列；沒有明顯負評
         primary_model = config.GEMINI_MODEL
         fallback_model = getattr(config, "GEMINI_FALLBACK_MODEL", "")
         used_model = primary_model
-        resp = requests.post(
+        resp = pooled_post(
+            requests,
             GEMINI_URL.format(model=primary_model),
             headers=req_headers,
             json=req_json,
@@ -1858,7 +1868,8 @@ complaints 最多 3 項，依抱怨次數由多到少排列；沒有明顯負評
                 fallback_model,
             )
             used_model = fallback_model
-            resp = requests.post(
+            resp = pooled_post(
+                requests,
                 GEMINI_URL.format(model=fallback_model),
                 headers=req_headers,
                 json=req_json,

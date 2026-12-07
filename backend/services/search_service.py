@@ -19,6 +19,7 @@ import requests
 
 import backend.config as config
 from backend.config import cache_store
+from backend.http_client import pooled_post
 from backend.places_budget import exa_budget, tavily_budget
 
 logger = logging.getLogger(__name__)
@@ -79,7 +80,8 @@ def _search_exa(query: str, domains: Optional[list[str]] = None) -> list[dict[st
     }
     if domains:
         body["includeDomains"] = domains
-    resp = requests.post(
+    resp = pooled_post(
+        requests,
         EXA_URL,
         headers={"x-api-key": config.EXA_API_KEY},
         json=body,
@@ -105,7 +107,8 @@ def _search_tavily(query: str, domains: Optional[list[str]] = None) -> list[dict
     body: dict[str, Any] = {"query": query, "search_depth": "basic", "max_results": MAX_ARTICLES}
     if domains:
         body["include_domains"] = domains
-    resp = requests.post(
+    resp = pooled_post(
+        requests,
         TAVILY_URL,
         headers={"Authorization": f"Bearer {config.TAVILY_API_KEY}"},
         json=body,

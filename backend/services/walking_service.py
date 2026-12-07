@@ -19,6 +19,7 @@ from typing import Any, Optional
 import requests
 
 from backend.config import cache_store
+from backend.http_client import pooled_get
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +80,8 @@ def walking_routes(
             + [f"{destinations[i][1]:.6f},{destinations[i][0]:.6f}" for i in chunk]
         )
         try:
-            resp = requests.get(
+            resp = pooled_get(
+                requests,
                 OSRM_FOOT_TABLE_URL.format(coords=coords),
                 params={"sources": "0", "annotations": "distance,duration"},
                 headers={"User-Agent": USER_AGENT},

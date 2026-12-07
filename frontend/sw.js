@@ -1,8 +1,8 @@
-const CACHE_NAME = "tw-transit-food-v48";
+const CACHE_NAME = "tw-transit-food-v49";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
-  "/css/styles.css?v=48",
+  "/css/styles.css?v=49",
   "/js/theme-init.js",
   "/js/api.js",
   "/js/app.js",
@@ -34,7 +34,7 @@ self.addEventListener("install", (event) => {
   event.waitUntil(
     caches
       .open(CACHE_NAME)
-      .then((cache) => cache.addAll(SHELL_ASSETS))
+      .then((cache) => cache.addAll(SHELL_ASSETS.map((u) => new Request(u, { cache: "reload" }))))
       .then(() => self.skipWaiting())
   );
 });
@@ -80,11 +80,12 @@ self.addEventListener("fetch", (event) => {
         .then((resp) => {
           if (resp && resp.ok) {
             const clone = resp.clone();
-            caches.open(CACHE_NAME).then((c) => c.put(event.request, clone));
+            return caches.open(CACHE_NAME).then((c) => c.put(event.request, clone)).then(() => resp);
           }
           return resp;
         })
-        .catch(() => cached);
+        .catch(() => cached || Response.error());
+      event.waitUntil(netPromise.catch(() => {}));
       return cached || netPromise;
     })
   );

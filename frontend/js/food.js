@@ -958,7 +958,7 @@ function renderPlaceList(listEl, data) {
       const tileUrl =
         state.mapLayer === "osm"
           ? "https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png"
-          : "https://wmts.nlsc.gov.tw/wmts/EMAP/default/GoogleMapsCompatible/{z}/{x}/{y}";
+          : "https://wmts.nlsc.gov.tw/wmts/EMAP/default/GoogleMapsCompatible/{z}/{y}/{x}";
       const tileAttr = state.mapLayer === "osm" ? "© OpenStreetMap © CARTO" : "© 內政部國土測繪中心";
       window.L.tileLayer(tileUrl, { maxZoom: 19, attribution: tileAttr }).addTo(m);
       window.L.circleMarker([centerLat, centerLon], {
@@ -1006,7 +1006,9 @@ function renderPlaceList(listEl, data) {
       if (bounds.length > 1) {
         m.fitBounds(bounds, { padding: [26, 26], maxZoom: 17 });
       }
-      setTimeout(() => m.invalidateSize(), 150);
+      setTimeout(() => {
+        if (foodMapInstance === m) m.invalidateSize();
+      }, 150);
     }
   }
   listEl.querySelector(".js-food-fold-mall")?.addEventListener("click", () => {

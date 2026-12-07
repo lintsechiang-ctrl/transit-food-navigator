@@ -14,6 +14,8 @@ from typing import Any, Optional
 
 import requests
 
+from backend.http_client import pooled_get
+
 logger = logging.getLogger(__name__)
 
 from backend.geo import (
@@ -39,7 +41,7 @@ REQUEST_TIMEOUT_SECONDS = 18
 def _fetch_gz_json(city: str, filename: str) -> list[dict[str, Any]]:
     base = CITY_SOURCES[city]
     url = f"{base}/{filename}"
-    resp = requests.get(url, timeout=REQUEST_TIMEOUT_SECONDS)
+    resp = pooled_get(requests, url, timeout=REQUEST_TIMEOUT_SECONDS)
     resp.raise_for_status()
     raw = gzip.decompress(resp.content)
     data = json.loads(raw)
@@ -642,7 +644,11 @@ class BusService:
                 if formatted is not None:
                     crowd_map[bid] = formatted
 
+            fetched_cities = set(eta_raw.keys())
             eta_map: dict[str, int] = {}
+            for sk, prev_val in self._eta_by_stop.items():
+                if sk.split(":", 1)[0] not in fetched_cities:
+                    eta_map[sk] = prev_val
             for city, items in eta_raw.items():
                 for item in items:
                     sid = str(item.get("StopID", "")).strip()
@@ -659,6 +665,9 @@ class BusService:
                         eta_map[stop_key] = val
 
             bus_map: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for (rk, gb_prev), prev_buses in self._buses_by_route_dir.items():
+                if rk.split(":", 1)[0] not in fetched_cities:
+                    bus_map[(rk, gb_prev)] = prev_buses
             for city, items in bus_raw.items():
                 for b in items:
                     rid = str(b.get("RouteID", "")).strip()
@@ -706,7 +715,8 @@ class BusService:
                         }
                     )
 
-            self._crowd_by_bus_id = crowd_map
+            if crowd_map or "TPE" in fetched_cities:
+                self._crowd_by_bus_id = crowd_map or self._crowd_by_bus_id
             self._eta_by_stop = eta_map
             self._buses_by_route_dir = bus_map
             self._update_live_segment_times(idx, eta_map)

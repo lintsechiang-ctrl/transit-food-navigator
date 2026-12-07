@@ -194,6 +194,20 @@ def gemini_mail_host_limits(role: str = "") -> tuple[int, int]:
 
 MEM_CACHE_MAX_ITEMS = 2500
 NEGATIVE_CACHE_SECONDS = 60.0
+_PERSISTENT_KEY_PREFIXES = (
+    "places_budget:",
+    "gemini_budget:",
+    "gemini_mail_budget:",
+    "exa_budget:",
+    "tavily_budget:",
+    "vapid_keys:",
+    "alerts_state:",
+    "new_shops:",
+    "closure_flags:",
+    "dish_notes:",
+    "closed_places:",
+    "review_history:",
+)
 
 
 class CacheStore:
@@ -242,8 +256,7 @@ class CacheStore:
                     for k, v in raw.items():
                         if isinstance(v, dict) and v.get("expires_at", 0) > now:
                             self._mem[k] = (float(v["expires_at"]), v.get("value"))
-                    while len(self._mem) > MEM_CACHE_MAX_ITEMS:
-                        self._mem.popitem(last=False)
+                    self._evict_mem_locked(now)
         except Exception as exc:
             logging.getLogger(__name__).warning("Failed loading local cache %s: %s", self._store_path, exc)
 
@@ -265,12 +278,27 @@ class CacheStore:
         except Exception as exc:
             logging.getLogger(__name__).warning("Failed flushing local cache %s: %s", self._store_path, exc)
 
-    def _mem_put_locked(self, key: str, exp: float, value: Any) -> None:
+    def _evict_mem_locked(self, now: float) -> None:
+        if len(self._mem) <= MEM_CACHE_MAX_ITEMS:
+            return
+        # 1) Purge already-expired transient entries first
+        expired = [k for k, (exp, _) in self._mem.items() if exp <= now]
+        for k in expired:
+            self._mem.pop(k, None)
+        if len(self._mem) <= MEM_CACHE_MAX_ITEMS:
+            return
+        # 2) Evict oldest non-persistent entries; never drop quota counters or user-config state
+        if isinstance(self._mem, OrderedDict):
+            candidates = [k for k in self._mem.keys() if not k.startswith(_PERSISTENT_KEY_PREFIXES)]
+            over = len(self._mem) - MEM_CACHE_MAX_ITEMS
+            for k in candidates[:over]:
+                self._mem.pop(k, None)
+
+    def _mem_put_locked(self, key: str, exp: float, value: Any, now: float | None = None) -> None:
         self._mem[key] = (exp, value)
         if isinstance(self._mem, OrderedDict):
             self._mem.move_to_end(key)
-            while len(self._mem) > MEM_CACHE_MAX_ITEMS:
-                self._mem.popitem(last=False)
+        self._evict_mem_locked(time.time() if now is None else now)
 
     @staticmethod
     def _safe_doc_id(key: str) -> str:
