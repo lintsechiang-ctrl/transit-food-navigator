@@ -116,20 +116,23 @@ export function getAllNotes() {
 export function getPlaceNote(p) {
   if (!p) return null;
   const hit = getAllNotes()[placeKey(p)];
-  if (!hit || (!hit.text && !hit.avoid)) return null;
+  if (!hit || (!hit.text && !hit.avoid && !hit.closed)) return null;
   return {
     text: String(hit.text || ""),
     avoid: Boolean(hit.avoid),
+    closed: Boolean(hit.closed),
     updated_at: hit.updated_at || 0,
   };
 }
 
-export function setPlaceNote(p, { text = "", avoid = false } = {}) {
+/** Save a note; `closed` keeps its current value unless given. */
+export function setPlaceNote(p, { text = "", avoid = false, closed } = {}) {
   const k = placeKey(p);
   const all = { ...getAllNotes() };
+  const isClosed = Boolean(closed ?? all[k]?.closed);
   const cleaned = String(text || "").trim().slice(0, 120);
   const isAvoid = Boolean(avoid);
-  if (!cleaned && !isAvoid) {
+  if (!cleaned && !isAvoid && !isClosed) {
     delete all[k];
   } else {
     all[k] = {
@@ -137,6 +140,7 @@ export function setPlaceNote(p, { text = "", avoid = false } = {}) {
       avoid: isAvoid,
       updated_at: Date.now(),
       name: p.name || "",
+      ...(isClosed ? { closed: true, lat: p.lat, lon: p.lon } : {}),
     };
     const keys = Object.keys(all);
     if (keys.length > MAX_NOTES) {
@@ -148,6 +152,30 @@ export function setPlaceNote(p, { text = "", avoid = false } = {}) {
   }
   write(NOTES_KEY, all);
   return getPlaceNote(p);
+}
+
+/** The user says this shop is gone (or takes it back); keeps their note text. */
+export function setMarkedClosed(p, closed) {
+  const note = getPlaceNote(p);
+  return setPlaceNote(p, { text: note?.text, avoid: note?.avoid, closed });
+}
+
+/** Shops the user marked as closed, newest first. */
+export function getMarkedClosed() {
+  return Object.entries(getAllNotes())
+    .filter(([, n]) => n?.closed)
+    .map(([key, n]) => ({ key, name: n.name || "", lat: n.lat, lon: n.lon, at: n.updated_at || 0 }))
+    .sort((a, b) => b.at - a.at);
+}
+
+/** Take a closed mark back by its stored key. */
+export function unmarkClosed(key) {
+  const all = { ...getAllNotes() };
+  if (!all[key]) return;
+  const { closed, lat, lon, ...rest } = all[key];
+  if (rest.text || rest.avoid) all[key] = { ...rest, updated_at: Date.now() };
+  else delete all[key];
+  write(NOTES_KEY, all);
 }
 
 /** Snapshot used by the ranking code: { favorites: Set<key>, eatenDays: Map<key, days>, notes }. */

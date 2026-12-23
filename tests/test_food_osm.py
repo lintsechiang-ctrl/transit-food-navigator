@@ -153,5 +153,42 @@ class OverpassFallbackTests(unittest.TestCase):
         self.assertTrue(merged["places"][1]["osm_supplement"])
 
 
+
+class OsmTypeLabelTests(unittest.TestCase):
+    def test_labels_are_chinese(self) -> None:
+        from backend.services.enrich_service import osm_type_label as label
+
+        self.assertEqual(label({"amenity": "restaurant"}), "餐廳")
+        self.assertEqual(label({"cuisine": "beef_noodle;noodle;chinese"}), "牛肉麵・麵食")
+        self.assertEqual(label({"cuisine": "weird_value", "amenity": "fast_food"}), "小吃／速食")
+        self.assertEqual(label({"cuisine": "中式料理"}), "中式料理")
+        self.assertEqual(label({"shop": "bakery"}), "麵包店")
+        self.assertEqual(label({}), "餐飲")
+
+
+class BasicFallbackTests(unittest.TestCase):
+    def _run(self, results):
+        svc = fs.food_service
+        with (
+            mock.patch.object(fs, "GOOGLE_PLACES_API_KEY", "k"),
+            mock.patch.object(svc, "_search_google_places", side_effect=results) as g,
+            mock.patch.object(svc, "_search_osm_preview", return_value={"mode": "osm_preview", "places": []}) as osm,
+        ):
+            return svc._search_nearby_places(25.03, 121.56), g, osm
+
+    def test_basic_google_search_before_free_maps(self) -> None:
+        exc = fs.PlacesBudgetExceeded("額度用完", sku="nearby_enterprise")
+        res, g, osm = self._run([exc, {"mode": "google_places", "places": []}])
+        self.assertTrue(res["basic_fallback"])
+        self.assertTrue(g.call_args.kwargs["force_pro"])
+        osm.assert_not_called()
+
+    def test_free_maps_when_basic_is_used_up_too(self) -> None:
+        exc = fs.PlacesBudgetExceeded("額度用完", sku="nearby_enterprise")
+        res, _, osm = self._run([exc, fs.PlacesBudgetExceeded("額度用完", sku="nearby_pro")])
+        self.assertTrue(res["budget_exhausted"])
+        osm.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

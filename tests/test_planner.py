@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from backend.services.bus_service import bus_service  # noqa: E402
+import backend.services.planner_service as ps  # noqa: E402
 from backend.services.mrt_service import mrt_service  # noqa: E402
 from backend.services.planner_service import (  # noqa: E402
     TRANSFER_PENALTY_MIN,
@@ -278,6 +279,66 @@ class V23CalibrationTests(unittest.TestCase):
         dyn_total = svc.get_cum_min(rk, "0", 2, 3.0)
         self.assertGreater(dyn_total, 5.5)
         self.assertLess(dyn_total, 6.2)
+
+
+
+class ServiceHoursTests(unittest.TestCase):
+    @staticmethod
+    def _at(hh: int, mm: int, day: int = 24) -> "ps.datetime":
+        return ps.datetime(2026, 12, day, hh, mm, tzinfo=ps.TAIPEI_TZ)
+
+    def _route(self, sec, status="eta"):
+        return {"route_key": "TPE:1", "stop_key": "TPE:s", "route_name": "912", "est_headway_min": 8,
+                "eta": {"seconds": sec, "status": status, "label": "9分", "sort_key": 1}, "approaching_bus": {"bus_id": "X"}}
+
+    def _usable(self, clock, route, reach=0):
+        token = ps._plan_clock.set(clock)
+        try:
+            return ps._usable_routes([route], reach)
+        finally:
+            ps._plan_clock.reset(token)
+
+    def test_scheduled_trip_ignores_live_data(self) -> None:
+        clock = ps.PlanClock(self._at(8, 0), scheduled=True)
+        with mock.patch.object(ps.bus_service, "runs_at", return_value=True):
+            out = self._usable(clock, self._route(540))
+            stopped_tonight = self._usable(clock, self._route(None, "last_passed"))
+        self.assertIsNone(out[0]["eta"]["seconds"])
+        self.assertIsNone(out[0]["approaching_bus"])
+        self.assertEqual(len(stopped_tonight), 1)
+
+    def test_routes_out_of_service_are_dropped(self) -> None:
+        with mock.patch.object(ps.bus_service, "runs_at", return_value=False):
+            self.assertEqual(self._usable(ps.PlanClock(self._at(1, 30), True), self._route(None)), [])
+            now = ps.PlanClock(self._at(23, 0), False)
+            self.assertEqual(len(self._usable(now, self._route(600), reach=5)), 1)  # a real bus is coming
+            self.assertEqual(self._usable(now, self._route(600), reach=28), [])  # gone before we arrive
+        with mock.patch.object(ps.bus_service, "runs_at", return_value=None):
+            self.assertEqual(self._usable(ps.PlanClock(self._at(2, 0), True), self._route(None)), [])
+            self.assertEqual(len(self._usable(ps.PlanClock(self._at(9, 0), True), self._route(None))), 1)
+
+    def test_metro_hours(self) -> None:
+        def plan(**kw):
+            return {"legs": [{"type": "mrt", "reach_min": 5, "wait_min": 3, "wait_text": "約 3 分（預估班距）", "segments": [], **kw}]}
+        for hh, mm, ok in ((1, 30, False), (5, 30, False), (5, 50, True), (12, 0, True), (23, 45, True), (23, 55, False)):
+            self.assertEqual(ps._plan_runs(plan(), self._at(hh, mm), False), ok, (hh, mm))
+        self.assertTrue(ps._plan_runs(plan(wait_text="約 4 分進站"), self._at(0, 5), True))
+        late = plan()
+        ps._plan_runs(late, self._at(23, 40), False)
+        self.assertIn("末班", late["service_note"])
+
+    def test_bus_window_past_midnight_and_weekend(self) -> None:
+        from backend.services import bus_service as bs
+
+        svc = bs.BusService()
+        stop = {"go_back": "0", "pos": 0, "cum_min": 10.0}
+        route = {"service_windows": {"0": bs._parse_window("0535", "0030"), "0h": bs._parse_window("0700", "2100")}}
+        svc._static = bs.StaticBusIndex(built_at=0, routes={"r": route}, stop_lookup={"s": stop})
+        self.assertTrue(svc.runs_at("r", "s", self._at(0, 35)))  # Thursday, Wednesday's last bus
+        self.assertFalse(svc.runs_at("r", "s", self._at(2, 0)))
+        self.assertFalse(svc.runs_at("r", "s", self._at(22, 0, day=26)))  # Saturday timetable
+        self.assertIsNone(svc.runs_at("missing", "s", self._at(9, 0)))
+        self.assertIsNone(bs._parse_window(" ", " "))
 
 
 if __name__ == "__main__":

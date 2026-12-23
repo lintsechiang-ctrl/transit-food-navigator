@@ -122,7 +122,7 @@ class FoodTypeAndWalkTests(unittest.TestCase):
     def test_new_shop_scan_skips_barbers(self) -> None:
         area = {"id": "a1", "name": "家", "lat": 25.0, "lon": 121.6, "seen": {}, "baseline_at": None}
         barber = {"id": "B1", "displayName": {"text": "新開幕理髮"}, "location": {"latitude": 25.0005, "longitude": 121.6},
-                  "userRatingCount": 2, "types": ["barber_shop"], "primaryType": "barber_shop"}
+                  "userRatingCount": 5, "formattedAddress": "測試路 1 號", "types": ["barber_shop"], "primaryType": "barber_shop"}
         noodle = {**barber, "id": "N1", "displayName": {"text": "新開幕麵店"}, "types": ["restaurant"], "primaryType": "noodle_shop"}
         state: dict = {"areas": {}, "shops": {}}
         reported = ns.apply_scan_results(state, area, {"B1": barber, "N1": noodle}, {"B1", "N1"}, now=1_000_000)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -291,6 +292,49 @@ class QuotaAndStorageFixesTests(unittest.TestCase):
         self.assertIn("expire_at", written)
         self.assertIsInstance(written["expire_at"], datetime)
 
+    def test_cache_store_firestore_encodes_nested_arrays(self) -> None:
+        """Firestore rejects arrays inside arrays: values go in as JSON / gzip and round-trip."""
+        docs: dict = {}
+
+        class _Ref:
+            def __init__(self, doc_id):
+                self.doc_id = doc_id
+
+            def set(self, data, timeout=None):
+                for v in data.values():  # emulate Firestore's nested-array rule on top-level fields
+                    if isinstance(v, list) and any(isinstance(x, list) for x in v):
+                        raise ValueError("Cannot convert an array value in an array value")
+                docs[self.doc_id] = dict(data)
+
+            def get(self, timeout=None):
+                snap = mock.Mock()
+                snap.exists = self.doc_id in docs
+                snap.to_dict.return_value = docs.get(self.doc_id)
+                return snap
+
+        client = mock.Mock()
+        client.collection.return_value.document.side_effect = _Ref
+        store = config.CacheStore()
+        store._firestore_client = client
+        store._backend_name = "firestore"
+
+        small = {"hours": {"spans": [[600, 1290], [1320, 1440]]}}
+        big = {"stops": [[f"S{i}", "08:00", "08:01"] for i in range(800)]}
+        store.set("small-key", small, ttl_seconds=60)
+        store.set("big-key", big, ttl_seconds=60)
+        self.assertIn("value_json", docs[store._safe_doc_id("small-key")])
+        self.assertIsInstance(docs[store._safe_doc_id("big-key")]["value_gz"], bytes)
+        self.assertNotIn("value", docs[store._safe_doc_id("big-key")])
+        self.assertTrue(store.firestore_status()["ok"])
+
+        store._mem.clear()  # force reads back from "Firestore"
+        self.assertEqual(store.get("small-key"), small)
+        self.assertEqual(store.get("big-key"), big)
+
+        # Documents written by older versions keep working
+        docs[store._safe_doc_id("old-key")] = {"expires_at": time.time() + 60, "value": {"n": 3}}
+        self.assertEqual(store.get("old-key"), {"n": 3})
+
     def test_rate_limiter_prunes_stale_buckets(self) -> None:
         lim = RateLimiter()
         for i in range(MAX_LIMITER_BUCKETS + 10):
@@ -359,6 +403,16 @@ class RegressionHardeningTests(unittest.TestCase):
             self.assertEqual(_allowed_cors_origin("https://pc.tail123.ts.net"), "https://pc.tail123.ts.net")
             self.assertEqual(_allowed_cors_origin("https://api.pc.tail123.ts.net"), "https://api.pc.tail123.ts.net")
             self.assertIsNone(_allowed_cors_origin("https://evilpc.tail123.ts.net"))
+
+    def test_cloud_accepts_its_peer_home_pc_only(self) -> None:
+        from backend.app import _allowed_cors_origin
+
+        with (
+            mock.patch.object(config, "ALLOW_TAILSCALE_CORS", False),
+            mock.patch.object(config, "PEER_API_URL", "https://home.tail123.ts.net"),
+        ):
+            self.assertEqual(_allowed_cors_origin("https://home.tail123.ts.net/"), "https://home.tail123.ts.net")
+            self.assertIsNone(_allowed_cors_origin("https://other.tail123.ts.net"))
 
     def test_cache_store_preserves_persistent_keys_under_eviction(self) -> None:
         store = config.CacheStore.__new__(config.CacheStore)

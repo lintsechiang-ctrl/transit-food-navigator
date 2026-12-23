@@ -10,6 +10,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 import requests
@@ -165,6 +166,35 @@ def _format_hhmm(raw: str) -> str:
     return s
 
 
+def _parse_window(first_raw: Any, last_raw: Any) -> Optional[tuple[int, int]]:
+    """('0545', '2300') -> (345, 1380); a last bus after midnight gets +1440. None if unknown."""
+    vals: list[int] = []
+    for raw in (first_raw, last_raw):
+        s = str(raw or "").strip()
+        if len(s) != 4 or not s.isdigit() or int(s[:2]) > 24 or int(s[2:]) > 59:
+            return None
+        vals.append(int(s[:2]) * 60 + int(s[2:]))
+    first, last = vals
+    if first == last == 0:
+        return None
+    return first, last if last >= first else last + 1440
+
+
+def _service_windows(r: dict[str, Any]) -> dict[str, tuple[int, int]]:
+    """Departure windows from the terminal, keyed by go_back plus 'h' for the weekend timetable."""
+    out: dict[str, tuple[int, int]] = {}
+    for key, first, last in (
+        ("0", "goFirstBusTime", "goLastBusTime"),
+        ("1", "backFirstBusTime", "backLastBusTime"),
+        ("0h", "holidayGoFirstBusTime", "holidayGoLastBusTime"),
+        ("1h", "holidayBackFirstBusTime", "holidayBackLastBusTime"),
+    ):
+        w = _parse_window(r.get(first), r.get(last))
+        if w:
+            out[key] = w
+    return out
+
+
 def _parse_headway_min(
     peak_raw: str, offpeak_raw: str = "", headway_desc: str = "", bustime_desc: str = ""
 ) -> int:
@@ -225,6 +255,17 @@ class StaticBusIndex:
     path_routes: dict[str, str] = field(default_factory=dict)
 
 
+def _data_age_seconds(data_time: Any) -> Optional[float]:
+    """Age of a bus GPS record ("2026-12-24 00:20:38", Taiwan time); None when missing or unreadable."""
+    try:
+        dt = datetime.fromisoformat(str(data_time or "").strip().replace("/", "-"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone(timedelta(hours=8)))
+    return max(0.0, time.time() - dt.timestamp())
+
+
 class BusService:
     """Greater Taipei real-time bus service with physical pole anti-wrong-side clustering."""
 
@@ -246,12 +287,38 @@ class BusService:
         """Use shorter dynamic cache TTL while active bus alerts are running."""
         self._fast_polling = bool(enabled)
 
+    def dynamic_updated_at(self) -> float:
+        """When live ETA / positions were last fetched successfully (epoch seconds)."""
+        return self._dynamic_at
+
     def get_cum_min(self, route_key: str, gb: str, pos: int, fallback: float = 0.0) -> float:
         """Return live-calibrated cumulative minutes at (route_key, gb, pos), falling back to static."""
         cums = self._dyn_cum_by_route_dir.get((route_key, gb))
         if cums and 0 <= pos < len(cums):
             return cums[pos]
         return fallback
+
+    def runs_at(self, route_key: str, stop_key: str, when: datetime) -> Optional[bool]:
+        """Whether the route still serves this stop at `when` by its first/last bus; None if unknown."""
+        idx = self._static
+        meta = idx.routes.get(route_key) if idx else None
+        stop = idx.stop_lookup.get(stop_key) if idx else None
+        if not meta or not stop:
+            return None
+        gb = stop["go_back"]
+        windows = meta.get("service_windows") or {}
+        cum = self.get_cum_min(route_key, gb, stop.get("pos", 0), stop.get("cum_min", 0.0))
+        minute = when.hour * 60 + when.minute
+        known = False
+        # After midnight the bus may belong to the previous day's timetable
+        for day, m in ((when, minute), (when - timedelta(days=1), minute + 1440)):
+            window = (windows.get(f"{gb}h") if day.weekday() >= 5 else None) or windows.get(gb)
+            if window is None:
+                continue
+            known = True
+            if window[0] + cum - 10 <= m <= window[1] + cum + 3:
+                return True
+        return False if known else None
 
     def is_express_route(self, route_key: str) -> bool:
         idx = self._static
@@ -286,8 +353,12 @@ class BusService:
                 path_id = str(r.get("pathAttributeId") or "").strip()
                 if path_id and path_id != rid:
                     path_routes[f"{city}:{path_id}"] = route_key
-                if route_key in routes:
-                    continue  # GetRoute repeats a route once per sub-route
+                if route_key in routes:  # GetRoute repeats a route once per sub-route
+                    windows = routes[route_key]["service_windows"]
+                    for key, (first, last) in _service_windows(r).items():
+                        old = windows.get(key, (first, last))
+                        windows[key] = (min(old[0], first), max(old[1], last))
+                    continue
                 dep = (r.get("departureZh") or "").strip()
                 dest = (r.get("destinationZh") or "").strip()
                 peak_hw = (r.get("peakHeadway") or "").strip()
@@ -306,6 +377,7 @@ class BusService:
                     "ticket_desc": (r.get("ticketPriceDescriptionZh") or "").strip(),
                     "first_bus": _format_hhmm(r.get("goFirstBusTime", "")),
                     "last_bus": _format_hhmm(r.get("goLastBusTime", "")),
+                    "service_windows": _service_windows(r),
                     "headway_peak": peak_hw,
                     "headway_offpeak": off_hw,
                     "est_headway_min": _parse_headway_min(peak_hw, off_hw, hw_desc, bt_desc),
@@ -1516,6 +1588,7 @@ class BusService:
             "distance_m": dist_m,
             "lat": matched_bus["lat"],
             "lon": matched_bus["lon"],
+            "data_age_s": _data_age_seconds(matched_bus.get("data_time")),
             "crowd": matched_bus.get("crowd"),
             "updated_at": round(self._dynamic_at),
         }
@@ -1527,6 +1600,7 @@ class BusService:
         to_lat: float,
         to_lon: float,
         exclude_route_names: Optional[set[str]] = None,
+        scheduled: bool = False,
     ) -> list[dict[str, Any]]:
         """Discover true Bus->Bus transfer stops (e.g. 風動石, 博嘉國小, 捷運木柵站) across the stop graph."""
         idx = self._ensure_ready()
@@ -1587,7 +1661,7 @@ class BusService:
                 if haversine_m(from_lat, from_lon, st["lat"], st["lon"]) < 700.0:
                     return
                 eta = format_eta(self._eta_by_stop.get(st["stop_key"]))
-                if eta["status"] in ("not_operating", "last_passed", "no_stop"):
+                if not scheduled and eta["status"] in ("not_operating", "last_passed", "no_stop"):
                     return
                 leg2_by_pole.setdefault(pid, []).append(
                     {
@@ -1715,7 +1789,7 @@ class BusService:
                 if r1["route_name"] in excl:
                     continue
                 eta1 = format_eta(self._eta_by_stop.get(r1["stop_key"]))
-                if eta1["status"] in ("not_operating", "last_passed", "no_stop"):
+                if not scheduled and eta1["status"] in ("not_operating", "last_passed", "no_stop"):
                     continue
                 rk1, gb1 = r1["route_key"], r1["go_back"]
                 arr1 = idx.route_stops.get(rk1, {}).get(gb1, [])

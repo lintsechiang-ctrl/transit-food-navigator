@@ -304,7 +304,8 @@ class PlanTripCityTests(unittest.TestCase):
             svc, "origin_live_etas", return_value=({}, None, False)
         ):
             # 高雄車站 → 駁二: no synthetic bus serves it, metro / light rail must
-            res = planner.plan_trip(22.6394, 120.3025, 22.6197, 120.2818)
+            # Fixed noon departure: at night the metro is closed and its plans are (rightly) dropped
+            res = planner.plan_trip(22.6394, 120.3025, 22.6197, 120.2818, time_mode="depart", target_time="12:00")
         self.assertEqual(res["city"]["code"], "KHH")
         metro = [p for p in res["plans"] if p["kind"] == "mrt"]
         self.assertTrue(metro)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import os
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -296,6 +297,132 @@ class TurnaroundAndAlertTests(unittest.TestCase):
             a2 = alerts.list_for_client("u-stop")[0]
             self.assertEqual(len(a2["events"]), 2)
             self.assertIn("即將進站", a2["events"][1]["title"])
+
+    def _alight(self, svc: BusService, alerts: AlertService, **kw):
+        args = dict(
+            client_id="u1", route_key="TPE:15173", route_name="912", bus_id="KKA-0955", dest_go_back="1",
+            dest_stop_name="深坑國小", dest_pos=3, dest_lat=25.0020, dest_lon=121.6150,
+        )
+        return alerts.create_alight_alert(**{**args, **kw})
+
+    def test_urgent_push_repeats_until_acknowledged(self) -> None:
+        svc = self._build_loop_bus_service()
+        svc._dynamic_at = time.time()
+        alerts = AlertService()
+        alerts._worker_started = True
+        sent: list[dict] = []
+        with (
+            mock.patch("backend.services.alert_service.bus_service", svc),
+            mock.patch.object(svc, "_ensure_ready", return_value=svc._static),
+            mock.patch.object(alerts.webpush, "deliver", side_effect=lambda _s, p: sent.append(p) or "ok"),
+        ):
+            pub = self._alight(svc, alerts, lead_stops=5, subscription={"endpoint": "x"})
+            urgent = lambda: [p for p in sent if p["urgent"]]  # noqa: E731
+            self.assertEqual(len(urgent()), 1)
+            raw = alerts._alerts[pub["id"]]
+            self.assertTrue(alerts.has_active_alerts())
+            alerts.evaluate_all()
+            self.assertEqual(len(urgent()), 1)  # not due yet
+            raw["repeat"]["next_at"] = 0
+            alerts.evaluate_all()
+            self.assertEqual(len(urgent()), 2)
+            self.assertFalse(alerts.acknowledge(pub["id"], "wrong"))
+            self.assertTrue(alerts.acknowledge(pub["id"], urgent()[0]["ack_token"]))
+            self.assertIsNone(raw["repeat"])
+            alerts.evaluate_all()
+            self.assertEqual(len(urgent()), 2)
+
+    def test_arrival_push_keeps_repeating_after_completion_then_stops(self) -> None:
+        svc = self._build_loop_bus_service()
+        svc._dynamic_at = time.time()
+        alerts = AlertService()
+        alerts._worker_started = True
+        bus = svc._buses_by_route_dir.pop(("TPE:15173", "0"))[0]
+        svc._buses_by_route_dir[("TPE:15173", "1")] = [{**bus, "nearest_pos": 3, "lat": 25.002, "lon": 121.615}]
+        with (
+            mock.patch("backend.services.alert_service.bus_service", svc),
+            mock.patch.object(svc, "_ensure_ready", return_value=svc._static),
+            mock.patch.object(alerts.webpush, "deliver", return_value="ok"),
+        ):
+            pub = self._alight(svc, alerts, subscription={"endpoint": "x"})
+            raw = alerts._alerts[pub["id"]]
+            self.assertTrue(raw["completed"])
+            for _ in range(2):
+                self.assertTrue(alerts.has_active_alerts())
+                raw["repeat"]["next_at"] = 0
+                alerts.evaluate_all()
+            self.assertIsNone(raw["repeat"])
+            self.assertFalse(alerts.has_active_alerts())
+
+    def test_dead_subscription_is_reported_and_not_retried(self) -> None:
+        svc = self._build_loop_bus_service()
+        alerts = AlertService()
+        alerts._worker_started = True
+        with (
+            mock.patch("backend.services.alert_service.bus_service", svc),
+            mock.patch.object(svc, "_ensure_ready", return_value=svc._static),
+            mock.patch.object(alerts.webpush, "deliver", return_value="gone"),
+        ):
+            pub = self._alight(svc, alerts, lead_stops=5, subscription={"endpoint": "x"})
+            self.assertEqual(alerts.list_for_client("u1")[0]["push_state"], "gone")
+            self.assertIsNone(alerts._alerts[pub["id"]]["repeat"])
+
+    def test_missing_bus_warns_once_and_reports_recovery(self) -> None:
+        svc = self._build_loop_bus_service()
+        svc._dynamic_at = time.time()
+        alerts = AlertService()
+        alerts._worker_started = True
+        with (
+            mock.patch("backend.services.alert_service.bus_service", svc),
+            mock.patch.object(svc, "_ensure_ready", return_value=svc._static),
+        ):
+            pub = self._alight(svc, alerts)
+            raw = alerts._alerts[pub["id"]]
+            gone = svc._buses_by_route_dir[("TPE:15173", "0")]
+            svc._buses_by_route_dir[("TPE:15173", "0")] = []
+            alerts.evaluate_all()
+            self.assertEqual(raw["events"], [])  # a short gap is normal
+            raw["lost_since"] -= 91
+            alerts.evaluate_all()
+            alerts.evaluate_all()
+            self.assertEqual(len(raw["events"]), 1)
+            self.assertIn("追蹤不到", raw["events"][0]["title"])
+            svc._buses_by_route_dir[("TPE:15173", "0")] = gone
+            alerts.evaluate_all()
+            self.assertIn("恢復", raw["events"][1]["title"])
+
+    def test_old_gps_record_fires_earlier(self) -> None:
+        base = {"found": True, "current_go_back": "1", "stops_remaining": 2, "distance_m": 600, "current_stop_name": "x"}
+        for age, arrived in ((0.0, False), (50.0, True)):
+            svc = self._build_loop_bus_service()
+            alerts = AlertService()
+            alerts._worker_started = True
+            with (
+                mock.patch("backend.services.alert_service.bus_service", svc),
+                mock.patch.object(svc, "track_bus_for_alighting", return_value={**base, "data_age_s": age}),
+            ):
+                self.assertEqual(self._alight(svc, alerts)["completed"], arrived)
+
+    def test_expired_alert_says_it_ended(self) -> None:
+        svc = self._build_loop_bus_service()
+        alerts = AlertService()
+        alerts._worker_started = True
+        with (
+            mock.patch("backend.services.alert_service.bus_service", svc),
+            mock.patch.object(svc, "_ensure_ready", return_value=svc._static),
+        ):
+            pub = self._alight(svc, alerts)
+            alerts._alerts[pub["id"]]["expires_at"] = time.time() - 1
+            alerts.evaluate_all()
+            done = alerts.list_for_client("u1")[0]
+            self.assertTrue(done["completed"])
+            self.assertIn("已結束", done["events"][-1]["title"])
+
+    def test_ack_endpoint_needs_token_but_not_pin(self) -> None:
+        with mock.patch.object(config, "APP_ACCESS_PIN", "123456"), app.test_client() as client:
+            resp = client.post("/api/alerts/ack", json={"alert_id": "nope", "ack_token": "nope"})
+            self.assertEqual(resp.status_code, 404)
+            self.assertEqual(client.get("/api/alerts/ack").status_code, 401)
 
     def test_food_category_includes_food_court(self) -> None:
         from backend.services.food_service import CATEGORY_TYPES

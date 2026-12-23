@@ -6,9 +6,9 @@ const THEME_KEY = "twtf_theme";
 const media = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
 
 export const THEME_CHOICES = [
-  { id: "auto", label: "🌗 跟隨系統" },
-  { id: "light", label: "☀️ 淺色" },
-  { id: "dark", label: "🌙 深色" },
+  { id: "auto", label: "跟隨系統", icon: "monitor" },
+  { id: "light", label: "淺色模式", icon: "sun" },
+  { id: "dark", label: "深色模式", icon: "moon" },
 ];
 
 export function getThemeChoice() {
@@ -29,7 +29,7 @@ export function applyTheme(choice = getThemeChoice()) {
   const theme = resolvedTheme(choice);
   document.documentElement.dataset.theme = theme;
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute("content", theme === "dark" ? "#0f171b" : "#0b8f83");
+  if (meta) meta.setAttribute("content", theme === "dark" ? "#0a0b0d" : "#f4f4f2");
 }
 
 export function setThemeChoice(choice) {

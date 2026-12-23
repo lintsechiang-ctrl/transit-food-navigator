@@ -25,3 +25,12 @@ export function viaStopsHtml(r) {
     .map((n) => escapeHtml(n))
     .join(" › ")}</div></details>`;
 }
+
+/** Automatic refresh: plans already on screen keep their places, new ones go last. */
+export function keepPlanOrder(plans, shownIds) {
+  const pos = new Map((shownIds || []).map((id, i) => [id, i]));
+  return plans
+    .map((p, i) => ({ p, k: pos.has(p.id) ? pos.get(p.id) : pos.size + i }))
+    .sort((a, b) => a.k - b.k)
+    .map((x) => x.p);
+}

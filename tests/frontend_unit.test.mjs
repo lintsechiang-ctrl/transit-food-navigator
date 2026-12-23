@@ -15,6 +15,7 @@ globalThis.document = { querySelector: () => null, getElementById: () => null };
 const api = await import("../frontend/js/api.js");
 const rank = await import("../frontend/js/food-rank.js");
 const sync = await import("../frontend/js/sync.js");
+const cost = await import("../frontend/js/cost-watch.js");
 
 test("safeHttpUrl blocks unsafe and scheme-less URLs", () => {
   assert.equal(api.safeHttpUrl("https://maps.google.com/?q=1"), "https://maps.google.com/?q=1");
@@ -60,6 +61,24 @@ test("food-rank parseOsmHours and rankPlaces categorize correctly", () => {
   assert.equal(matched.length, 1);
   assert.equal(matched[0].place.place_id, "p1");
   assert.equal(others.length, 2);
+});
+
+test("automatic refresh keeps plans in place and adds new ones last", async () => {
+  const { keepPlanOrder } = await import("../frontend/js/plan-format.js");
+  const ids = (list) => list.map((p) => p.id);
+  const fresh = ["c", "new", "a", "b"].map((id) => ({ id }));
+  assert.deepEqual(ids(keepPlanOrder(fresh, ["a", "b", "gone", "c"])), ["a", "b", "c", "new"]);
+  assert.deepEqual(ids(keepPlanOrder(fresh, [])), ["c", "new", "a", "b"]);
+});
+
+test("shops marked closed disappear, also under another source's key", () => {
+  const google = { place_id: "g1", name: "老王 麵店", lat: 25.04, lon: 121.5, walk_min: 3 };
+  const osm = { place_id: null, name: "老王麵店", lat: 25.0403, lon: 121.5, walk_min: 3 };
+  const branch = { place_id: "g2", name: "老王麵店", lat: 25.05, lon: 121.5, walk_min: 3 };
+  const notes = { g1: { closed: true, name: "老王 麵店", lat: 25.04, lon: 121.5 } };
+  const res = rank.rankPlaces([google, osm, branch], "all", 2160, { personal: { notes }, keyOf: (p) => p.place_id || p.name });
+  assert.deepEqual([...res.matched, ...res.others].map((r) => r.place.place_id), ["g2"]);
+  assert.equal(res.markedClosed, 2);
 });
 
 test("sync diffItems and fromServer handle additions, deletions, and firstSync", () => {
@@ -248,4 +267,97 @@ test("taipeiMinuteOfWeek uses Taiwan time", () => {
   // 2026-12-07 is a Monday; 03:30 UTC = 11:30 Taipei
   assert.equal(rank.taipeiMinuteOfWeek(new Date(Date.UTC(2026, 11, 7, 3, 30))), MON + 11 * 60 + 30);
   assert.equal(rank.taipeiDate(new Date(Date.UTC(2026, 11, 6, 17, 0))), "2026-12-07");
+});
+
+test("cost watch: trial countdown and alerts", () => {
+  const now = new Date("2026-12-07T20:00:00+08:00");
+  assert.equal(cost.daysUntil("2026-12-21", now), 14);
+  assert.equal(cost.daysUntil("2026-12-06", now), -1);
+  assert.equal(cost.daysUntil("12/21", now), null);
+  const ok = { status: "ok", currency: "TWD", services: { rows: [], beyond_free: 0, trial_used: 0, owed: 0, currency: "TWD" } };
+  assert.match(cost.cloudCostHtml(ok), /都在免費額度內/);
+  assert.match(cost.cloudCostHtml(ok), /FREE_TRIAL_ENDS/);
+  const past = {
+    ...ok,
+    services: {
+      rows: [{ service: "Cloud Run", beyond_free: 0.0238, trial: 0.0239, owed: 0, free_tier: 3.2 }],
+      beyond_free: 0.0238, trial_used: 0.0239, owed: 0, currency: "TWD", beyond_alert: true,
+    },
+  };
+  const html = cost.cloudCostHtml(past);
+  assert.match(html, /由試用金支付/);
+  assert.match(html, /Cloud Run/);
+  assert.match(html, / open>/);
+  assert.equal(cost.cloudCostHtml({ status: "waiting" }), "");
+});
+
+test("apiFetch moves to the remembered peer when this site's backend is gone", async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    api.rememberPeerApiUrl("https://example.test/");
+    assert.equal(api.state.peerApiUrl, "", "this site itself is never its own peer");
+    api.rememberPeerApiUrl("https://home-pc.example.ts.net/");
+    assert.equal(api.state.peerApiUrl, "https://home-pc.example.ts.net");
+    const calls = [];
+    globalThis.fetch = async (url) => {
+      calls.push(String(url));
+      if (!String(url).startsWith("https://")) {
+        // Hosting answers with an HTML error page: not JSON
+        return { ok: false, status: 404, json: async () => { throw new Error("not json"); } };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, from: "peer" }) };
+    };
+    const data = await api.apiFetch("/api/bus/route/search?q=307");
+    assert.equal(data.from, "peer");
+    assert.equal(api.state.activeBackend, "peer");
+    assert.deepEqual(calls, ["/api/bus/route/search?q=307", "https://home-pc.example.ts.net/api/bus/route/search?q=307"]);
+    // The dead site is skipped for a while
+    calls.length = 0;
+    await api.apiFetch("/api/bus/route/search?q=307");
+    assert.deepEqual(calls, ["https://home-pc.example.ts.net/api/bus/route/search?q=307"]);
+  } finally {
+    globalThis.fetch = origFetch;
+    api.state.peerApiUrl = "";
+    api.state.originDownUntil = 0;
+    api.state.activeBackend = "same_origin";
+    localStorage.removeItem("twtf_peer_api");
+  }
+});
+
+test("shops another free map can't find sink to 'others' with a reason", () => {
+  const mow = 3 * 1440 + 12 * 60;
+  const places = [
+    { name: "【測試資料】還在的店", distance_m: 200 },
+    { name: "【測試資料】可能倒了", distance_m: 100, maybe_closed: "missing" },
+    { name: "【測試資料】標示歇業", distance_m: 150, maybe_closed: "closed" },
+  ];
+  const { matched, others } = rank.rankPlaces(places, "all", mow, { hasGoogleData: false });
+  assert.deepEqual(matched.map((r) => r.place.name), ["【測試資料】還在的店"]);
+  assert.deepEqual(others.map((r) => r.reasons[0]), ["其他免費地圖找不到，可能已歇業", "其他免費地圖標示已歇業"]);
+});
+
+const newShopsGroup = await import("../frontend/js/new-shops-group.js");
+
+test("groupShopsByArea splits shops per watch area and keeps original indexes", () => {
+  const areas = [
+    { id: "a", name: "【測試資料】甲區" },
+    { id: "b", name: "【測試資料】乙區" },
+    { id: "c", name: "【測試資料】丙區" },
+  ];
+  const shops = [
+    { name: "【測試資料】店1", area_id: "b", first_seen: 300 },
+    { name: "【測試資料】店2", area_id: "a", first_seen: 200 },
+    { name: "【測試資料】店3", area_id: "b", first_seen: 100 },
+    { name: "【測試資料】店4", area_id: "gone", first_seen: 50 },
+  ];
+  const groups = newShopsGroup.groupShopsByArea(areas, shops, 150);
+  assert.deepEqual(groups.map((g) => g.id), ["a", "b", "c", "_other"]);
+  assert.deepEqual(groups[1].shops.map((x) => x.idx), [0, 2]);
+  assert.equal(groups[1].unread, 1);
+  assert.equal(groups[0].unread, 1);
+  assert.equal(groups[2].shops.length, 0);
+  assert.equal(groups[3].name, "其他");
+  assert.equal(newShopsGroup.validAreaFilter("b", groups), "b");
+  assert.equal(newShopsGroup.validAreaFilter("removed", groups), "all");
+  assert.equal(newShopsGroup.validAreaFilter(null, groups), "all");
 });

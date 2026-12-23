@@ -23,7 +23,9 @@ from backend.http_client import pooled_get, pooled_post
 from backend.places_budget import PlacesBudgetExceeded, gemini_budget, places_budget, places_sku_for
 from backend.security import is_valid_place_id
 from backend.services import search_service
+from backend.services.enrich_service import osm_type_label
 from backend.services.osm_local import osm_local_index
+from backend.services.overture_local import overture_local_index
 from backend.services.walking_service import attach_walking
 
 logger = logging.getLogger(__name__)
@@ -367,6 +369,7 @@ REVIEW_CLOSURE_WINDOW_DAYS = 180
 CLOSURE_FLAGS_CACHE_KEY = "closure_flags:v1"
 CLOSURE_FLAG_TTL_SECONDS = 30 * 86400
 CLOSURE_FLAGS_MAX = 1000
+REVIEW_PROMPT_CHARS = 1500  # per review sent to the AI
 DISH_NOTES_CACHE_KEY = "dish_notes:v1"
 DISH_NOTES_MAX = 1000
 # Shops Google has marked "permanently closed" (seen in any search or detail lookup), with name and
@@ -499,6 +502,42 @@ def _clean_complaints(raw: Any) -> list[dict[str, Any]]:
         if len(out) == 3:
             break
     return out
+
+
+def _clean_dishes(raw: Any, materials: Optional[dict[str, str]] = None) -> list[dict[str, Any]]:
+    """Well-formed dishes, best supported first, with how many reviews / articles back each one.
+
+    `materials` maps the ids given to the AI ("R1" = review, "A1" = article) to their text. A cited
+    source only counts when it exists and, if it is written in Chinese, shares wording with the dish
+    name. Without usable citations no counts are set, so nothing is claimed.
+    """
+    dishes = [
+        {**d, "name": str(d["name"]).strip()[:60]}
+        for d in (raw if isinstance(raw, list) else [])
+        if isinstance(d, dict) and str(d.get("name") or "").strip()
+    ]
+    cited: list[set[str]] = []
+    for d in dishes:
+        name = re.sub(r"[^\u4e00-\u9fff]+", " ", d["name"])
+        chunks = {w[i : i + 2] for w in name.split() for i in range(len(w) - 1)}
+        ids = d.pop("evidence", None)
+        found: set[str] = set()
+        for ref in ids if isinstance(ids, list) else []:
+            key = str(ref).strip().strip("[]").upper()
+            text = (materials or {}).get(key)
+            if text is None:
+                continue
+            chinese = re.search(r"[\u4e00-\u9fff]{2}", text) and not re.search(r"[\u3040-\u30ff]", text)
+            if chunks and chinese and not any(c in text for c in chunks):
+                continue
+            found.add(key)
+        cited.append(found)
+    if not any(cited):
+        return dishes
+    for d, found in zip(dishes, cited):
+        d["review_mentions"] = sum(k.startswith("R") for k in found)
+        d["article_mentions"] = sum(k.startswith("A") for k in found)
+    return sorted(dishes, key=lambda d: -(d["review_mentions"] + d["article_mentions"]))
 
 
 def _extract_json_block(text: str) -> Optional[dict[str, Any]]:
@@ -658,8 +697,14 @@ def dish_note_from_analysis(ai_analysis: Optional[dict[str, Any]]) -> Optional[d
         name = str((d or {}).get("name") or "").strip()
         # List cards only show dishes confirmed recently; possibly-discontinued ones stay
         # visible (with a warning) in the full analysis, not as a "must order"
-        if name and d.get("possibly_discontinued") is not True:
-            dishes.append({"name": name[:20], "price_hint": str(d.get("price_hint") or "").strip()[:20]})
+        mentions = None
+        if isinstance((d or {}).get("review_mentions"), int):
+            mentions = d["review_mentions"] + (d.get("article_mentions") or 0)
+        if name and d.get("possibly_discontinued") is not True and mentions != 0:
+            dish = {"name": name[:20], "price_hint": str(d.get("price_hint") or "").strip()[:20]}
+            if mentions:
+                dish["mentions"] = mentions
+            dishes.append(dish)
         if len(dishes) == 3:
             break
     price_text = str(ai_analysis.get("price_range_twd") or "").strip()
@@ -952,6 +997,9 @@ class FoodService:
                     result = self._supplement_with_osm(result, lat, lon, radius_m, kw)
                 return self._with_place_notes(self._with_open_now(result))
             except PlacesBudgetExceeded as exc:
+                basic = self._search_google_basic(lat, lon, radius_m, category, kw, mode, exc)
+                if basic is not None:
+                    return basic
                 osm_res = self._drop_known_closed(self._search_osm_preview(lat, lon, radius_m, kw))
                 osm_res["places_error"] = f"{exc}，暫時改用 OpenStreetMap 免費資料"
                 osm_res["budget_exhausted"] = True
@@ -965,6 +1013,26 @@ class FoodService:
 
         return self._drop_known_closed(self._search_osm_preview(lat, lon, radius_m, kw))
 
+    def _search_google_basic(
+        self, lat: float, lon: float, radius_m: float, category: str, kw: str, mode: str, exc: PlacesBudgetExceeded
+    ) -> Optional[dict[str, Any]]:
+        """Google again, with basic fields only, when the rated search is out of free calls.
+
+        The Pro SKU has its own, much larger free allowance. It has no ratings or hours, but Google
+        leaves out permanently closed shops, which free maps keep for years. None = use OSM.
+        """
+        if (exc.sku or "").endswith("_pro"):
+            return None
+        try:
+            res = self._search_google_places(lat, lon, radius_m, category, kw, mode, force_pro=True)
+        except PlacesBudgetExceeded:
+            return None
+        except Exception:
+            logger.warning("Basic Google Places search failed", exc_info=True)
+            return None
+        res = {**res, "basic_fallback": True, "budget_sku": exc.sku}
+        return self._with_place_notes(self._with_open_now(res))
+
     def _supplement_with_osm(
         self, base: dict[str, Any], lat: float, lon: float, radius_m: float, keyword: str
     ) -> dict[str, Any]:
@@ -975,7 +1043,8 @@ class FoodService:
             osm_res = self._drop_known_closed(
                 self._search_osm_preview(lat, lon, radius_m, keyword, max_results=60)
             )
-            osm_places = osm_res.get("places") or []
+            # Extras sit next to Google's verified shops, so leave out the ones that look closed
+            osm_places = [p for p in osm_res.get("places") or [] if not p.get("maybe_closed")]
         except Exception:
             logger.warning("OSM alley supplement failed; keeping Google results", exc_info=True)
             return {**base, "osm_supplemented": {"added": 0, "error": True}}
@@ -1081,9 +1150,10 @@ class FoodService:
         return {**result, "places": places}
 
     def _search_google_places(
-        self, lat: float, lon: float, radius_m: float, category: str, keyword: str, mode: str = "all"
+        self, lat: float, lon: float, radius_m: float, category: str, keyword: str, mode: str = "all",
+        force_pro: bool = False,
     ) -> dict[str, Any]:
-        tier, headers = self._places_request_setup(mode)
+        tier, headers = self._places_request_setup(mode, force_pro=force_pro)
         user_lat, user_lon, wanted_r = lat, lon, radius_m
         lat, lon = _grid(lat), _grid(lon)
         radius_m = float(math.ceil((wanted_r + GRID_SLACK_M) / 50.0) * 50)
@@ -1209,6 +1279,8 @@ class FoodService:
                     resp = pooled_post(requests, PLACES_NEARBY_URL, headers=headers, json=pop_body, timeout=12)
                     resp.raise_for_status()
                     places_raw = resp.json().get("places", [])
+            if force_pro:
+                places_raw = [{**p, "_basic": True} for p in places_raw]
             self.note_business_status(places_raw)
             self._record_review_counts(places_raw)
             items = self._stamp_fetched(self._places_to_items(places_raw, lat, lon))
@@ -1389,7 +1461,6 @@ class FoodService:
             dist_m = round(haversine_m(lat, lon, float(plat), float(plon)))
             addr_parts = [tags.get("addr:street", ""), tags.get("addr:housenumber", "")]
             address = "".join(addr_parts).strip()
-            amenity = tags.get("cuisine") or tags.get("amenity") or "餐飲"
             items.append(
                 {
                     "place_id": None,
@@ -1404,9 +1475,10 @@ class FoodService:
                     "business_status": "UNVERIFIED_OSM",
                     "open_now": None,
                     "price_hint": "",
-                    "type_label": amenity,
+                    "type_label": osm_type_label(tags),
                     "google_maps_url": _maps_search_url(name, address, float(plat), float(plon)),
                     "source": "osm_preview",
+                    "_names": (name, tags.get("name:zh") or "", tags.get("brand") or ""),
                 }
             )
         items.sort(key=lambda x: x["distance_m"])
@@ -1437,6 +1509,12 @@ class FoodService:
             items = picked[:max_results]
         else:
             items = items[:max_results]
+        # OSM keeps many shops that have closed: flag those Overture can't find nearby.
+        # Only for the shops actually returned (fuzzy name matching is the slow part).
+        for it in items:
+            seen = overture_local_index.check(it.pop("_names"), it["lat"], it["lon"])
+            if seen in ("missing", "closed"):
+                it["maybe_closed"] = seen
         return items
 
     def _search_osm_preview(
@@ -1828,10 +1906,15 @@ class FoodService:
         articles: Optional[list[dict[str, str]]] = None,
     ) -> tuple[dict[str, Any], list[dict[str, str]]]:
         articles = articles or []
+        with_text = [r for r in reviews[:5] if r.get("text")]
+        # Dishes are often named late in a long review, so pass (nearly) all of it
         review_snippets = "\n".join(
-            f"- [{r.get('relative_time') or r.get('publish_time', '')[:10]}] ★{r.get('rating')}: {r.get('text', '')[:180]}"
-            for r in reviews[:5]
-            if r.get("text")
+            f"[R{i}] ({r.get('relative_time') or r.get('publish_time', '')[:10]}) ★{r.get('rating')}: {r['text'][:REVIEW_PROMPT_CHARS]}"
+            for i, r in enumerate(with_text, 1)
+        )
+        materials = {f"R{i}": r["text"] for i, r in enumerate(with_text, 1)}
+        materials.update(
+            {f"A{i}": f"{a.get('title', '')} {a.get('snippet', '')}" for i, a in enumerate(articles, 1)}
         )
         biz_info = ""
         if place_details:
@@ -1856,7 +1939,7 @@ class FoodService:
         article_block = ""
         if articles:
             article_block = "\n網路食記摘要（由搜尋服務提供，可能不完整）：\n" + "\n".join(
-                f"[{i}] {a.get('title', '')}（{a.get('published') or '日期不明'}）：{a.get('snippet', '')}"
+                f"[A{i}] {a.get('title', '')}（{a.get('published') or '日期不明'}）：{a.get('snippet', '')}"
                 for i, a in enumerate(articles, 1)
             )
         prompt = f"""{intro}
@@ -1865,6 +1948,7 @@ class FoodService:
 - 只在 2 年前的資料出現、近期完全沒人提到的菜，不要列為必點。
 - 近期菜單或食記顯示已停售的菜，不要列入。
 - 每道菜都要寫出最近一次被提到的大約時間。
+- 每道菜的 evidence 要列出所有提到這道菜的資料編號（評論 R1、R2…，食記 A1、A2…），菜名盡量沿用資料裡的寫法；沒有資料提到的菜不要列。
 
 店家名稱：{name}
 店家地址：{address or '台灣'}
@@ -1884,7 +1968,7 @@ class FoodService:
       "name": "必點菜色名稱",
       "price_hint": "約 NT$XX（若查無精確價格可寫 約百元內 或 依菜單）",
       "reason": "簡短說明為什麼推薦（口感/份量/食記評價）",
-      "source_type": "食記與評論綜合",
+      "evidence": ["R1", "A2"],
       "last_mentioned": "最近一次在評論/食記/菜單被提到的大約時間，例如『2026 年 10 月』；查不到寫『時間不明』",
       "possibly_discontinued": true 或 false（只有較舊資料提到、近期找不到，可能已停售）
     }}
@@ -1967,6 +2051,9 @@ complaints 最多 3 項，依抱怨次數由多到少排列；沒有明顯負評
                 "format_error": True,  # cached only briefly so a later visit can try again
             }
         parsed["complaints"] = _clean_complaints(parsed.get("complaints"))
+        # With Google Search the AI also reads pages we never see, so counts would be too low
+        parsed["recommended_dishes"] = _clean_dishes(parsed.get("recommended_dishes"), None if use_search else materials)
+        parsed["review_text_count"] = len(with_text)
         parsed["analysis_mode"] = "web_search" if use_search else ("web_articles" if articles else "reviews_only")
         parsed["article_count"] = len(articles)
         parsed["model"] = used_model

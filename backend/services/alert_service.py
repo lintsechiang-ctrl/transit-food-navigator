@@ -33,7 +33,18 @@ ALERTS_STATE_TTL = 4 * 3600
 MAX_ALERTS_TOTAL = 80
 MONITOR_INTERVAL_SECONDS = 8.0
 MONITOR_IDLE_SECONDS = 20.0
-ALIGHT_RENOTIFY_SECONDS = 16.0
+# An urgent notification is pushed again until the user acknowledges it (one buzz is easy to miss)
+REPEAT_SECONDS = 20.0
+REPEAT_TIMES = 2
+PUSH_RETRY_SECONDS = 5.0
+# Tell the user when the bus (or the whole feed) has been missing this long, instead of staying silent
+SIGNAL_LOST_SECONDS = 90.0
+FEED_STALE_SECONDS = 120.0
+BOARD_URGENT_SECONDS = 180
+# Bus GPS records are ~20 s old when we read them (p90 ~85 s, measured 2026-12-24): assume the bus
+# kept moving at city speed since then, capped so a stale record cannot fire the alarm far too early.
+BUS_SPEED_MPS = 5.0
+MAX_AGE_COMPENSATION_S = 60.0
 
 try:
     from cryptography.hazmat.primitives import hashes, serialization
@@ -205,17 +216,21 @@ class WebPushSender:
         return header + ciphertext
 
     def send(self, subscription: Optional[dict[str, Any]], payload: dict[str, Any]) -> bool:
+        return self.deliver(subscription, payload) == "ok"
+
+    def deliver(self, subscription: Optional[dict[str, Any]], payload: dict[str, Any]) -> str:
+        """Push once. "ok" / "failed" (worth retrying) / "gone" (subscription dead) / "none" (cannot push)."""
         if not HAS_CRYPTO or not subscription or not isinstance(subscription, dict):
-            return False
+            return "none"
         endpoint = str(subscription.get("endpoint") or "").strip()
         keys = subscription.get("keys") or {}
         p256dh = str(keys.get("p256dh") or "").strip()
         auth = str(keys.get("auth") or "").strip()
         if not (endpoint.startswith("https://") and p256dh and auth) or not _is_safe_push_endpoint(endpoint):
-            return False
+            return "failed"
         pub = self.ensure_keys()
         if not pub:
-            return False
+            return "none"
         try:
             raw_json = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             body = self.encrypt_aes128gcm(raw_json, p256dh, auth)
@@ -227,10 +242,13 @@ class WebPushSender:
                 "Authorization": self._build_vapid_auth(endpoint),
             }
             resp = pooled_post(requests, endpoint, data=body, headers=headers, timeout=10, allow_redirects=False)
-            return 200 <= resp.status_code < 300
+            if 200 <= resp.status_code < 300:
+                return "ok"
+            logger.warning("Web Push rejected: HTTP %s from %s", resp.status_code, urlparse(endpoint).hostname)
+            return "gone" if resp.status_code in (404, 410) else "failed"
         except Exception:
             logger.warning("Web Push delivery failed", exc_info=True)
-            return False
+            return "failed"
 
 
 class AlertService:
@@ -325,7 +343,9 @@ class AlertService:
     def has_active_alerts(self) -> bool:
         now = time.time()
         with self._lock:
-            return any(not a["completed"] and a["expires_at"] > now for a in self._alerts.values())
+            return any(
+                a.get("repeat") or (not a["completed"] and a["expires_at"] > now) for a in self._alerts.values()
+            )
 
     def _prune_locked(self, now: float) -> None:
         stale_ids = [
@@ -348,6 +368,22 @@ class AlertService:
             self._eval_one(alert)
         with self._lock:
             self._save_persisted_locked()
+        if alert.get("subscription"):
+            # Proves to the user (and to the open page, via the service worker) that pushes arrive with sound
+            threading.Thread(
+                target=self._push,
+                args=(
+                    alert,
+                    {
+                        "title": "🔔 提醒已開啟",
+                        "body": "有聽到這個通知的聲音，縮小或鎖定手機後才提醒得到你。",
+                        "tag": f"alert-on-{alert['id']}",
+                        "kind": "confirm",
+                        "urgent": False,
+                    },
+                ),
+                daemon=True,
+            ).start()
 
     def create_alight_alert(
         self,
@@ -360,7 +396,7 @@ class AlertService:
         dest_pos: Optional[int] = None,
         dest_lat: Optional[float] = None,
         dest_lon: Optional[float] = None,
-        lead_stops: int = 2,
+        lead_stops: int = 3,
         subscription: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         client_id = (client_id or "").strip()[:64] or "default"
@@ -383,7 +419,7 @@ class AlertService:
             "dest_pos": dest_pos,
             "dest_lat": dest_lat,
             "dest_lon": dest_lon,
-            "lead_stops": max(1, min(int(lead_stops or 2), 5)),
+            "lead_stops": max(1, min(int(lead_stops or 3), 5)),
             "subscription": subscription,
             "created_at": now,
             "expires_at": now + 2.5 * 3600,
@@ -391,12 +427,12 @@ class AlertService:
             "completed_at": 0.0,
             "pre_notified": False,
             "arrived_notified": False,
-            "arrived_notified_at": 0.0,
-            "arrived_re_notified": False,
+            "near_notified": False,
             "status_text": f"正在鎖定 {route_name} 車號 {bus_id} 往「{dest_stop_name}」...",
             "stops_remaining": None,
             "distance_m": None,
             "events": [],
+            **self._delivery_fields(subscription),
         }
         with self._lock:
             # Replace any existing alight alert from the same client
@@ -454,6 +490,7 @@ class AlertService:
             "status_text": f"持續監控往「{to_name}」的可搭公車（到站前 {lead_minutes} 分內通知）...",
             "candidates": [],
             "events": [],
+            **self._delivery_fields(subscription),
         }
         with self._lock:
             for aid, existing in list(self._alerts.items()):
@@ -512,6 +549,7 @@ class AlertService:
             "status_text": f"監控 {rname} 進站「{stop_name}」（提前 {lead_minutes} 分通知）...",
             "candidates": [],
             "events": [],
+            **self._delivery_fields(subscription),
         }
         with self._lock:
             for aid, existing in list(self._alerts.items()):
@@ -524,6 +562,25 @@ class AlertService:
         bus_service.set_fast_polling(True)
         self._eval_and_save_new_alert(alert)
         return self._public_alert(alert)
+
+    @staticmethod
+    def _delivery_fields(subscription: Optional[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "ack_token": uuid.uuid4().hex,
+            "push_state": "pending" if subscription else "none",
+            "repeat": None,
+            "lost_since": 0.0,
+            "lost_notified": False,
+        }
+
+    def acknowledge(self, alert_id: str, token: str) -> bool:
+        """User saw the notification: stop repeating it (monitoring goes on)."""
+        with self._lock:
+            a = self._alerts.get(alert_id)
+            if not a or not token or a.get("ack_token") != token:
+                return False
+            a["repeat"] = None
+        return True
 
     def cancel_alert(self, alert_id: str, client_id: str = "") -> bool:
         cid = (client_id or "").strip()[:64]
@@ -560,7 +617,11 @@ class AlertService:
             self._last_eval_at = now
             with self._lock:
                 self._prune_locked(now)
-                active = [a for a in self._alerts.values() if not a["completed"] and a["expires_at"] > now]
+                # Just-expired ones too, so _eval_one can say that monitoring has ended
+                active = [a for a in self._alerts.values() if not a["completed"]]
+                repeating = [a for a in self._alerts.values() if a.get("repeat")]
+            for a in repeating:
+                self._repeat_push(a, now)
             changed = False
             for a in active:
                 snap = (
@@ -570,11 +631,13 @@ class AlertService:
                     a.get("stops_remaining"),
                     a.get("status_text"),
                     len(a.get("events") or []),
+                    a.get("lost_since"),
                 )
                 try:
                     self._eval_one(a)
                 except Exception:
                     logger.warning("Failed evaluating alert %s", a.get("id"), exc_info=True)
+                    self._note_signal(a, False, now)
                 after = (
                     a.get("completed"),
                     a.get("pre_notified"),
@@ -582,6 +645,7 @@ class AlertService:
                     a.get("stops_remaining"),
                     a.get("status_text"),
                     len(a.get("events") or []),
+                    a.get("lost_since"),
                 )
                 if after != snap:
                     changed = True
@@ -602,10 +666,76 @@ class AlertService:
         }
         alert["events"].append(evt)
         alert["events"] = alert["events"][-8:]
-        self.webpush.send(
-            alert.get("subscription"),
-            {"title": title, "body": body, "tag": tag, "urgent": urgent},
+        payload = {"title": title, "body": body, "tag": tag, "urgent": urgent}
+        # A newer message replaces the repeat of an older one
+        alert["repeat"] = (
+            {"payload": payload, "left": REPEAT_TIMES, "next_at": time.time() + REPEAT_SECONDS}
+            if urgent and alert.get("subscription")
+            else None
         )
+        self._push(alert, payload)
+
+    def _push(self, alert: dict[str, Any], payload: dict[str, Any]) -> None:
+        if not alert.get("subscription"):
+            return
+        result = self.webpush.deliver(
+            alert["subscription"],
+            {**payload, "alert_id": alert.get("id"), "ack_token": alert.get("ack_token")},
+        )
+        alert["push_state"] = result
+        if result == "gone":
+            alert["subscription"] = None
+            alert["repeat"] = None
+        elif result == "failed":
+            pending = alert.get("repeat")
+            if pending and pending["payload"] is payload:
+                pending["next_at"] = time.time() + PUSH_RETRY_SECONDS
+            elif not pending and payload.get("kind") != "retry":
+                retry = {**payload, "kind": payload.get("kind") or "retry"}
+                alert["repeat"] = {"payload": retry, "left": 1, "next_at": time.time() + PUSH_RETRY_SECONDS}
+
+    def _repeat_push(self, alert: dict[str, Any], now: float) -> None:
+        pending = alert.get("repeat")
+        if not pending or now < pending["next_at"]:
+            return
+        pending["left"] -= 1
+        pending["next_at"] = now + REPEAT_SECONDS
+        payload = pending["payload"]
+        if pending["left"] <= 0:
+            alert["repeat"] = None
+            payload = {**payload, "kind": payload.get("kind") or "retry"}  # last try: do not queue again
+            if self.webpush and alert.get("subscription"):
+                alert["push_state"] = self.webpush.deliver(
+                    alert["subscription"],
+                    {**payload, "alert_id": alert.get("id"), "ack_token": alert.get("ack_token")},
+                )
+            return
+        self._push(alert, payload)
+
+    def _note_signal(self, alert: dict[str, Any], ok: bool, now: float) -> None:
+        """Say so when the bus / feed goes missing for a while, and when it is back."""
+        if ok:
+            if alert.get("lost_notified"):
+                self._emit_event(
+                    alert,
+                    "✅ 已恢復追蹤",
+                    f"{alert.get('route_name') or '公車'} 即時資料恢復了，會繼續提醒你。",
+                    tag=f"lost-{alert['id']}",
+                )
+            alert["lost_since"] = 0.0
+            alert["lost_notified"] = False
+            return
+        if not alert.get("lost_since"):
+            alert["lost_since"] = now
+        elif not alert.get("lost_notified") and now - alert["lost_since"] >= SIGNAL_LOST_SECONDS:
+            alert["lost_notified"] = True
+            if alert["kind"] == "alight":
+                title = f"⚠️ 追蹤不到 {alert['route_name']}（{alert['bus_id']}）"
+                body = f"請自己留意「{alert['dest_stop_name']}」，不要只等提醒。訊號恢復會再通知。"
+            else:
+                title = "⚠️ 公車即時資料暫時中斷"
+                body = "現在無法提醒公車進站，請自己留意。恢復後會再通知。"
+            self._emit_event(alert, title, body, tag=f"lost-{alert['id']}", urgent=True)
 
     def _eval_one(self, alert: dict[str, Any]) -> None:
         now = time.time()
@@ -613,7 +743,13 @@ class AlertService:
             alert["completed"] = True
             alert["completed_at"] = now
             alert["status_text"] = "監控時段已結束"
+            if now < alert["expires_at"] + 600:
+                self._emit_event(
+                    alert, "⏹️ 公車提醒已結束", "監控時間到了，還需要的話請重新開啟。", tag=f"end-{alert['id']}"
+                )
             return
+
+        feed_ok = now - bus_service.dynamic_updated_at() <= FEED_STALE_SECONDS
 
         if alert["kind"] == "alight":
             tr = bus_service.track_bus_for_alighting(
@@ -625,6 +761,7 @@ class AlertService:
                 dest_lat=alert["dest_lat"],
                 dest_lon=alert["dest_lon"],
             )
+            self._note_signal(alert, bool(tr.get("found")) and feed_ok, now)
             if not tr.get("found"):
                 alert["status_text"] = f"暫未收到車號 {alert['bus_id']} 訊號（每 20 秒自動重試）"
                 return
@@ -649,49 +786,48 @@ class AlertService:
                 f"{alert['route_name']} [{alert['bus_id']}] 近「{cur_stop}」➔ 下車「{alert['dest_stop_name']}」（{'・'.join(parts)}）"
             )
 
-            # Two-stage alighting alerts:
-            # 1) Pre-alert: <= lead_stops (or <= 800m on the same direction); when 1 stop left, escalate wording to urgent.
-            # 2) Arrival alert: <= 0 stops or <= 360m (ONLY when bus is already on dest_go_back with reasonable stops_rem) -> final urgent alarm & mark completed.
+            # Three-stage alighting alerts (each fires once; a later stage swallows the earlier ones):
+            # 1) <= lead_stops, or <= 800m on the same direction
+            # 2) 1 stop left, or <= 600m
+            # 3) <= 0 stops or <= 360m, ONLY when already on dest_go_back with reasonable stops_rem -> completed
+            # Distances subtract how far the bus has probably moved since its GPS record was made.
             same_dir = tr.get("current_go_back") == alert["dest_go_back"]
-            is_arriving = (
-                (stops_rem is not None and stops_rem <= 0 and same_dir)
-                or (
-                    dist_m is not None
-                    and dist_m <= 360
-                    and same_dir
-                    and (stops_rem is None or stops_rem <= 2)
-                )
-            )
-            pre_stops = max(1, int(alert.get("lead_stops") or 2))
-            is_pre = (
-                (stops_rem is not None and 0 < stops_rem <= pre_stops)
-                or (
-                    dist_m is not None
-                    and dist_m <= 800
-                    and same_dir
-                    and (stops_rem is None or stops_rem <= pre_stops + 1)
-                )
-            )
+            near_m: Optional[float] = None
+            if dist_m is not None and same_dir:
+                age = min(MAX_AGE_COMPENSATION_S, max(0.0, float(tr.get("data_age_s") or 0.0)))
+                near_m = max(0.0, dist_m - age * BUS_SPEED_MPS)
+            pre_stops = max(1, int(alert.get("lead_stops") or 3))
+
+            def within(metres: float, max_stops: int) -> bool:
+                return near_m is not None and near_m <= metres and (stops_rem is None or stops_rem <= max_stops)
+
+            is_arriving = (stops_rem is not None and stops_rem <= 0 and same_dir) or within(360, 2)
+            is_near = (stops_rem is not None and 0 < stops_rem <= 1) or within(600, 2)
+            is_pre = (stops_rem is not None and 0 < stops_rem <= pre_stops) or within(800, pre_stops + 1)
+            plate = f"{alert['route_name']}（{alert['bus_id']}）"
 
             if is_arriving and not alert["arrived_notified"]:
-                alert["arrived_notified"] = True
-                alert["arrived_notified_at"] = now
-                alert["pre_notified"] = True
+                alert["arrived_notified"] = alert["near_notified"] = alert["pre_notified"] = True
                 alert["completed"] = True
                 alert["completed_at"] = now
-                title = f"🚨 請準備下車！{alert['route_name']}（{alert['bus_id']}）"
-                body = f"車號 {alert['bus_id']} 即將進站「{alert['dest_stop_name']}」（{rem_txt or dist_txt}），請馬上按下車鈴！"
+                if stops_rem is not None and stops_rem < 0:
+                    title = f"🚨 可能已經過站！{plate}"
+                    body = f"車號 {alert['bus_id']} 看起來已開過「{alert['dest_stop_name']}」，請馬上確認並在下一站下車！"
+                else:
+                    title = f"🚨 請準備下車！{plate}"
+                    body = f"車號 {alert['bus_id']} 即將進站「{alert['dest_stop_name']}」（{rem_txt or dist_txt}），請馬上按下車鈴！"
                 alert["status_text"] = f"✅ 已抵達「{alert['dest_stop_name']}」周邊"
-                self._emit_event(alert, title, body, tag=f"alight-arr-{alert['id']}", urgent=True)
+                self._emit_event(alert, title, body, tag=f"alight-{alert['id']}", urgent=True)
+            elif is_near and not alert.get("near_notified"):
+                alert["near_notified"] = alert["pre_notified"] = True
+                title = f"🚨 下一站準備下車！{plate}"
+                body = f"車號 {alert['bus_id']} 快到「{alert['dest_stop_name']}」了（{rem_txt or dist_txt}），請準備按下車鈴！"
+                self._emit_event(alert, title, body, tag=f"alight-{alert['id']}", urgent=True)
             elif is_pre and not alert["pre_notified"]:
                 alert["pre_notified"] = True
-                if stops_rem is not None and stops_rem <= 1:
-                    title = f"🚨 下一站準備下車！{alert['route_name']}（{alert['bus_id']}）"
-                    body = f"車號 {alert['bus_id']} 下一站就是「{alert['dest_stop_name']}」（{dist_txt or '剩 1 站'}），請準備按下車鈴！"
-                else:
-                    title = f"🔔 快到下車站囉！{alert['route_name']}（{alert['bus_id']}）"
-                    body = f"車號 {alert['bus_id']} 距離「{alert['dest_stop_name']}」{rem_txt or dist_txt}，請準備收拾物品！"
-                self._emit_event(alert, title, body, tag=f"alight-pre-{alert['id']}", urgent=True)
+                title = f"🔔 快到下車站囉！{plate}"
+                body = f"車號 {alert['bus_id']} 距離「{alert['dest_stop_name']}」{rem_txt or dist_txt}，請準備收拾物品！"
+                self._emit_event(alert, title, body, tag=f"alight-{alert['id']}", urgent=True)
             return
 
         if alert["kind"] == "board_stop":
@@ -702,6 +838,7 @@ class AlertService:
                 stop_name=alert.get("stop_name") or "",
             )
             rem_min = max(1, round((alert["expires_at"] - now) / 60))
+            self._note_signal(alert, bool(info) and feed_ok, now)
             if not info:
                 alert["status_text"] = f"暫未查到 {alert['route_name']}「{alert['stop_name']}」即時資訊（餘 {rem_min} 分）"
                 return
@@ -718,7 +855,7 @@ class AlertService:
                 urg_tok = f"urg:{base_tok}"
                 if base_tok not in alert["notified_tokens"]:
                     alert["notified_tokens"].add(base_tok)
-                    if eta_sec <= 120:
+                    if eta_sec <= BOARD_URGENT_SECONDS:
                         alert["notified_tokens"].add(urg_tok)
                         title = f"🚨 {alert['route_name']} 即將進站「{alert['stop_name']}」！"
                         body = f"{alert['route_name']}{plate_txt} 剩 {eta_label}進站，請馬上準備招手上車！"
@@ -726,8 +863,8 @@ class AlertService:
                         title = f"🚌 {alert['route_name']} {eta_label}進站「{alert['stop_name']}」"
                         body = f"{alert['route_name']}{plate_txt} 約 {eta_label}抵達「{alert['stop_name']}」，請準備前往站牌上車！"
                     self._emit_event(alert, title, body, tag=f"bstop-{base_tok}", urgent=True)
-                elif eta_sec <= 120 and urg_tok not in alert["notified_tokens"]:
-                    # Stage 2 follow-up when a previously announced bus enters the 2-min arrival window
+                elif eta_sec <= BOARD_URGENT_SECONDS and urg_tok not in alert["notified_tokens"]:
+                    # Stage 2 follow-up when a previously announced bus enters the final arrival window
                     alert["notified_tokens"].add(urg_tok)
                     title = f"🚨 {alert['route_name']} 即將進站！準備招手"
                     body = f"{alert['route_name']}{plate_txt} 剩 {eta_label}抵達「{alert['stop_name']}」，請馬上準備上車！"
@@ -746,6 +883,7 @@ class AlertService:
             from_radius_m=520.0,
             to_radius_m=580.0,
         )
+        self._note_signal(alert, feed_ok, now)
         poles = direct.get("poles") or []
         if alert["pole_id"]:
             poles = [p for p in poles if p["pole_id"] == alert["pole_id"]] or poles[:2]
@@ -791,7 +929,7 @@ class AlertService:
                 urg_tok = f"urg:{token}"
                 if token not in alert["notified_tokens"]:
                     alert["notified_tokens"].add(token)
-                    if eta_sec <= 120:
+                    if eta_sec <= BOARD_URGENT_SECONDS:
                         alert["notified_tokens"].add(urg_tok)
                     plate_txt = f"（車號 {bid}）" if bid else ""
                     title = f"🚌 {r['route_name']} {r['eta']['label']}進站！可回「{alert['to_name']}」"
@@ -800,7 +938,7 @@ class AlertService:
                         f"搭 {r['stops_count']} 站直達「{r['dest_stop_name']}」！"
                     )
                     self._emit_event(alert, title, body, tag=f"board-{token}", urgent=True)
-                elif eta_sec <= 120 and urg_tok not in alert["notified_tokens"]:
+                elif eta_sec <= BOARD_URGENT_SECONDS and urg_tok not in alert["notified_tokens"]:
                     alert["notified_tokens"].add(urg_tok)
                     plate_txt = f"（車號 {bid}）" if bid else ""
                     title = f"🚨 {r['route_name']} 剩 {r['eta']['label']}進站！準備上車"
@@ -844,6 +982,8 @@ class AlertService:
             "status_text": a["status_text"],
             "stops_remaining": a.get("stops_remaining"),
             "distance_m": a.get("distance_m"),
+            "ack_token": a.get("ack_token"),
+            "push_state": a.get("push_state", "none"),
             "candidates": a.get("candidates", []),
             "events": a.get("events", []),
         }

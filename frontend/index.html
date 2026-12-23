@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <meta name="theme-color" content="#0b8f83" />
+  <meta name="theme-color" content="#f4f4f2" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <title>台灣通｜高鐵・台鐵・捷運・公車＆美食導航</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="/vendor/leaflet/leaflet.css" />
-  <link rel="stylesheet" href="/css/styles.css?v=58" />
+  <link rel="stylesheet" href="/css/styles.css?v=68" />
   <script src="/js/theme-init.js"></script>
 </head>
 <body>
@@ -23,8 +23,10 @@
           <div class="map-overlay-top">
             <div class="suggest-wrap">
               <div class="search-box">
-                <span>🔍</span>
-                <input id="map-quick-search" type="search" placeholder="搜地址、店家名稱、公車路線或站牌..." autocomplete="off" />
+                <span class="search-ico" aria-hidden="true">
+                  <svg class="ui-ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                </span>
+                <input id="map-quick-search" type="search" aria-label="搜尋地址、店家、公車路線或站牌" placeholder="搜地址、店家名稱、公車路線或站牌..." autocomplete="off" />
                 <button id="map-quick-search-btn" class="btn btn-primary btn-sm" type="button">查詢</button>
               </div>
               <div id="map-place-results" class="suggest-list"></div>
@@ -32,12 +34,16 @@
             <div id="map-lock-banner" class="map-lock-banner" style="display:none;"></div>
           </div>
           <div class="map-fabs">
-            <button id="btn-search-here" class="fab" title="搜尋目前地圖中心附近站牌">🔄</button>
-            <button id="btn-locate-me" class="fab" title="定位我的目前位置">📍</button>
+            <button id="btn-search-here" class="fab" type="button" title="搜尋目前地圖中心附近站牌" aria-label="搜尋目前地圖中心附近站牌">
+              <svg class="ui-ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.3-4.8M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.3 4.8M20 20v-4h-4"/></svg>
+            </button>
+            <button id="btn-locate-me" class="fab" type="button" title="定位我的目前位置" aria-label="定位我的目前位置">
+              <svg class="ui-ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><circle cx="12" cy="12" r="7.5"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22"/></svg>
+            </button>
           </div>
         </div>
-        <div id="map-sheet" class="map-sheet">
-          <div id="map-sheet-toggle" class="sheet-handle-bar" title="點擊或上下拖拉調整清單高度">
+        <div id="map-sheet" class="map-sheet" data-snap="half">
+          <div id="map-sheet-toggle" class="sheet-handle-bar" title="上下拖拉或點擊調整清單高度">
             <div style="width:100%;">
               <div class="sheet-pill"></div>
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
@@ -53,7 +59,7 @@
         </div>
       </section>
 
-      <!-- 2. 公車路線（點到點同站牌＋方向防呆） -->
+      <!-- 2. 公車與多元路線規劃 -->
       <section id="view-bus" class="view">
         <header class="top-header">
           <div class="top-header-row">
@@ -61,16 +67,22 @@
               <h1 id="bus-header-title">路線規劃</h1>
               <div id="bus-header-sub" class="header-sub">公車・捷運・跨縣市高鐵台鐵規劃・單一路線防走錯邊</div>
             </div>
-            <button id="bus-back-btn" class="btn btn-sm" style="background:rgba(255,255,255,0.2);color:#fff;display:none;" type="button">← 返回</button>
+            <button id="bus-back-btn" class="btn btn-sm header-back-btn" style="display:none;" type="button">← 返回</button>
           </div>
           <div id="bus-mode-switch" class="mode-switch">
-            <button class="mode-btn active" data-mode="direct" type="button">🔀 路線規劃</button>
-            <button class="mode-btn" data-mode="route" type="button">🚌 查公車路線</button>
+            <button class="mode-btn active" data-mode="direct" type="button">
+              <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M8.5 18H13a3.5 3.5 0 0 0 0-7h-2a3.5 3.5 0 0 1 0-7h4.5"/></svg>
+              <span>路線規劃</span>
+            </button>
+            <button class="mode-btn" data-mode="route" type="button">
+              <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3.5" width="16" height="14.5" rx="3"/><path d="M4 10.5h16M8 14.5h.01M16 14.5h.01M6.5 18v2.2M17.5 18v2.2"/></svg>
+              <span>查公車路線</span>
+            </button>
           </div>
           <div id="bus-dir-tabs" class="dir-tabs" style="display:none;"></div>
         </header>
 
-        <!-- 點到點多運具路線規劃（公車＋捷運＋同站牌多車） -->
+        <!-- 點到點多運具路線規劃 -->
         <div id="bus-direct-pane" class="section-pad">
           <div class="trip-planner">
             <div id="direct-place-shortcuts" class="place-shortcuts"></div>
@@ -79,9 +91,11 @@
               <div class="planner-endpoints-inputs">
                 <div class="suggest-wrap">
                   <div class="search-box">
-                    <span>🟢</span>
-                    <input id="direct-from-input" type="search" placeholder="起點（預設目前位置，或輸入站名/地址/店家）" autocomplete="off" />
-                    <button id="direct-gps-btn" class="btn btn-soft btn-sm" type="button" title="重設為目前 GPS 位置">📍目前</button>
+                    <span class="endpoint-dot-origin" aria-hidden="true">
+                      <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4.5" fill="currentColor"/><circle cx="12" cy="12" r="8.5"/></svg>
+                    </span>
+                    <input id="direct-from-input" type="search" aria-label="出發起點" placeholder="起點（預設目前位置，或輸入站名 / 地址）" autocomplete="off" />
+                    <button id="direct-gps-btn" class="btn btn-soft btn-sm" type="button" title="重設為目前 GPS 位置">目前位置</button>
                   </div>
                   <div id="direct-from-suggest" class="suggest-list"></div>
                   <div id="direct-from-status" class="loc-status" aria-live="polite"></div>
@@ -89,9 +103,11 @@
 
                 <div class="suggest-wrap">
                   <div class="search-box">
-                    <span>🔴</span>
-                    <input id="direct-to-input" type="search" placeholder="終點站名、捷運站、地址或店家名稱" autocomplete="off" />
-                    <button id="direct-clear-to-btn" class="btn btn-soft btn-sm" type="button" title="清除終點">✕</button>
+                    <span class="endpoint-dot-dest" aria-hidden="true">
+                      <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s-6-5.4-6-10.5a6 6 0 1 1 12 0C18 15.6 12 21 12 21Z"/><circle cx="12" cy="10.5" r="2.2" fill="currentColor" stroke="none"/></svg>
+                    </span>
+                    <input id="direct-to-input" type="search" aria-label="抵達終點" placeholder="終點站名、捷運站、地址或店家名稱" autocomplete="off" />
+                    <button id="direct-clear-to-btn" class="btn btn-soft btn-sm" type="button" title="清除終點" aria-label="清除終點">✕</button>
                   </div>
                   <div id="direct-to-suggest" class="suggest-list"></div>
                 </div>
@@ -107,13 +123,13 @@
             <div>
               <div class="meta-line" style="margin-top:0;margin-bottom:3px;">時間設定</div>
               <div id="direct-time-mode-chips" class="chips-row" style="padding:2px 0;">
-                <button class="chip active" data-tmode="now" type="button">🕐 現在出發</button>
-                <button class="chip" data-tmode="depart" type="button">🚀 出發時間</button>
-                <button class="chip" data-tmode="arrive" type="button">🏁 抵達時間</button>
+                <button class="chip active" data-tmode="now" type="button">現在出發</button>
+                <button class="chip" data-tmode="depart" type="button">指定出發</button>
+                <button class="chip" data-tmode="arrive" type="button">指定抵達</button>
               </div>
               <div id="direct-time-picker-row" style="display:none;margin-top:6px;gap:6px;flex-wrap:wrap;align-items:center;">
-                <input id="direct-date-input" type="date" aria-label="規劃日期" style="flex:1;min-width:128px;padding:7px 9px;border-radius:10px;border:1px solid var(--border);background:var(--surface);color:var(--text);font-size:13.5px;" />
-                <input id="direct-time-input" type="time" aria-label="規劃時間" style="flex:0 0 112px;padding:7px 9px;border-radius:10px;border:1px solid var(--border);background:var(--surface);color:var(--text);font-size:13.5px;" />
+                <input id="direct-date-input" class="picker-input" type="date" aria-label="規劃日期" />
+                <input id="direct-time-input" class="picker-input" type="time" aria-label="規劃時間" style="flex:0 0 116px;min-width:116px;" />
                 <button id="direct-time-tomorrow-btn" class="btn btn-soft btn-sm" type="button">明天 08:30</button>
               </div>
             </div>
@@ -121,20 +137,20 @@
             <div>
               <div class="meta-line" style="margin-top:0;margin-bottom:3px;">優先順序</div>
               <div id="direct-priority-chips" class="chips-row" style="padding:2px 0;">
-                <button class="chip active" data-prio="fastest" type="button">⚡ 最快到達</button>
-                <button class="chip" data-prio="least_walk" type="button">🚶 少走路</button>
-                <button class="chip" data-prio="least_transfer" type="button">🔄 少轉乘</button>
-                <button class="chip" data-prio="bus_only" type="button">🚌 只看直達公車</button>
+                <button class="chip active" data-prio="fastest" type="button">最快到達</button>
+                <button class="chip" data-prio="least_walk" type="button">少走路</button>
+                <button class="chip" data-prio="least_transfer" type="button">少轉乘</button>
+                <button class="chip" data-prio="bus_only" type="button">直達公車</button>
               </div>
             </div>
 
             <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-              <button id="direct-search-btn" class="btn btn-primary" style="flex:1;" type="button">🔍 規劃路線方案</button>
-              <button id="direct-save-btn" class="btn btn-outline btn-sm" type="button">⭐ 存成常用</button>
+              <button id="direct-search-btn" class="btn btn-primary" style="flex:1;" type="button">規劃路線方案</button>
+              <button id="direct-save-btn" class="btn btn-outline btn-sm" type="button">存成常用</button>
             </div>
           </div>
 
-          <div>
+          <div class="commute-saved-block">
             <div class="meta-line" style="margin-bottom:4px;">常用點對點通勤（一鍵查詢）</div>
             <div id="direct-saved-chips" class="chips-row"></div>
           </div>
@@ -145,8 +161,10 @@
         <!-- 單一路線搜尋 -->
         <div id="bus-search-pane" class="section-pad" style="display:none;">
           <div class="search-box">
-            <span>🚌</span>
-            <input id="bus-route-input" type="search" placeholder="輸入公車路線（例如 912、307、藍1）或站名" autocomplete="off" />
+            <span class="search-ico" aria-hidden="true">
+              <svg class="ui-ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3.5" width="16" height="14.5" rx="3"/><path d="M4 10.5h16M8 14.5h.01M16 14.5h.01M6.5 18v2.2M17.5 18v2.2"/></svg>
+            </span>
+            <input id="bus-route-input" type="search" aria-label="搜尋公車路線或站名" placeholder="輸入公車路線（例如 912、307、藍1）或站名" autocomplete="off" />
             <button id="bus-route-search-btn" class="btn btn-primary btn-sm" type="button">搜尋</button>
           </div>
           <div>
@@ -159,23 +177,25 @@
         <div id="bus-detail-pane" class="section-pad" style="display:none;"></div>
       </section>
 
-      <!-- 3. 捷運＆轉乘公車 -->
+      <!-- 3. 軌道交通（捷運・高鐵・台鐵） -->
       <section id="view-mrt" class="view">
         <header class="top-header">
           <div class="top-header-row">
             <div>
-              <h1>軌道交通（捷運・高鐵・台鐵）</h1>
+              <h1>軌道交通</h1>
               <div class="header-sub">捷運進站・高鐵台鐵時刻誤點・站旁美食一次看</div>
             </div>
-            <button id="mrt-back-btn" class="btn btn-sm" style="background:rgba(255,255,255,0.2);color:#fff;display:none;" type="button">← 站點列表</button>
+            <button id="mrt-back-btn" class="btn btn-sm header-back-btn" style="display:none;" type="button">← 車站列表</button>
           </div>
           <div id="mrt-system-tabs" class="system-tabs"></div>
         </header>
 
         <div id="mrt-list-pane" class="section-pad">
           <div class="search-box">
-            <span>🚇</span>
-            <input id="mrt-search-input" type="search" placeholder="搜尋車站（如 西門、台中、斗六、左營）" autocomplete="off" />
+            <span class="search-ico" aria-hidden="true">
+              <svg class="ui-ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            </span>
+            <input id="mrt-search-input" type="search" aria-label="搜尋車站名稱" placeholder="搜尋車站（如 西門、市政府）" autocomplete="off" />
           </div>
           <div id="mrt-station-list"></div>
         </div>
@@ -187,28 +207,32 @@
       <section id="view-food" class="view">
         <header class="top-header">
           <h1>周邊美食＆實況驗證</h1>
-          <div class="header-sub">營業中・必點・價格一次看</div>
+          <div class="header-sub">營業燈號・推薦菜色・真實距離一次看</div>
         </header>
 
         <div class="section-pad">
-          <div class="card" style="padding:10px 12px;">
+          <div class="card" style="padding:12px 14px;">
             <div id="food-mode-chips" class="food-mode-row" role="radiogroup" aria-label="用餐情境"></div>
-            <div id="food-mode-hint" class="food-mode-hint"></div>
-            <div class="food-quick-grid">
-              <button id="food-new-shops-bar" class="food-new-shops-bar" type="button">🆕 附近新店</button>
-              <button id="food-personal-bar" class="food-new-shops-bar is-personal" type="button">★ 我的收藏</button>
-            </div>
             <div class="search-box" style="margin-top:8px;">
-              <span>🍽️</span>
-              <input id="food-keyword-input" type="search" placeholder="關鍵字（如 牛肉麵、早午餐；可留白）" autocomplete="off" />
+              <span class="search-ico" aria-hidden="true">
+                <svg class="ui-ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              </span>
+              <input id="food-keyword-input" type="search" aria-label="美食關鍵字搜尋" placeholder="關鍵字（如 牛肉麵、早午餐；可留白）" autocomplete="off" />
               <button id="food-search-btn" class="btn btn-primary btn-sm" type="button">搜尋</button>
             </div>
+            <div class="food-quick-grid">
+              <button id="food-new-shops-bar" class="food-new-shops-bar" type="button">新店</button>
+              <button id="food-personal-bar" class="food-new-shops-bar is-personal" type="button">★ 收藏</button>
             <details id="food-filters" class="food-filters">
               <summary>
-                <span class="food-filters-title">⚙️ 篩選條件</span>
+                <span class="food-filters-title">
+                  <svg class="ui-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="10" cy="18" r="2"/></svg>
+                  <span>篩選</span>
+                </span>
                 <span id="food-filters-summary" class="food-filters-summary"></span>
               </summary>
               <div class="food-filters-body">
+                <div id="food-mode-hint" class="food-mode-hint"></div>
                 <div class="meta-line" style="margin-bottom:4px;">搜尋基準點</div>
                 <div id="food-anchor-chips" class="chips-row"></div>
                 <div class="meta-line" style="margin:6px 0 4px;">分類</div>
@@ -219,6 +243,7 @@
                 <input id="food-hide-extra" class="food-hide-extra" type="text" maxlength="200" placeholder="店名用逗號分隔（例：路易莎, 50嵐）" aria-label="不想看到的店名" />
               </div>
             </details>
+            </div>
           </div>
 
           <div id="food-status-note"></div>
@@ -239,6 +264,10 @@
     <div id="active-alert-bar" class="active-alert-bar" style="display:none;"></div>
 
     <nav class="bottom-nav" aria-label="主要導覽">
+      <div class="rail-brand" aria-hidden="true">
+        <img src="/icon.svg" alt="" />
+        <span>台灣通</span>
+      </div>
       <button class="nav-btn active" data-tab="map" type="button">
         <span class="nav-ico-wrap" aria-hidden="true">
           <svg class="nav-svg" width="20" height="20" viewBox="0 0 24 24"><path d="M12 21s-6.5-5.8-6.5-11.2a6.5 6.5 0 1 1 13 0C18.5 15.2 12 21 12 21Z"/><circle cx="12" cy="9.8" r="2.3"/></svg>
@@ -277,7 +306,7 @@
     <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="food-modal-title" aria-describedby="food-modal-sub">
       <div class="modal-head">
         <div>
-          <strong id="food-modal-title" style="font-size:17px;">店家現況與必點分析</strong>
+          <strong id="food-modal-title" style="font-size:17px;">店家現況與推薦菜色</strong>
           <div id="food-modal-sub" class="meta-line"></div>
         </div>
         <button id="food-modal-close" class="btn btn-soft btn-sm" type="button">✕ 關閉</button>
@@ -288,7 +317,7 @@
 
   <!-- 上下車提醒設定 Modal -->
   <div id="alert-modal" class="modal-backdrop">
-    <div class="modal-sheet">
+    <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="alert-modal-title" aria-describedby="alert-modal-sub">
       <div class="modal-head">
         <div>
           <strong id="alert-modal-title" style="font-size:17px;">公車上下車提醒</strong>
@@ -302,20 +331,22 @@
 
   <!-- 個人存取密碼 PIN Modal -->
   <div id="pin-modal" class="modal-backdrop">
-    <div class="modal-sheet" style="max-height:70dvh;">
+    <div class="modal-sheet" style="max-height:70dvh;" role="dialog" aria-modal="true" aria-labelledby="pin-modal-title">
       <div class="modal-head">
         <div>
-          <strong style="font-size:17px;">🔐 請輸入個人存取密碼</strong>
-          <div class="meta-line">此網站已啟用存取保護，輸入一次後會記住在此手機</div>
+          <strong id="pin-modal-title" style="font-size:17px;">請輸入個人存取密碼</strong>
+          <div class="meta-line">此網站已啟用存取保護，輸入一次後會記住在此裝置</div>
         </div>
       </div>
       <div class="modal-body">
         <div class="search-box">
-          <span>🔑</span>
-          <input id="pin-modal-input" type="password" placeholder="輸入後端設定的 APP_ACCESS_PIN" autocomplete="current-password" />
+          <span class="search-ico" aria-hidden="true">
+            <svg class="ui-ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="m11 12 8.5-8.5M17 6l2.5 2.5M14.5 8.5l2 2"/></svg>
+          </span>
+          <input id="pin-modal-input" type="password" aria-label="個人存取密碼" placeholder="輸入後端設定的 APP_ACCESS_PIN" autocomplete="current-password" />
         </div>
-        <div id="pin-modal-err" class="meta-line" style="color:var(--danger);min-height:18px;"></div>
-        <button id="pin-modal-submit" class="btn btn-primary" type="button">🔓 驗證並解鎖</button>
+        <div id="pin-modal-err" class="meta-line" style="color:var(--danger-text);min-height:18px;"></div>
+        <button id="pin-modal-submit" class="btn btn-primary" type="button">驗證並解鎖</button>
       </div>
     </div>
   </div>

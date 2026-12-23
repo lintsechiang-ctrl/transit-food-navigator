@@ -88,6 +88,68 @@ ORDER BY day
 """.strip()
 
 
+def build_services_query(project: str, dataset: str, month_start: datetime) -> str:
+    """Every service this month: list cost, free-tier credits, free-trial credits."""
+    start = month_start.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    part_start = (month_start - timedelta(days=2)).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    return f"""
+SELECT
+  service.description AS service,
+  SUM(cost) AS cost,
+  SUM(IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c WHERE c.type = 'PROMOTION'), 0)) AS trial,
+  SUM(IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c WHERE c.type != 'PROMOTION'), 0)) AS free_tier,
+  ANY_VALUE(currency) AS currency
+FROM `{project}.{dataset}.gcp_billing_export_v1_*`
+WHERE _PARTITIONTIME >= TIMESTAMP('{part_start}')
+  AND usage_start_time >= TIMESTAMP('{start}')
+GROUP BY service
+ORDER BY cost DESC
+""".strip()
+
+
+def summarize_services(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Per service: what the free tier covered, what went past it (paid by trial credit or owed).
+
+    beyond_free = cost the free tier did NOT cover. During the free trial that is paid from the
+    trial credit; on a paid account it would be a real charge. owed = what is left after all
+    credits (should stay 0 while the account is a free trial).
+    """
+    out = []
+    beyond = trial = owed = 0.0
+    currency = ""
+    for r in rows:
+        cost = float(r.get("cost") or 0)
+        t = float(r.get("trial") or 0)  # negative
+        f = float(r.get("free_tier") or 0)  # negative
+        b = max(0.0, cost + f)
+        o = max(0.0, cost + f + t)
+        currency = currency or str(r.get("currency") or "")
+        beyond += b
+        trial += -t
+        owed += o
+        if cost or t or f:
+            out.append(
+                {
+                    "service": str(r.get("service") or ""),
+                    "cost": round(cost, 4),
+                    "free_tier": round(-f, 4),
+                    "trial": round(-t, 4),
+                    "beyond_free": round(b, 4),
+                    "owed": round(o, 4),
+                }
+            )
+    out.sort(key=lambda x: (-x["beyond_free"], -x["cost"]))
+    return {
+        "rows": out,
+        "beyond_free": round(beyond, 4),
+        "trial_used": round(trial, 4),
+        "owed": round(owed, 4),
+        "currency": currency,
+        "beyond_alert": beyond > CHARGE_THRESHOLD,
+        "owed_alert": owed > CHARGE_THRESHOLD,
+    }
+
+
 def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
     """BigQuery rows -> {month: {sku_key: {amount, cost, credits, label}}, days, net_cost, ...}."""
     month: dict[str, dict[str, Any]] = {}
@@ -186,7 +248,25 @@ def _fetch_from_bigquery() -> dict[str, Any]:
     data = resp.json()
     if not data.get("jobComplete", True):
         raise RuntimeError("BigQuery query did not finish in time")
-    return {"status": "ok", **summarize(_rows(data)), "as_of": int(time.time()), "source": "bigquery"}
+    out = {"status": "ok", **summarize(_rows(data)), "as_of": int(time.time()), "source": "bigquery"}
+    try:  # all services: a failure here must not hide the Places check
+        sresp = session.post(
+            QUERY_URL.format(project=project),
+            json={
+                "query": build_services_query(project, config.BILLING_EXPORT_DATASET, month_start),
+                "useLegacySql": False,
+                "maximumBytesBilled": "104857600",
+                "timeoutMs": 20000,
+            },
+            timeout=30,
+        )
+        sresp.raise_for_status()
+        sdata = sresp.json()
+        if sdata.get("jobComplete", True):
+            out["services"] = summarize_services(_rows(sdata))
+    except Exception as exc:
+        logger.warning("Could not read per-service billing: %s", f"{type(exc).__name__}: {str(exc)[:200]}")
+    return out
 
 
 def _fetch_from_cloud() -> dict[str, Any]:
@@ -212,6 +292,8 @@ def get_billing_usage() -> Optional[dict[str, Any]]:
     if time.time() >= _next_refresh and _lock.acquire(blocking=False):
         # The query can take many seconds: refresh in the background, answer with what we have
         threading.Thread(target=_refresh, name="billing-export", daemon=True).start()
+    if _cached is not None and config.FREE_TRIAL_ENDS:
+        return {**_cached, "trial_ends": config.FREE_TRIAL_ENDS}
     return _cached
 
 

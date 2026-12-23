@@ -54,6 +54,28 @@ class DishNoteTests(unittest.TestCase):
         self.assertIsNone(fs.dish_note_from_analysis({"recommended_dishes": [], "price_range_twd": "請參考菜單"}))
 
 
+class DishEvidenceTests(unittest.TestCase):
+    MATERIALS = {"R1": "牛肉麵湯頭很棒", "R2": "The beef noodle was great", "A1": "必吃紅燒牛肉麵與滷味"}
+
+    def test_counts_only_real_supporting_sources(self) -> None:
+        raw = [
+            {"name": "滷味", "evidence": ["A1", "R1", "R9"]},  # R1 never mentions it, R9 does not exist
+            {"name": "紅燒牛肉麵", "evidence": ["R1", "[r2]", "A1", "A1"]},
+            {"name": "不存在的菜", "evidence": []},
+            "bad",
+        ]
+        out = fs._clean_dishes(raw, self.MATERIALS)
+        self.assertEqual([d["name"] for d in out], ["紅燒牛肉麵", "滷味", "不存在的菜"])
+        self.assertEqual([(d["review_mentions"], d["article_mentions"]) for d in out], [(2, 1), (0, 1), (0, 0)])
+        note = fs.dish_note_from_analysis({"recommended_dishes": out})
+        self.assertEqual([(d["name"], d["mentions"]) for d in note["dishes"]], [("紅燒牛肉麵", 3), ("滷味", 1)])
+
+    def test_no_usable_citations_claims_nothing(self) -> None:
+        out = fs._clean_dishes([{"name": "牛肉麵"}, {"name": "滷味", "evidence": "R1"}], self.MATERIALS)
+        self.assertTrue(all("review_mentions" not in d for d in out))
+        self.assertEqual(fs._clean_dishes(None), [])
+
+
 class DishNoteStoreTests(unittest.TestCase):
     def setUp(self) -> None:
         self.store: dict = {}

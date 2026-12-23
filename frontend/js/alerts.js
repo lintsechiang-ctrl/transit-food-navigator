@@ -3,6 +3,8 @@
 import { apiFetch, escapeHtml, showToast, state } from "./api.js";
 
 const CLIENT_ID_KEY = "twtf_client_id";
+const BG_SOUND_KEY = "twtf_alert_bg_sound"; // "0" = off (this device only)
+const PUSH_CONFIRM_MS = 15000;
 let pollTimer = null;
 let wakeLockSentinel = null;
 let alarmLoopTimer = null;
@@ -13,6 +15,11 @@ const gpsPreFired = new Set();
 const gpsArrFired = new Set();
 const ackedAlertUntil = new Map();
 let currentAlerts = [];
+// A page that plays (inaudible) audio is not frozen when minimised, so it can keep polling and ring
+let keepAliveEl = null;
+let alarmEl = null;
+const pushConfirmed = new Set();
+const pushWaiting = new Map(); // alert id -> when we started waiting for the test push
 
 /** Unlock Web Audio inside a direct user tap so iOS Safari / Android Chrome won't block later alarms. */
 function unlockAlertAudio() {
@@ -33,6 +40,121 @@ function unlockAlertAudio() {
   } catch {
     /* ignore */
   }
+  startBackgroundSound();
+}
+
+function backgroundSoundWanted() {
+  try {
+    return localStorage.getItem(BG_SOUND_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
+
+const backgroundSoundOn = () => Boolean(keepAliveEl && !keepAliveEl.paused);
+
+/** Must run inside a tap: browsers only let audio start (and later alarms ring) from a user gesture. */
+function startBackgroundSound() {
+  if (!backgroundSoundWanted()) return;
+  try {
+    if (!keepAliveEl) {
+      keepAliveEl = new Audio("/audio/keepalive.wav");
+      keepAliveEl.loop = true;
+      keepAliveEl.addEventListener("pause", renderAlertBar);
+      keepAliveEl.addEventListener("playing", renderAlertBar);
+      alarmEl = new Audio("/audio/alarm.wav");
+      alarmEl.preload = "auto";
+      alarmEl.muted = true;
+      alarmEl
+        .play()
+        .then(() => {
+          alarmEl.pause();
+          alarmEl.currentTime = 0;
+        })
+        .catch(() => {})
+        .finally(() => {
+          alarmEl.muted = false;
+        });
+    }
+    keepAliveEl.play().catch(() => {});
+    if ("mediaSession" in navigator && "MediaMetadata" in window) {
+      navigator.mediaSession.metadata = new MediaMetadata({ title: "公車提醒進行中", artist: "台灣通" });
+    }
+  } catch {
+    /* no audio support: system notifications still work */
+  }
+}
+
+/** Alarm dismissed: once nothing is being monitored, give the audio back to other apps. */
+function endAlarm() {
+  stopUrgentAlarm();
+  if (!currentAlerts.some((a) => !a.completed)) stopBackgroundSound();
+}
+
+function stopBackgroundSound() {
+  if (backgroundSoundOn()) keepAliveEl.pause();
+  if ("mediaSession" in navigator) navigator.mediaSession.metadata = null;
+}
+
+/** Media-element alarm: unlike Web Audio it still rings while the page is minimised. */
+function ringInBackground() {
+  if (!alarmEl || !document.hidden) return false;
+  try {
+    alarmEl.currentTime = 0;
+    alarmEl.play().catch(() => {});
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Tell the server to stop repeating the push for this alert. */
+function acknowledgeAlert(alertId) {
+  const a = currentAlerts.find((x) => x.id === alertId);
+  if (!a?.ack_token) return;
+  apiFetch("/api/alerts/ack", {
+    method: "POST",
+    body: JSON.stringify({ alert_id: a.id, ack_token: a.ack_token }),
+  }).catch(() => {});
+}
+
+function backgroundSoundOptionHtml() {
+  return `
+    <label class="meta-line" style="margin:0;display:flex;gap:8px;align-items:flex-start;font-size:12.5px;">
+      <input type="checkbox" class="js-bg-sound" ${backgroundSoundWanted() ? "checked" : ""} />
+      <span><strong>縮小後也大聲響鈴</strong>（建議開啟）。提醒期間會佔用播放功能，可能暫停你正在聽的音樂。</span>
+    </label>
+  `;
+}
+
+function bindBackgroundSoundOption(root) {
+  root.querySelector(".js-bg-sound")?.addEventListener("change", (e) => {
+    try {
+      localStorage.setItem(BG_SOUND_KEY, e.target.checked ? "1" : "0");
+    } catch {
+      /* private mode: applies to this visit only */
+    }
+    if (!e.target.checked) stopBackgroundSound();
+  });
+}
+
+/** One line under an alert: can it really reach the user while minimised? */
+function deliveryStatusHtml(a) {
+  if (a.completed) return "";
+  const lines = [];
+  if (a.push_state === "none" || a.push_state === "gone") {
+    lines.push("⚠️ 這支裝置收不到系統通知，請讓台灣通保持開著");
+  } else if (a.push_state === "failed") {
+    lines.push("⚠️ 通知送出失敗，請讓台灣通保持開著");
+  } else if (pushConfirmed.has(a.id)) {
+    lines.push("✅ 已收到測試通知；沒聽到聲音請檢查手機的通知音效與勿擾模式");
+  } else if (pushWaiting.has(a.id) && Date.now() - pushWaiting.get(a.id) > PUSH_CONFIRM_MS) {
+    lines.push("⚠️ 還沒收到測試通知，請讓台灣通保持開著，並檢查手機的通知設定");
+  }
+  if (backgroundSoundWanted() && !backgroundSoundOn()) {
+    lines.push(`<button class="btn btn-soft btn-sm js-start-bg-sound" type="button">🔊 開啟縮小響鈴</button>`);
+  }
+  return lines.map((l) => `<span class="alert-bar-note">${l}</span>`).join("");
 }
 
 function haversineMeters(lat1, lon1, lat2, lon2) {
@@ -57,6 +179,21 @@ function getClientId() {
     return "c_fallback";
   }
 }
+
+/** Why this device may not get a system notification, shown before an alert is set. */
+function deliveryHintHtml() {
+  if ("Notification" in window && Notification.permission === "denied") {
+    return `
+    <div class="status-banner warning" style="font-size:12.5px;" role="alert">
+      🔕 <strong>通知被封鎖了</strong>：鎖屏或切到別的 App 時收不到系統通知，請盡量把台灣通開在畫面上。請到瀏覽器的「網站設定 → 通知」改成允許。
+    </div>
+  `;
+  }
+  return iosSafariNonPwaHintHtml();
+}
+
+/** Appended to the "alert is on" toast when this device has no push subscription. */
+const pushOffNote = (subscription) => (subscription ? "" : "。目前無法發送系統通知，請讓台灣通保持開在畫面上");
 
 function iosSafariNonPwaHintHtml() {
   const isIos = /iPhone|iPad|iPod/i.test(navigator.userAgent || "");
@@ -170,6 +307,7 @@ function playAlertChimeAndSpeak(title, body, loud = true) {
         alarmAudioCtx.resume().catch(() => {});
       }
       const ctx = alarmAudioCtx;
+      if (ringInBackground()) return speakAlert(title, body);
       const notes = loud ? [988, 1318, 988, 1568] : [880, 1174, 1318];
       const peakGain = loud ? 0.55 : 0.25;
       notes.forEach((freq, idx) => {
@@ -189,6 +327,10 @@ function playAlertChimeAndSpeak(title, body, loud = true) {
   } catch {
     /* ignore audio restriction */
   }
+  speakAlert(title, body);
+}
+
+function speakAlert(title, body) {
   try {
     if ("speechSynthesis" in window) {
       window.speechSynthesis.cancel();
@@ -227,8 +369,11 @@ function showUrgentAlarmOverlay(evt, alertId = "") {
   `;
   document.body.appendChild(el);
   el.querySelector("#btn-alarm-ack")?.addEventListener("click", () => {
-    if (alertId) ackedAlertUntil.set(alertId, Date.now() + 30000);
-    stopUrgentAlarm();
+    if (alertId) {
+      ackedAlertUntil.set(alertId, Date.now() + 30000);
+      acknowledgeAlert(alertId);
+    }
+    endAlarm();
   });
   el.querySelector("#btn-alarm-cancel")?.addEventListener("click", () => {
     if (alertId) ackedAlertUntil.set(alertId, Date.now() + 60000);
@@ -250,6 +395,7 @@ function showUrgentAlarmOverlay(evt, alertId = "") {
       } catch {
         /* ignore */
       }
+      if (ringInBackground()) return;
       try {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         if (AudioCtx && alarmAudioCtx && alarmAudioCtx.state === "running") {
@@ -272,11 +418,13 @@ function showUrgentAlarmOverlay(evt, alertId = "") {
       }
     }
   }, 2800);
-  alarmAutoStopTimer = setTimeout(() => stopUrgentAlarm(), 45000);
+  alarmAutoStopTimer = setTimeout(endAlarm, 45000);
 }
 
 function fireClientEvent(evt, alertId = "") {
-  const suppressedUntil = alertId ? ackedAlertUntil.get(alertId) || 0 : 0;
+  // Acknowledging "3 stops left" must not silence "get off now" a few seconds later
+  const isFinalCall = Boolean(currentAlerts.find((x) => x.id === alertId)?.completed) && !gpsArrFired.has(alertId);
+  const suppressedUntil = alertId && !isFinalCall ? ackedAlertUntil.get(alertId) || 0 : 0;
   if (evt.urgent && Date.now() >= suppressedUntil) {
     showUrgentAlarmOverlay(evt, alertId);
   } else {
@@ -284,6 +432,7 @@ function fireClientEvent(evt, alertId = "") {
     showToast(`${evt.title}｜${evt.body}`, 8000);
   }
   if ("Notification" in window && Notification.permission === "granted" && "serviceWorker" in navigator) {
+    const ackToken = currentAlerts.find((x) => x.id === alertId)?.ack_token || "";
     navigator.serviceWorker.ready
       .then((reg) =>
         reg.showNotification(evt.title, {
@@ -293,6 +442,8 @@ function fireClientEvent(evt, alertId = "") {
           tag: evt.tag || evt.id,
           renotify: true,
           requireInteraction: Boolean(evt.urgent),
+          silent: false,
+          data: { alertId, ackToken },
           vibrate: [500, 150, 500, 150, 700, 200, 500],
         })
       )
@@ -307,7 +458,7 @@ function checkGpsAlightProximity() {
     if (a.kind !== "alight" || a.completed) continue;
     if (a.dest_lat == null || a.dest_lon == null) continue;
     const d = Math.round(haversineMeters(state.userLat, state.userLon, a.dest_lat, a.dest_lon));
-    if (d <= 360 && !gpsArrFired.has(a.id)) {
+    if (d <= 450 && !gpsArrFired.has(a.id)) {
       gpsArrFired.add(a.id);
       gpsPreFired.add(a.id);
       fireClientEvent(
@@ -320,7 +471,7 @@ function checkGpsAlightProximity() {
         },
         a.id
       );
-    } else if (d <= 750 && !gpsPreFired.has(a.id)) {
+    } else if (d <= 900 && !gpsPreFired.has(a.id)) {
       gpsPreFired.add(a.id);
       fireClientEvent(
         {
@@ -362,6 +513,7 @@ function renderAlertBar() {
           <div class="alert-bar-text">
             <strong>${icon} ${label}</strong>
             <span>${escapeHtml(a.status_text)}</span>
+            ${deliveryStatusHtml(a)}
           </div>
           <div class="alert-bar-actions">
             ${
@@ -376,12 +528,17 @@ function renderAlertBar() {
     })
     .join("");
 
+  bar.querySelectorAll(".js-start-bg-sound").forEach((btn) => {
+    btn.addEventListener("click", unlockAlertAudio);
+  });
+
   bar.querySelectorAll(".js-cancel-alert").forEach((btn) => {
     btn.addEventListener("click", () => cancelAlert(btn.dataset.aid));
   });
 
   bar.querySelectorAll(".js-board-to-alight").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      unlockAlertAudio();
       const boardAlert = currentAlerts.find((x) => x.id === btn.dataset.aid);
       const cand = boardAlert?.candidates?.[0];
       if (!cand) return;
@@ -395,7 +552,7 @@ function renderAlertBar() {
         destPos: cand.dest_pos,
         destLat: cand.dest_lat,
         destLon: cand.dest_lon,
-        leadStops: 2,
+        leadStops: 3,
       });
     });
   });
@@ -405,7 +562,11 @@ export async function refreshAlerts(isInitial = false) {
   try {
     const res = await apiFetch(`/api/alerts?client_id=${encodeURIComponent(getClientId())}`);
     const list = res.alerts || [];
+    currentAlerts = list; // before firing events, which look up the alert's ack token
     for (const a of list) {
+      if (!a.completed && a.push_state !== "none" && !isInitial && !pushWaiting.has(a.id)) {
+        pushWaiting.set(a.id, Date.now());
+      }
       for (const evt of a.events || []) {
         if (!seenEventIds.has(evt.id)) {
           seenEventIds.add(evt.id);
@@ -415,15 +576,14 @@ export async function refreshAlerts(isInitial = false) {
         }
       }
     }
-    currentAlerts = list;
     renderAlertBar();
     checkGpsAlightProximity();
     const hasRunning = list.some((a) => !a.completed);
     syncWakeLock(hasRunning);
+    if (!hasRunning && !alarmLoopTimer) stopBackgroundSound();
     if (hasRunning && !pollTimer) {
-      pollTimer = setInterval(() => {
-        if (!document.hidden) refreshAlerts(false);
-      }, 6000);
+      // Also while hidden: the alarm has to ring when the app is minimised
+      pollTimer = setInterval(() => refreshAlerts(false), 6000);
     } else if (!hasRunning && pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
@@ -448,6 +608,7 @@ export async function cancelAlert(alertId, silent = false) {
     clearInterval(pollTimer);
     pollTimer = null;
     syncWakeLock(false);
+    stopBackgroundSound();
   }
 }
 
@@ -460,7 +621,7 @@ async function createAlightAlertDirect({
   destPos,
   destLat,
   destLon,
-  leadStops = 2,
+  leadStops = 3,
 }) {
   const subscription = await ensurePushSubscription();
   const res = await apiFetch("/api/alerts/alight", {
@@ -482,7 +643,7 @@ async function createAlightAlertDirect({
   for (const evt of res.alert?.events || []) {
     seenEventIds.add(evt.id);
   }
-  showToast(`🎯 已鎖定 ${routeName} 車號 ${busId}！將於「${destStopName}」前 ${leadStops} 站提醒下車`);
+  showToast(`🎯 已鎖定 ${routeName} 車號 ${busId}！將於「${destStopName}」前 ${leadStops} 站提醒下車${pushOffNote(subscription)}`, subscription ? 2600 : 6000);
   await refreshAlerts(false);
 }
 
@@ -517,7 +678,7 @@ export async function openAlightModal({
   // Put same-direction vehicles first
   vehicles.sort((a, b) => (a.go_back === String(destGoBack) ? -1 : 1) - (b.go_back === String(destGoBack) ? -1 : 1));
   const chosenPlate = prefillBusId || vehicles[0]?.bus_id || "";
-  let leadStops = 2;
+  let leadStops = 3;
 
   const chipsHtml = vehicles.length
     ? vehicles
@@ -544,16 +705,17 @@ export async function openAlightModal({
     <div>
       <div style="font-weight:700;margin-bottom:6px;">2. 提前幾站通知準備下車？</div>
       <div id="alight-lead-chips" class="chips-row">
-        <button class="chip" data-lead="1" type="button">提前 1 站</button>
-        <button class="chip active" data-lead="2" type="button">提前 2 站（推薦）</button>
-        <button class="chip" data-lead="3" type="button">提前 3 站</button>
+        <button class="chip" data-lead="2" type="button">提前 2 站</button>
+        <button class="chip active" data-lead="3" type="button">提前 3 站（推薦）</button>
+        <button class="chip" data-lead="4" type="button">提前 4 站</button>
       </div>
     </div>
 
-    ${iosSafariNonPwaHintHtml()}
+    ${deliveryHintHtml()}
+    ${backgroundSoundOptionHtml()}
 
     <div class="meta-line" style="margin:0;font-size:12px;">
-      💡 允許通知權限後，即使關螢幕或切去其他 App，後端也會主動推播提醒下車。
+      💡 快到、剩 1 站、即將進站各提醒一次；沒按「我知道了」會再通知 2 次。公車定位會慢幾十秒，仍請留意站名。
     </div>
 
     <div style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -562,6 +724,7 @@ export async function openAlightModal({
     </div>
   `;
 
+  bindBackgroundSoundOption(bodyEl);
   bodyEl.querySelector(".js-test-alarm")?.addEventListener("click", () => {
     playAlertChimeAndSpeak("測試提醒", "這是公車提醒的鈴聲、震動與語音播報測試，確認音量足夠大聲！");
     showToast("🔊 已播放測試警報音、震動與語音");
@@ -577,7 +740,7 @@ export async function openAlightModal({
 
   bodyEl.querySelectorAll("#alight-lead-chips .chip").forEach((btn) => {
     btn.addEventListener("click", () => {
-      leadStops = Number(btn.dataset.lead) || 2;
+      leadStops = Number(btn.dataset.lead) || 3;
       bodyEl.querySelectorAll("#alight-lead-chips .chip").forEach((b) => b.classList.toggle("active", b === btn));
     });
   });
@@ -590,7 +753,8 @@ export async function openAlightModal({
       plateInput.focus();
       return;
     }
-    ev.currentTarget.disabled = true;
+    const confirmBtn = ev.currentTarget; // currentTarget is gone after an await
+    confirmBtn.disabled = true;
     try {
       await createAlightAlertDirect({
         routeKey,
@@ -606,7 +770,7 @@ export async function openAlightModal({
       modal.classList.remove("open");
     } catch (err) {
       showToast(err.message);
-      ev.currentTarget.disabled = false;
+      confirmBtn.disabled = false;
     }
   });
 }
@@ -619,6 +783,7 @@ export function openBoardingModal({
   toLon,
   toName = "目的地",
   poleId = null,
+  finalName = "",
 }) {
   const modal = document.getElementById("alert-modal");
   const titleEl = document.getElementById("alert-modal-title");
@@ -626,18 +791,21 @@ export function openBoardingModal({
   const bodyEl = document.getElementById("alert-modal-body");
 
   titleEl.textContent = `🏠 上車到站提醒：往「${toName}」`;
-  subEl.textContent = `自動監控「${fromName}」周邊所有能直達「${toName}」的公車，每班車進站前都會主動通知您！`;
+  // A leg of a trip with transfers: say so, or the target looks like the wrong destination
+  subEl.textContent = finalName
+    ? `前往「${finalName}」要轉乘，這裡只提醒其中一段：在「${fromName}」搭往「${toName}」的公車。`
+    : `自動監控「${fromName}」周邊所有能直達「${toName}」的公車，每班車進站前都會主動通知您！`;
 
-  let leadMin = 6;
+  let leadMin = 8;
   let durMin = 45;
 
   bodyEl.innerHTML = `
     <div>
       <div style="font-weight:700;margin-bottom:6px;">1. 公車進站前幾分鐘提醒您出發去站牌？</div>
       <div id="board-lead-chips" class="chips-row">
-        <button class="chip" data-min="4" type="button">進站前 4 分鐘</button>
-        <button class="chip active" data-min="6" type="button">進站前 6 分鐘（推薦）</button>
-        <button class="chip" data-min="9" type="button">進站前 9 分鐘</button>
+        <button class="chip" data-min="5" type="button">進站前 5 分鐘</button>
+        <button class="chip active" data-min="8" type="button">進站前 8 分鐘（推薦）</button>
+        <button class="chip" data-min="12" type="button">進站前 12 分鐘</button>
       </div>
     </div>
 
@@ -650,7 +818,8 @@ export function openBoardingModal({
       </div>
     </div>
 
-    ${iosSafariNonPwaHintHtml()}
+    ${deliveryHintHtml()}
+    ${backgroundSoundOptionHtml()}
 
     <div class="meta-line" style="margin:0;font-size:12px;">
       💡 上車後可按底部監控列的「🎯 已上車 ➔ 下車提醒」一鍵切換追蹤下車。
@@ -664,6 +833,7 @@ export function openBoardingModal({
 
   modal.classList.add("open");
 
+  bindBackgroundSoundOption(bodyEl);
   bodyEl.querySelector(".js-test-alarm")?.addEventListener("click", () => {
     playAlertChimeAndSpeak("測試提醒", "這是公車上車提醒的鈴聲、震動與語音播報測試！");
     showToast("🔊 已播放測試警報音、震動與語音");
@@ -671,7 +841,7 @@ export function openBoardingModal({
 
   bodyEl.querySelectorAll("#board-lead-chips .chip").forEach((btn) => {
     btn.addEventListener("click", () => {
-      leadMin = Number(btn.dataset.min) || 6;
+      leadMin = Number(btn.dataset.min) || 8;
       bodyEl.querySelectorAll("#board-lead-chips .chip").forEach((b) => b.classList.toggle("active", b === btn));
     });
   });
@@ -685,7 +855,8 @@ export function openBoardingModal({
 
   bodyEl.querySelector("#btn-confirm-board").addEventListener("click", async (ev) => {
     unlockAlertAudio();
-    ev.currentTarget.disabled = true;
+    const confirmBtn = ev.currentTarget; // currentTarget is gone after an await
+    confirmBtn.disabled = true;
     try {
       const subscription = await ensurePushSubscription();
       const res = await apiFetch("/api/alerts/board", {
@@ -708,11 +879,11 @@ export function openBoardingModal({
         seenEventIds.add(evt.id);
       }
       modal.classList.remove("open");
-      showToast(`🏠 已開啟往「${toName}」上車提醒！有車進站前 ${leadMin} 分鐘內會通知您`);
+      showToast(`🏠 已開啟往「${toName}」上車提醒！有車進站前 ${leadMin} 分鐘內會通知您${pushOffNote(subscription)}`, subscription ? 2600 : 6000);
       await refreshAlerts(false);
     } catch (err) {
       showToast(err.message);
-      ev.currentTarget.disabled = false;
+      confirmBtn.disabled = false;
     }
   });
 }
@@ -724,19 +895,19 @@ export function openStopBoardingModal({ routeKey, routeName, goBack = "0", stopK
   const bodyEl = document.getElementById("alert-modal-body");
 
   titleEl.textContent = `🔔 上車提醒：${routeName} ➔「${stopName}」`;
-  subEl.textContent = `鎖定 ${routeName} 進站「${stopName}」，提前提醒出發＋剩 2 分鐘再次催促上車！`;
+  subEl.textContent = `鎖定 ${routeName} 進站「${stopName}」，提前提醒出發＋剩 3 分鐘再次催促上車！`;
 
-  let leadMin = 5;
+  let leadMin = 8;
   let durMin = 45;
 
   bodyEl.innerHTML = `
     <div>
       <div style="font-weight:700;margin-bottom:6px;">1. 公車進站前幾分鐘提醒您？</div>
       <div id="bstop-lead-chips" class="chips-row">
-        <button class="chip" data-min="3" type="button">前 3 分鐘</button>
-        <button class="chip active" data-min="5" type="button">前 5 分鐘（推薦）</button>
-        <button class="chip" data-min="8" type="button">前 8 分鐘</button>
+        <button class="chip" data-min="5" type="button">前 5 分鐘</button>
+        <button class="chip active" data-min="8" type="button">前 8 分鐘（推薦）</button>
         <button class="chip" data-min="10" type="button">前 10 分鐘</button>
+        <button class="chip" data-min="12" type="button">前 12 分鐘</button>
       </div>
     </div>
 
@@ -749,10 +920,11 @@ export function openStopBoardingModal({ routeKey, routeName, goBack = "0", stopK
       </div>
     </div>
 
-    ${iosSafariNonPwaHintHtml()}
+    ${deliveryHintHtml()}
+    ${backgroundSoundOptionHtml()}
 
     <div class="meta-line" style="margin:0;font-size:12px;">
-      💡 到點會連續震動＋高音量警報＋語音播報；剩 2 分鐘即將進站時會再補發一次提醒。
+      💡 到點會連續震動＋高音量警報＋語音播報；剩 3 分鐘時會再提醒一次；沒按「我知道了」會再通知 2 次。
     </div>
 
     <div style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -763,6 +935,7 @@ export function openStopBoardingModal({ routeKey, routeName, goBack = "0", stopK
 
   modal.classList.add("open");
 
+  bindBackgroundSoundOption(bodyEl);
   bodyEl.querySelector(".js-test-alarm")?.addEventListener("click", () => {
     playAlertChimeAndSpeak("測試提醒", `${routeName} 即將進站 ${stopName}，這是鈴聲與震動測試！`);
     showToast("🔊 已播放測試警報音、震動與語音");
@@ -770,7 +943,7 @@ export function openStopBoardingModal({ routeKey, routeName, goBack = "0", stopK
 
   bodyEl.querySelectorAll("#bstop-lead-chips .chip").forEach((btn) => {
     btn.addEventListener("click", () => {
-      leadMin = Number(btn.dataset.min) || 5;
+      leadMin = Number(btn.dataset.min) || 8;
       bodyEl.querySelectorAll("#bstop-lead-chips .chip").forEach((b) => b.classList.toggle("active", b === btn));
     });
   });
@@ -784,7 +957,8 @@ export function openStopBoardingModal({ routeKey, routeName, goBack = "0", stopK
 
   bodyEl.querySelector("#btn-confirm-bstop").addEventListener("click", async (ev) => {
     unlockAlertAudio();
-    ev.currentTarget.disabled = true;
+    const confirmBtn = ev.currentTarget; // currentTarget is gone after an await
+    confirmBtn.disabled = true;
     try {
       const subscription = await ensurePushSubscription();
       const res = await apiFetch("/api/alerts/board-stop", {
@@ -805,11 +979,11 @@ export function openStopBoardingModal({ routeKey, routeName, goBack = "0", stopK
         seenEventIds.add(evt.id);
       }
       modal.classList.remove("open");
-      showToast(`🚌 已開啟 ${routeName}「${stopName}」上車提醒（進站前 ${leadMin} 分鐘通知）`);
+      showToast(`🚌 已開啟 ${routeName}「${stopName}」上車提醒（進站前 ${leadMin} 分鐘通知）${pushOffNote(subscription)}`, subscription ? 2600 : 6000);
       await refreshAlerts(false);
     } catch (err) {
       showToast(err.message);
-      ev.currentTarget.disabled = false;
+      confirmBtn.disabled = false;
     }
   });
 }
@@ -824,6 +998,18 @@ export function initAlertsModule({ skipInitialFetch = false } = {}) {
   });
 
   window.addEventListener("twtf:location", () => checkGpsAlightProximity());
+
+  navigator.serviceWorker?.addEventListener("message", (e) => {
+    const { type, alertId } = e.data || {};
+    if (!alertId) return;
+    if (type === "twtf-push-received") {
+      pushConfirmed.add(alertId);
+      renderAlertBar();
+    } else if (type === "twtf-alert-ack") {
+      ackedAlertUntil.set(alertId, Date.now() + 30000);
+      endAlarm();
+    }
+  });
 
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && currentAlerts.length) {

@@ -11,13 +11,14 @@
 2. Gemini 金鑰應來自「沒綁帳單」的 AI Studio 專案；不要建議使用 AI Pro 的 Cloud 抵免額（需綁帳單、預付）。
 3. 用模擬資料在瀏覽器測試時，店名標「【測試資料】」、地址用「測試路 N 號」，測完清掉 localStorage。
 4. 不要叫使用者在 GCP / Firebase 按「升級」。不要在回覆中重複 `.env` 或部署指令檔裡的金鑰。
-5. 修改前端檔案後，要提高 `frontend/sw.js` 的 `CACHE_NAME` 版本（目前 v58；`styles.css?v=58` 也要一起改）。
+5. 修改前端檔案後，要提高 `frontend/sw.js` 的 `CACHE_NAME` 版本（目前 v68；`styles.css?v=68` 也要一起改）。
 6. 後端要能在 Python 3.12 執行（Docker 用 3.12，本機是 3.14）。
 
 ## 架構
 
 - 後端 Flask：`backend/app.py`（API ＋ 前端靜態檔）。`backend/config.py`：設定、快取 `CacheStore`
   （雲端 Firestore；本機 JSON，位置 `%LOCALAPPDATA%\tw-transit-food\cache`）、`HOST_ROLE`（home / cloud）。
+  Firestore 文件的值（2026/12/21 起）存成 `value_json`（JSON 字串）或 >2KB 時 `value_gz`（gzip bytes，台鐵全日表 616KB→約 5KB），讀取也相容舊的 `value` 欄位；壓縮後仍 >1MB 只留記憶體。
 - `backend/services/`
   - `bus_service.py`：雙北公車開放資料（免費）、站牌分群、直達與公車轉乘、`reachable_pole_rides()`、
     即時 ETA 站間行車時間動態校正（`_update_live_segment_times` / `get_cum_min`）、班距說明與時刻表解析、
@@ -26,6 +27,8 @@
     回程第一站的來車還在去程上，由 `_bus_before_terminal()` 補上。
   - `planner_service.py`：多元轉乘規劃（直達、捷運、公車↔捷運、公車↔公車），
     採用官方捷運站間時間與轉乘步行時間（`backend/data/mrt_travel_times.json`），
+    服務時間（v65）：`plan_trip` 用 contextvar `_plan_clock`（出發時刻、是否指定時間）；`_usable_routes(routes, 到站分鐘)` 以 `bus_service.runs_at()`（首末班＋到該站車程，假日另計）濾掉收班路線，
+    指定時間時把即時到站換成「約每 N 分」、不帶車號；捷運段超出約 06:00–24:00 的方案由 `_plan_runs` 剔除並回 `service_notice`。每段 `reach_min`＝出發後幾分鐘到站，前端 `legEta()` 用它把轉乘站倒數改成「到站後 N 分」。
     `_bus_reachable_hubs()` 依公車路線自動找轉乘站，`_select_diverse_plans()` 控制顯示多樣性。
     起站即時倒數：班距長的路線（如 660）信任到 min(60, 班距×1.5) 分，超過才視為異常改用班距估；前端在建議路線列顯示「即時 X 分（疑似異常，依班距估約 Y 分）」。
   - `city_transit_service.py`（v58）：雙北以外的市內完整規劃（桃園、台中、台南、高雄；`CITY_CONFIGS` 加縣市框線＋捷運系統即可擴充）。 另有 16 個只有公車的縣市（基隆、新竹市／縣、苗栗、彰化、南投、雲林、嘉義市／縣、屏東、宜蘭、花蓮、台東、澎湖、金門、馬祖，`secondary`）：框線可與四都重疊，`city_candidates` 先列四都、其餘依框面積由小到大，`detect_city` 一找到兩端附近有站牌的城市就不再下載重疊縣市；TDX 限流失敗 60 秒後重試（其他錯誤 15 分）。
@@ -49,8 +52,15 @@
     取出餐飲 POI → `backend/data/osm_food_tw.json.gz`（不進 git、部署時會上傳；ODbL，前端標「© OpenStreetMap 貢獻者」）。
     `osm_local.py` 的 `osm_local_index.nearby()` 以約 1km 格子查詢、回 Overpass 格式；`_search_osm_preview` 與 enrich `osm_area` 先用它（不寫快取），沒檔才走 Overpass。
     家裡主機裝了 osmium 時每 7 天背景重建（`start_auto_rebuild`，`OSM_LOCAL_REBUILD=0` 關閉）；雲端要部署才會更新資料。測試（`TESTING=1`）預設不讀真實檔。
+    含評分的額度（Enterprise／Atmosphere）用完時（v65），`_search_google_basic` 先改用 Pro 欄位再查一次 Google（`basic_fallback`，沒有評分但會排除歇業），Pro 也用完才用 OSM；「免費補齊巷弄」不補入 `maybe_closed` 的店。
     OSM 備援：Overpass 用 GET，依序 overpass-api.de → private.coffee → maps.mail.ru（慢約 13 秒但最穩，逾時給 18 秒）→ kumi；
-    回 `remark: runtime error` 也算失敗。每個區域（約 200m 格）最後一次成功結果留 7 天，全部伺服器掛掉時顯示並標「較舊資料」（`osm_stale`）。
+    回 `remark: runtime error` 也算失敗。
+    Overture 歇業比對（v61）：OSM 在台灣留著很多已收的店。`tools/build_overture_food.py`（`overturemaps` 套件，只給工具用）直接讀 Overture Maps 雲端 Parquet 的台灣範圍
+    （本島、澎湖；金門馬祖只收地址國別 TW），取餐飲類＋無分類店家的座標、正規化店名（`overture_local.norm_name`：NFKC、異體字 亀→龜 麺→麵、去標點與「分店／門市」）與非 open 的 `operating_status`
+    → `backend/data/overture_food_tw.json.gz`（約 31 萬家、5.8MB，不進 git、部署時上傳；CDLA-Permissive-2.0）。Overture 每月發布，每月手動重建。
+    `overture_local_index.check()` 在 120m 內找同名店（相同、包含且至少 3 字、或相似度 ≥0.75；v65 收緊）：`open`／`closed`／`missing`，沒檔回 None。`_osm_preview_items` 把 `missing`／`closed` 記成 `maybe_closed`，
+    前端 `closureReason()` 給「其他免費地圖找不到，可能已歇業」→ 排進「其他」（摺疊說明「含 N 家可能已歇業」）、「幫我抽一家」不抽，來源行加 Overture 標註。
+    實測西門、市府一帶各約 40% 的 OSM 店被標（含中英文店名對不上的誤判，只標示不刪）。資料檔是逐行格式（第一行 metadata JSON，之後每家一行 `lat\tlon\tstatus\t店名\x1f店名`），約 550m 一格、每格存成一個字串，查詢時才拆開（最近 256 格留解析結果）：常駐約 29MB、載入峰值約 67MB、3 秒（雲端 512MB 平時已用約 70%）。每個區域（約 200m 格）最後一次成功結果留 7 天，全部伺服器掛掉時顯示並標「較舊資料」（`osm_stale`）。
   - `search_service.py`：免費網路食記搜尋（Exa → Tavily，各有 `exa_budget` / `tavily_budget`，快取 7 天），摘要交給 Gemini 整理；Apify 太慢（>60 秒）未使用。
     先只搜台灣平台（`TW_FOOD_SITES`：愛食記、痞客邦、PTT、Dcard、窩客島、PopDaily），少於 2 篇才再花 1 次額度不限網站搜；每篇帶 `site` 平台名。
   - `enrich_service.py`（2026/12/05，v30）：店家卡片的免費補充資料，`POST /api/food/enrich`（最多 80 家）。
@@ -64,7 +74,7 @@
     AI 分析帶 `defer_if_quota`，這台 Gemini 份額用完時不查店家詳細資料、直接讓另一台做（`deferred`），另一台也不行才回頭只查 Google 部分；
     新店偵測改每 3 天（`SCAN_MIN_INTERVAL_SECONDS`），暫停營業的店記為已看過；OSM 備援 `out center 400` 再取最近 20 家。
   - 前端：`food-rank.js` `chainedEnd()` 串接相鄰營業時段（跨午夜、24 小時）；「不再回訪」排進「其他」；`daysSince` 用台灣日曆日；
-    分析視窗 `analysisSeq` 防舊回應覆蓋；新搜尋開始清 `lastListData`；`twtf:synced` 時美食頁重讀隱藏店名並重繪。
+    分析視窗 `analysisSeq` 防舊回應覆蓋；新搜尋開始清 `lastListData`；路線規劃「現在出發」每 30 秒自動重查（v67 起 `keepPlanOrder` 保持畫面上方案的順序；每次算進每 10 分 40 次的規劃限流），最後一次手動查詢 15 分鐘後停止；`twtf:synced` 時美食頁重讀隱藏店名並重繪。
   - 格子快取（v32）：Google 附近／關鍵字搜尋改從約 200m 格子中心查（`_grid`，1/500 度），半徑加 `GRID_SLACK_M`=150m，
     快取鍵 `places_nearby:v6:{tier}:{格}:{分類}:{關鍵字}:{半徑}`，讀取時 `_localize()` 依使用者真實位置重算距離並濾掉半徑外；
     同格有較大半徑的快取且過濾後仍 ≥ 20 家就直接用（`:radii` 記錄已查過的半徑）。掃描更多（tiles）也用同一格子。
@@ -78,11 +88,18 @@
     `dish_note.complaint`：AI 分析裡仍近期被提的差評原因，卡片「👎 近期常被提」。
     沒有 Google 營業時間時用 enrich 的 OSM `opening_hours`（`parseOsmHours`，只支援簡單格式），徽章標「・OSM」。
     收藏快照存每週營業時間，面板顯示營業狀態；沒有 GPS 時距離標「距預設位置」。美食視窗 role=dialog、Esc 關閉、焦點移入／移回，圖示按鈕 40px。
+    美食改版（v66）：AI 讀每則評論最多 1500 字（`REVIEW_PROMPT_CHARS`），評論／食記編號 R1／A1，每道菜回 `evidence`，`_clean_dishes` 核對出處（編號存在、中文資料要含菜名字詞）後記 `review_mentions`／`article_mentions` 並依此排序；
+    ≥2 處才標「必點」、1 處「有人推薦」、0 處不上卡片；舊快取沒有這些欄位就只寫「推薦」。`source_type` 已移除。卡片預設只留重點，地址／標籤／差評／吃過／「已倒閉」收在「更多」。
+    「已倒閉，別再顯示」存在 `twtf_food_notes` 的 `closed`（含店名座標，會同步），`isMarkedClosed()` 同 key 或 80m 內同名都算，從清單整個拿掉；可在「★ 收藏」面板復原。
+    評估後不做：累積 Google 評論（Places 政策不允許儲存評論等內容，只有 place_id 可長期保存）。
     評估後不做：用美食搜尋結果餵新店偵測（不省額度，還會誤報或漏報新店）；本機快取檔延後寫入（store.json 只有約 117KB，改步行快取後已足夠）。
   - `walking_service.py`：真實步行距離（免費 FOSSGIS OSRM），失敗退回直線估算。
-  - `new_shop_service.py`：關注區域新店偵測（最多 4 區，首次門檻 <30 則評論，支援手動立即掃描）。
+  - `new_shop_service.py`：關注區域新店偵測（最多 4 區，支援手動立即掃描）。第一次掃描只當基準，「評論少」不算新店（實測 73 家有 69 家是這樣誤報），只報搜尋「新開幕」找到的；之後新出現且 <60 則評論才報。評論 <3 則或地址沒有門牌（惡作劇標記）先不報、也不記入 seen，之後夠了再報；舊規則留下的在 `_load()` 時由 `_drop_unreliable_shops` 清掉。
+    前端（v62）依關注區域分組：`new-shops-group.js` 的 `groupShopsByArea()`（純函式）分段＋上方區域篩選按鈕（記在 `twtf_new_shops_area`，不同步），每區顯示家數與未看數；區域列表點區名也能切換。
   - `geocode_service.py`：地點搜尋（打字預覽只用 Photon，明確搜尋才用 Google）。快取鍵 `geocode:v4` 用 `_query_key` 正規化（臺/台、空白、結尾標點）；Google 結果另存不分區域的 `geocode:v4:any:`（7 天），別區搜同一詞且結果有 60km 內的就直接用、不再扣額度。
   - `alert_service.py`：上車／下車提醒與 Web Push（有效提醒會持久化至 `cache_store`，重啟自動恢復）。
+    v68：下車分三段（預設前 3 站／剩 1 站或 600m／進站 360m），距離先扣掉公車定位資料的延遲（`data_age_s`）；緊急通知沒確認會再推 2 次（`REPEAT_*`，`POST /api/alerts/ack` 用提醒自己的隨機 token、免 PIN，給 sw.js 用）；
+    公車或即時資料消失 90 秒會通知；開啟時送測試通知，前端收到才顯示已確認。`alerts.js` 提醒期間循環播放 `/audio/keepalive.wav`，縮小後頁面才能繼續查詢並播 `/audio/alarm.wav`（可在提醒視窗關閉，`twtf_alert_bg_sound`）。
 - `backend/places_budget.py`：每日／每月上限；`backend/google_usage.py`：每 30 分鐘同步 Google 官方用量；
   `backend/shared_budget.py`：兩台共用的 Firestore 計數器；`backend/billing_export.py`：BigQuery 帳單匯出對帳。
 - 前端 `frontend/js/`：`app.js`（入口、設定頁）、`bus.js`（規劃與路線）、`map.js`、`mrt.js`、
@@ -128,13 +145,15 @@
   並自動校正 Firestore 共用計數器（`calibrate_shared_counters`：往上一律自動，取 max(計數, 帳單總數, 帳單前幾天＋今天即時)；往下要 `down_guards` 全過——帳單 36 小時內、帳單用量已涵蓋今天 03:00（昨天結清）、不在每月 1–2 號、無不明 SKU、無扣款，且各方法調降後不低於 Cloud Monitoring 官方數；`calibrate_counter` 再要求差距 >max(5, 5%)、每天最多一次（`calibrated_down_day`）、留 max(3, 2%) 餘裕）；
   家裡從雲端 `/api/health` 取得；`reconcile()` 比對共用計數，帳單明顯比計數多就標 ⚠️。帳單出現 Places 費用（`charge`＝費用＋非試用抵免，試用抵免額吸收的也算）時 `places_billing_stop()` 讓所有 Places 呼叫當月停用、改免費來源，並警告。
   （`BILLING_EXPORT=0` 可關閉；設定步驟見 README「帳單對帳」。）
+  同一次也查「所有服務」本月費用（`build_services_query`／`summarize_services`：免費額度抵掉、超出免費額度（`beyond_free`，試用期由試用金付）、實際應付 `owed`），設定頁 `frontend/js/cost-watch.js` 顯示並提醒；`.env` 的 `FREE_TRIAL_ENDS`（YYYY-MM-DD，擁有者自己從 Console 帳單總覽抄）顯示試用倒數，14 天內警告。
 - Gemini 家裡 30/300、雲端 15/100。
 - **外部程式共用 Gemini 金鑰（例如自己的 Apps Script）**：
   每次叫 Gemini 前 POST `/api/usage/gemini-external`（標頭 `X-Usage-Token` ＝ `.env` 的 `EXTERNAL_USAGE_TOKEN`，不經 PIN 閘門），
   記在 `gemini_mail_budget`（`SharedApiBudget`，Firestore 文件 `gemini_mail`）：自己的份額兩台合計 15/天、450/月
   （`GEMINI_MAIL_*`；共用計數連不上時家裡 10/300、雲端 5/150），不吃美食 AI 分析的份額。設定頁顯示「外部程式」與當天合計；沒設 `EXTERNAL_USAGE_TOKEN` 時 `/api/health` 的 `gemini_mail` 為 null、設定頁不顯示。
   台灣通都連不上時外部程式照樣呼叫（金鑰沒綁帳單）。
-- 額度用完自動改用另一台：某台自己的份額用完（但兩台合計還有剩）時，`/api/food/nearby`、`/api/food/analyze` 回傳 `quota_exhausted_here: true`，前端 `api.js` 只把這次請求改送另一台（家裡的另一台是 `PEER_API_URL`，預設 Cloud Run）。
+- 額度用完自動改用另一台：某台自己的份額用完（但兩台合計還有剩）時，`/api/food/nearby`、`/api/food/analyze` 回傳 `quota_exhausted_here: true`，前端 `api.js` 只把這次請求改送另一台（家裡的另一台是 `PEER_API_URL`，預設 Cloud Run；雲端的另一台預設是 `.env` 的 `HOME_PUBLIC_URL`，由 `deploy_cloud.ps1` 同步上去，雲端也因此接受家裡網址的 CORS）。
+- 網站後端失聯自動改用另一台：沒手動填主機網址時，前端記住這個網站自己後端在 `/api/health` 給的 `peer_url`（`twtf_peer_api`，只記同源回應給的），之後這個網站後端連不上、回 502/503/504 或非 JSON 錯誤頁就改送另一台，失聯的那台 3 分鐘內略過（`originDownUntil`）。演練過：關掉網站後端後公車查詢與設定頁由另一台接手。
 - 環境變數可調低：`PLACES_DAILY_LIMIT`、`PLACES_MONTHLY_LIMIT`（套用到每個 Places 項目的額外上限，留白＝不另設）、`GEMINI_*`。`PLACES_TOTAL_*` 已移除。
 - 其他開關：`WALKING_ROUTES=0`、`GOOGLE_USAGE_SYNC=0`、`TWTF_DATA_DIR`、`TRUSTED_PROXY_HOPS`。
 
@@ -151,7 +170,7 @@
   .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"
   node --test tests\frontend_unit.test.mjs
   ```
-  目前後端 325 項、前端 15 項全過（3.14 與 3.12 都過）（另有語法檢查 `node --check frontend\js\*.js` 與 `frontend\sw.js`）。
+  目前後端 358 項、前端 21 項全過（3.14 與 3.12 都過）（另有語法檢查 `node --check frontend\js\*.js` 與 `frontend\sw.js`）。
 - 改版本號：`.venv\Scripts\python.exe tools\bump_version.py`（sw.js、index.html、CLAUDE.md 一次改齊）；`tests/test_release_consistency.py` 檢查版本號、sw.js 預快取清單、`firebase.json` 與 `backend/app.py` 的 CSP 是否一致。
 - 工具：`tools/plan_probe.py [網址] [名稱篩選…]`（實測路線規劃，含高雄／台中／台南／桃園四條市內路線）。
 - 金鑰只放 `.env`（不進版本控制）。不要在回覆中重複其中的值。

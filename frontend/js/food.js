@@ -23,6 +23,9 @@ import {
   personalContext,
   placeKey,
   setPlaceNote,
+  setMarkedClosed,
+  getMarkedClosed,
+  unmarkClosed,
   toggleFavorite,
   unmarkEaten,
 } from "./food-personal.js";
@@ -92,6 +95,16 @@ function destroyFoodMap() {
   foodMapInstance = null;
 }
 let luckyPickKey = null;
+
+/** Shop came only from OpenStreetMap (no Google listing to confirm it is still open). */
+export function isFreeMapOnly(p) {
+  return Boolean(p?.osm_supplement || p?.source === "osm_preview");
+}
+
+/** Never draw a shop someone flagged as closed or moved. */
+export function luckyUnsafe(p) {
+  return ["closed", "moved"].includes(p?.closure_flag?.level) || Boolean(p?.maybe_closed);
+}
 const HIDE_EXTRA_KEY = "twtf_food_hide_extra";
 const parseKeywords = (text) =>
   String(text || "")
@@ -148,11 +161,8 @@ function toolbarHtml(matchedCount, othersCount) {
   const count = othersCount
     ? `<strong>${matchedCount}</strong> 家符合<span class="food-toolbar-sub">・另 ${othersCount} 家</span>`
     : `共 <strong>${matchedCount}</strong> 家`;
-  const chips = SORTS.map(
-    (s) =>
-      `<button class="food-sort-chip js-food-sort ${s.id === currentSort ? "active" : ""}" data-sort="${s.id}" type="button" aria-pressed="${s.id === currentSort}">${s.label}</button>`
-  ).join("");
-  return `<div class="food-toolbar"><div class="food-toolbar-count">${count}</div><div class="food-sort" role="group" aria-label="排序">${chips}</div></div>`;
+  const options = SORTS.map((s) => `<option value="${s.id}" ${s.id === currentSort ? "selected" : ""}>${s.label}</option>`).join("");
+  return `<div class="food-toolbar"><div class="food-toolbar-count">${count}</div><label class="food-sort">排序 <select class="js-food-sort">${options}</select></label></div>`;
 }
 let searchSeq = 0; // ignore responses from searches the user has already replaced
 
@@ -190,16 +200,24 @@ function bindFoodActions(container) {
 
 /** Source line shown above results: short and user-facing (no env var names). */
 function sourceNoteHtml(data) {
+  if (data.basic_fallback) {
+    return `<div class="food-source-note">Google 地圖資料（基本）・已排除 Google 標示歇業的店。評分額度已用完，這次沒有評分與營業時間（不會扣款）。${overtureNote(data)}</div>`;
+  }
   if (data.mode === "google_places") {
     const walk = !(data.places || []).length ? "" : data.walking_routed ? "・步行時間依實際路線" : "・步行時間為直線估算";
-    return `<div class="food-source-note">Google 地圖資料${data.cached ? "（近期快取）" : ""}・已排除歇業${walk}</div>`;
+    return `<div class="food-source-note">Google 地圖資料${data.cached ? "（近期快取）" : ""}・已排除歇業${walk}${overtureNote(data)}</div>`;
   }
   if (data.budget_exhausted) {
-    return `<div class="food-source-note">💰 ${escapeHtml(data.places_error || "Google 免費額度已用完")}（不會扣款）。店家可能不完整，建議點「AI 驗證」確認。</div>`;
+    return `<div class="food-source-note">💰 ${escapeHtml(data.places_error || "Google 免費額度已用完")}（不會扣款）。店家可能不完整，建議點「菜色・現況」確認。</div>`;
   }
   const fallback = data.places_error ? "Google 暫時無法查詢，" : "";
   const stale = data.osm_stale ? `<div class="food-source-note">🕘 ${escapeHtml(data.osm_error || "顯示較舊資料")}</div>` : "";
-  return `${stale}<div class="food-source-note">${fallback}資料來源：© OpenStreetMap 貢獻者（ODbL 授權免費圖資，店家可能不完整或已歇業，建議點「AI 驗證」確認）</div>`;
+  return `${stale}<div class="food-source-note">${fallback}資料來源：© OpenStreetMap 貢獻者（ODbL 授權免費圖資，店家可能不完整或已歇業，建議點「菜色・現況」確認）${overtureNote(data)}</div>`;
+}
+
+/** Attribution when some shops were checked against Overture Maps. */
+function overtureNote(data) {
+  return (data.places || []).some((p) => p.maybe_closed) ? "；歇業比對：© Overture Maps Foundation（CDLA-Permissive-2.0）" : "";
 }
 
 const FILTERS_OPEN_KEY = "twtf_food_filters_open";
@@ -208,7 +226,7 @@ const FILTERS_OPEN_KEY = "twtf_food_filters_open";
 function updateFilterSummary() {
   const el = document.getElementById("food-filters-summary");
   if (!el) return;
-  const parts = [currentAnchor.label, `🚶${currentWalkMin} 分內`];
+  const parts = [`${currentWalkMin} 分內`, currentAnchor.label]; // narrow box: the limit must stay readable
   if (currentCategory !== "all") parts.push(CATEGORIES.find((c) => c.id === currentCategory)?.label || "");
   if (extraHidden.length) parts.push(`另隱藏 ${extraHidden.length} 家`);
   el.textContent = parts.filter(Boolean).join("・");
@@ -269,7 +287,7 @@ export function initFoodModule() {
       }
     });
   }
-  document.getElementById("food-personal-bar")?.addEventListener("click", openPersonalPanel);
+  document.getElementById("food-personal-bar")?.addEventListener("click", () => openPersonalPanel());
   const extraInput = document.getElementById("food-hide-extra");
   if (extraInput) {
     extraInput.value = extraHidden.join(", ");
@@ -564,14 +582,37 @@ function priceText(p) {
   return "";
 }
 
-/** "🍽️ 必點：牛肉麵 NT$180、滷味拼盤" from an earlier AI analysis, if any. */
+/** Sources (reviews + articles) that mention a dish; null when an older analysis did not record them. */
+export function dishMentions(d) {
+  if (d?.mentions != null) return d.mentions;
+  return d?.review_mentions == null ? null : d.review_mentions + (d.article_mentions || 0);
+}
+
+/** "必點" needs two or more sources; one is just someone's tip. */
+export function dishLevel(d) {
+  const n = dishMentions(d);
+  return n == null ? "推薦" : n >= 2 ? "必點" : n === 1 ? "有人推薦" : "依據不明";
+}
+
+/** "2 則評論、1 篇食記提到" */
+export function dishEvidenceText(d) {
+  if (d?.review_mentions == null) return "";
+  const bits = [];
+  if (d.review_mentions) bits.push(`${d.review_mentions} 則評論`);
+  if (d.article_mentions) bits.push(`${d.article_mentions} 篇食記`);
+  return bits.length ? `${bits.join("、")}提到` : "AI 沒有標明出處，僅供參考";
+}
+
+/** "🍽️ 必點：牛肉麵 NT$180・有人推薦：滷味" from an earlier AI analysis, if any (two dishes). */
 function dishLineHtml(note) {
   const dishes = note?.dishes || [];
   if (!dishes.length) return "";
-  const items = dishes
-    .map((d) => `${escapeHtml(d.name)}${d.price_hint ? ` <span class="dish-price">${escapeHtml(d.price_hint)}</span>` : ""}`)
-    .join("、");
-  return `<div class="food-dishes">🍽️ 必點：${items}</div>`;
+  const groups = new Map();
+  for (const d of dishes.slice(0, 2)) {
+    const price = /\d/.test(d.price_hint || "") ? ` <span class="dish-price">${escapeHtml(d.price_hint)}</span>` : "";
+    groups.set(dishLevel(d), [...(groups.get(dishLevel(d)) || []), `${escapeHtml(d.name)}${price}`]);
+  }
+  return `<div class="food-dishes">🍽️ ${[...groups].map(([level, names]) => `<strong>${level}</strong> ${names.join("、")}`).join("・")}</div>`;
 }
 
 /** One-line warning with the evidence behind a closure flag (review quote or AI summary). */
@@ -583,6 +624,11 @@ function closureWarningHtml(flag) {
   const when = flag.days_ago != null ? `${flag.days_ago} 天前評論` : flag.source === "ai" ? "AI 查證" : "近期評論";
   const quote = flag.snippet ? `：「…${escapeHtml(flag.snippet)}…」` : "";
   return `<div class="closure-warning ${flag.level === "closed" ? "is-closed" : ""}">⚠️ ${escapeHtml(CLOSURE_REASON[flag.level])}（${escapeHtml(when)}${quote}）</div>`;
+}
+
+/** Walking time and distance: the same numbers wherever the shop is shown. */
+export function walkText(p) {
+  return p.walk_source === "route" ? { min: `${p.walk_min}`, metres: `${p.walk_m}m` } : { min: `約 ${p.walk_min ?? "?"}`, metres: `${p.distance_m ?? "?"}m` };
 }
 
 function placeCardHtml(row, idx) {
@@ -609,6 +655,8 @@ function placeCardHtml(row, idx) {
   }
   if (p.good_for_groups) tags.push("👥 適合團體");
   if (p.reservable) tags.push("📅 可訂位");
+  const expanded = expandedCards.has(placeKey(p));
+  const note = getPlaceNote(p);
   const growth = p.review_growth;
   if (growth?.per_30d >= TREND_MIN_REVIEWS) tags.push(`🔥 近 30 天約 +${growth.per_30d} 則評論`);
   const ex = p.extra || {};
@@ -618,7 +666,7 @@ function placeCardHtml(row, idx) {
   if (ex.cuisine) tags.push(`🍜 ${ex.cuisine}`);
 
   return `
-    <div class="card food-card ${row.reasons.length ? "is-mismatch" : ""}">
+    <div class="card food-card ${row.reasons.length ? "is-mismatch" : ""} ${expanded ? "is-expanded" : ""}">
       <div class="food-card-head">
         <div class="food-card-title">
           <span class="food-card-name">${escapeHtml(p.name)}</span>
@@ -626,40 +674,38 @@ function placeCardHtml(row, idx) {
         </div>
         <div class="food-card-icons">
           <button class="food-icon-btn js-fav-place ${row.favorite ? "is-on" : ""}" data-idx="${idx}" type="button" aria-pressed="${row.favorite}" aria-label="${row.favorite ? "取消收藏" : "收藏"}" title="${row.favorite ? "取消收藏" : "收藏"}">${row.favorite ? "★" : "☆"}</button>
-          <button class="food-icon-btn js-ate-place ${row.eatenDaysAgo === 0 ? "is-on" : ""}" data-idx="${idx}" type="button" aria-pressed="${row.eatenDaysAgo === 0}" aria-label="${row.eatenDaysAgo === 0 ? "取消今天吃過" : "記錄吃過"}" title="${row.eatenDaysAgo === 0 ? "取消今天吃過" : "記錄吃過"}">${row.eatenDaysAgo === 0 ? "✓" : "🍽️"}</button>
         </div>
       </div>
-      ${p.type_label ? `<div class="food-card-type">${escapeHtml(p.type_label)}${p.address ? ` · ${escapeHtml(shortAddress(p.address))}` : ""}</div>` : p.address ? `<div class="food-card-type">${escapeHtml(shortAddress(p.address))}</div>` : ""}
       <div class="food-facts">${facts.map((f) => `<span class="food-fact">${f}</span>`).join('<span class="food-dot">・</span>')}</div>
+      ${reasons.length ? `<div class="food-tags">${reasons.map((r) => `<span class="food-tag is-reason">${escapeHtml(r)}</span>`).join("")}</div>` : ""}
+      ${dishLineHtml(p.dish_note)}
+      ${closureWarningHtml(p.closure_flag)}
       ${
-        tags.length || reasons.length
-          ? `<div class="food-tags">
-              ${tags.map((t) => `<span class="food-tag">${escapeHtml(t)}</span>`).join("")}
-              ${reasons.map((r) => `<span class="food-tag is-reason">${escapeHtml(r)}</span>`).join("")}
-            </div>`
+        note
+          ? `<div class="food-personal-note ${note.avoid ? "is-avoid" : ""}">${[note.avoid ? "🚫 不再回訪" : "", note.text ? `📝 ${escapeHtml(note.text)}` : ""].filter(Boolean).join("・")}</div>`
           : ""
       }
-      ${dishLineHtml(p.dish_note)}
-      ${p.dish_note?.complaint ? `<div class="food-complaint">👎 近期常被提：${escapeHtml(p.dish_note.complaint)}</div>` : ""}
-      ${closureWarningHtml(p.closure_flag)}
-      ${(() => {
-        const note = getPlaceNote(p);
-        if (!note) return "";
-        const bits = [];
-        if (note.avoid) bits.push("🚫 不再回訪");
-        if (note.text) bits.push(`📝 ${escapeHtml(note.text)}`);
-        return `<div class="food-personal-note ${note.avoid ? "is-avoid" : ""}">${bits.join("・")}</div>`;
-      })()}
       <div class="food-card-actions">
-        <button class="btn ${p.dish_note ? "btn-outline" : "btn-primary"} btn-sm food-act-main js-analyze-place" data-idx="${idx}" type="button">${p.dish_note ? "✨ 完整分析" : "✨ 必點・價格・現況"}</button>
+        <button class="btn ${p.dish_note ? "btn-outline" : "btn-primary"} btn-sm food-act-main js-analyze-place" data-idx="${idx}" type="button">${p.dish_note ? "✨ 完整分析" : "✨ 菜色・現況"}</button>
         <a class="btn btn-dark btn-sm" href="${buildWalkNavUrl(p.lat, p.lon, p.name)}" target="_blank" rel="noopener">🧭 導航</a>
         <a class="btn btn-outline btn-sm" href="${escapeHtml(safeHttpUrl(p.google_maps_url))}" target="_blank" rel="noopener" aria-label="在 Google 地圖查看">🗺️</a>
+        <button class="btn btn-soft btn-sm js-food-expand" data-idx="${idx}" type="button" aria-expanded="${expanded}">${expanded ? "收合" : "更多"}</button>
+      </div>
+      <div class="food-card-more">
+        ${p.type_label || p.address ? `<div class="meta-line">${escapeHtml([p.type_label, shortAddress(p.address)].filter(Boolean).join(" · "))}</div>` : ""}
+        ${tags.length ? `<div class="food-tags">${tags.map((t) => `<span class="food-tag">${escapeHtml(t)}</span>`).join("")}</div>` : ""}
+        ${p.dish_note?.complaint ? `<div class="food-complaint">👎 近期常被提：${escapeHtml(p.dish_note.complaint)}</div>` : ""}
+        <div class="food-card-actions">
+          <button class="btn btn-outline btn-sm js-ate-place" data-idx="${idx}" type="button" aria-pressed="${row.eatenDaysAgo === 0}">${row.eatenDaysAgo === 0 ? "✓ 今天吃過（取消）" : "🍽️ 記錄吃過"}</button>
+          <button class="btn btn-outline btn-sm js-mark-closed" data-idx="${idx}" type="button">🚪 已倒閉，別再顯示</button>
+        </div>
       </div>
     </div>
   `;
 }
 
 let lastListData = null;
+const expandedCards = new Set(); // cards opened with 「更多」, kept across re-draws
 const TREND_MIN_REVIEWS = 15; // "🔥" tag only for clearly busy shops
 // Free extra facts per shop (hygiene grade, OSM cuisine / vegetarian / hours, closure marks),
 // fetched once per shop per visit from /api/food/enrich (no paid API involved).
@@ -779,7 +825,7 @@ function buildingKey(addr) {
 function renderPlaceList(listEl, data) {
   lastListData = data;
   const hasGoogleData = data.mode === "google_places" && (data.places || []).some((p) => p.rating != null);
-  const { matched, others } = rankPlaces(data.places || [], currentMode, taipeiMinuteOfWeek(), {
+  const { matched, others, markedClosed } = rankPlaces(data.places || [], currentMode, taipeiMinuteOfWeek(), {
     hasGoogleData,
     personal: personalContext(),
     keyOf: placeKey,
@@ -829,7 +875,7 @@ function renderPlaceList(listEl, data) {
 
   let html = toolbarHtml(shown.length, combinedRest.length);
   html += `
-    <div class="chips-row" style="margin:6px 0 8px;flex-wrap:wrap;overflow:visible;">
+    <div class="chips-row food-list-tools">
       <button class="chip js-food-open-only ${openOnlyFilter ? "active" : ""}" type="button">🟢 只看營業中</button>
       <button class="chip js-food-map-toggle ${showFoodMap ? "active" : ""}" type="button">🗺️ ${showFoodMap ? "回清單" : "地圖看店"}</button>
       <button class="chip js-food-lucky" type="button">🎲 幫我抽一家</button>
@@ -852,10 +898,11 @@ function renderPlaceList(listEl, data) {
         <div class="card card-guide" style="margin-bottom:10px;">
           <div style="font-size:12px;font-weight:800;color:var(--brand-dark);">🎲 今天就吃這家！</div>
           <div style="font-size:16px;font-weight:800;margin:2px 0;">${escapeHtml(pickPlace.name)}</div>
-          <div class="meta-line">🚶 約 ${pickPlace.walk_min ?? "?"} 分（${pickPlace.distance_m ?? "?"}m）${pickPlace.rating ? `・⭐ ${pickPlace.rating}` : ""}${pickPlace.address ? `・${escapeHtml(shortAddress(pickPlace.address))}` : ""}</div>
+          <div class="meta-line">🚶 ${walkText(pickPlace).min} 分（${walkText(pickPlace).metres}）${pickPlace.rating ? `・⭐ ${pickPlace.rating}` : ""}${pickPlace.address ? `・${escapeHtml(shortAddress(pickPlace.address))}` : ""}</div>
           <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;">
-            <button class="btn btn-primary btn-sm js-analyze-place" data-idx="${pickIdx}" type="button">✨ 看必點與現況</button>
+            <button class="btn btn-primary btn-sm js-analyze-place" data-idx="${pickIdx}" type="button">✨ 菜色・現況</button>
             <a class="btn btn-dark btn-sm" href="${buildWalkNavUrl(pickPlace.lat, pickPlace.lon, pickPlace.name)}" target="_blank" rel="noopener">🧭 導航前往</a>
+            <a class="btn btn-outline btn-sm" href="${escapeHtml(safeHttpUrl(pickPlace.google_maps_url))}" target="_blank" rel="noopener">🗺️ Google 地圖</a>
             <button class="btn btn-soft btn-sm js-food-lucky" type="button">🔄 換抽一家</button>
           </div>
         </div>
@@ -897,6 +944,10 @@ function renderPlaceList(listEl, data) {
     const why = [
       foldedMallRows.length ? `含同棟摺疊 ${foldedMallRows.length} 家` : "",
       hiddenChainCount ? `含 ${hiddenChainCount} 家你設定隱藏的店` : "",
+      (() => {
+        const n = combinedRest.filter((r) => r.place.maybe_closed).length;
+        return n ? `含 ${n} 家可能已歇業` : "";
+      })(),
       openOnlyFilter ? "休息中或不符合條件" : currentMode === "all" ? `步行超過 ${currentWalkMin} 分或可能已歇業` : `不符合「${escapeHtml(modeLabel)}」或步行超過 ${currentWalkMin} 分`,
     ]
       .filter(Boolean)
@@ -910,6 +961,9 @@ function renderPlaceList(listEl, data) {
         ${combinedRest.map((r, i) => placeCardHtml(r, shown.length + i)).join("")}
       </div>
     `;
+  }
+  if (markedClosed) {
+    html += `<button class="food-others-toggle js-food-closed-list" type="button"><span>🚪 已隱藏 ${markedClosed} 家你標記倒閉的店</span><span class="food-others-why">點這裡查看或復原</span></button>`;
   }
   html += scanMoreHtml(data);
   listEl.innerHTML = html;
@@ -991,7 +1045,7 @@ function renderPlaceList(listEl, data) {
           <div style="min-width:170px;">
             <div style="font-weight:800;font-size:13.5px;">${escapeHtml(p.name)}</div>
             <div style="font-size:12px;color:#475569;margin:3px 0;">
-              🚶 ${p.walk_min ?? "?"} 分（${p.distance_m ?? "?"}m）${p.rating ? `・⭐ ${p.rating}` : isOsm ? "・OSM" : ""}
+              🚶 ${walkText(p).min} 分（${walkText(p).metres}）${p.rating ? `・⭐ ${p.rating}` : isOsm ? "・OSM" : ""}
             </div>
             <div style="display:flex;gap:6px;margin-top:6px;">
               <button class="btn btn-primary btn-sm js-map-analyze" data-idx="${idx}" type="button">✨ 分析</button>
@@ -1020,10 +1074,12 @@ function renderPlaceList(listEl, data) {
   });
   listEl.querySelectorAll(".js-food-lucky").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const pool = shownAll.filter((r) => r.info.state !== "closed" && !r.eatenRecently);
-      const candidates = pool.length ? pool : shownAll;
+      const pool = shownAll.filter((r) => r.info.state !== "closed" && !r.eatenRecently && !luckyUnsafe(r.place));
+      // Shops Google lists (it drops permanently closed ones) before free-map extras, which may be stale
+      const verified = pool.filter((r) => !isFreeMapOnly(r.place));
+      const candidates = verified.length ? verified : pool;
       if (!candidates.length) {
-        showToast("目前清單沒有可抽的店家，試著放寬條件！");
+        showToast("目前沒有適合抽的店（已排除休息中、可能歇業和最近吃過的），試著放寬條件！");
         return;
       }
       const others = candidates.filter((r) => placeKey(r.place) !== luckyPickKey);
@@ -1033,17 +1089,14 @@ function renderPlaceList(listEl, data) {
       showToast(`🎲 抽中「${pick.place.name}」！`);
     });
   });
-  listEl.querySelectorAll(".js-food-sort").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (btn.dataset.sort === currentSort) return;
-      currentSort = btn.dataset.sort;
-      try {
-        localStorage.setItem(SORT_KEY, currentSort);
-      } catch {
-        /* not remembered */
-      }
-      renderPlaceList(listEl, data); // re-order only: no new search, no API calls
-    });
+  listEl.querySelector(".js-food-sort")?.addEventListener("change", (e) => {
+    currentSort = e.target.value;
+    try {
+      localStorage.setItem(SORT_KEY, currentSort);
+    } catch {
+      /* not remembered */
+    }
+    renderPlaceList(listEl, data); // re-order only: no new search, no API calls
   });
   listEl.querySelector(".js-food-others")?.addEventListener("click", () => {
     showOtherPlaces = !showOtherPlaces;
@@ -1055,6 +1108,28 @@ function renderPlaceList(listEl, data) {
       if (place) openPlaceAnalysisModal(place, false);
     });
   });
+  listEl.querySelectorAll(".js-food-expand").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = placeKey(lastPlaces[Number(btn.dataset.idx)]);
+      const open = !expandedCards.has(key);
+      if (open) expandedCards.add(key);
+      else expandedCards.delete(key);
+      btn.closest(".food-card").classList.toggle("is-expanded", open);
+      btn.setAttribute("aria-expanded", String(open));
+      btn.textContent = open ? "收合" : "更多";
+    });
+  });
+  listEl.querySelectorAll(".js-mark-closed").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const place = lastPlaces[Number(btn.dataset.idx)];
+      if (!place) return;
+      setMarkedClosed(place, true);
+      showToast(`已隱藏「${place.name}」，按錯可在「收藏」裡復原`, 4000);
+      renderPlaceList(listEl, data);
+      updatePersonalBar();
+    });
+  });
+  listEl.querySelector(".js-food-closed-list")?.addEventListener("click", () => openPersonalPanel({ toClosed: true }));
   listEl.querySelectorAll(".js-fav-place").forEach((btn) => {
     btn.addEventListener("click", () => {
       const place = lastPlaces[Number(btn.dataset.idx)];
@@ -1097,7 +1172,8 @@ function updatePersonalBar() {
   if (!bar) return;
   const favs = getFavorites().length;
   const eaten = getEatenHistory().length;
-  bar.textContent = `★ 收藏 ${favs}・🍽️ ${eaten} ›`;
+  bar.textContent = `★ 收藏 ${favs}`;
+  bar.setAttribute("aria-label", `我的收藏 ${favs} 家、吃過 ${eaten} 家`);
 }
 
 /** Opening status for a saved shop: fresh hours from the current list if it is there. */
@@ -1131,7 +1207,7 @@ function personalRowHtml(p, idx, kind, extra) {
     </div>`;
 }
 
-function openPersonalPanel() {
+function openPersonalPanel({ toClosed = false } = {}) {
   const modal = document.getElementById("food-modal");
   const bodyEl = document.getElementById("food-modal-body");
   const PANEL_TITLE = "★ 我的收藏與吃過紀錄";
@@ -1142,12 +1218,26 @@ function openPersonalPanel() {
   const render = () => {
     const favs = getFavorites();
     const eaten = getEatenHistory().slice(0, 20);
+    const closed = getMarkedClosed();
     bodyEl.innerHTML = `
       <div class="new-shop-section-title">★ 收藏（${favs.length}）</div>
-      ${favs.length ? favs.map((p, i) => personalRowHtml(p, i, "fav", "")).join("") : '<div class="meta-line">在店家卡片按「☆ 收藏」就會出現在這裡。</div>'}
+      ${favs.length ? favs.map((p, i) => personalRowHtml(p, i, "fav", "")).join("") : '<div class="meta-line">在店家卡片按「☆」就會出現在這裡。</div>'}
       <div class="new-shop-section-title" style="margin-top:12px;">🍽️ 最近吃過（${eaten.length}）</div>
-      ${eaten.length ? eaten.map((p, i) => personalRowHtml(p, i, "eaten", daysSince(p.at) === 0 ? "今天" : `${daysSince(p.at)} 天前`)).join("") : '<div class="meta-line">在店家卡片按「✓ 吃過」，接下來一週會排在後面，推薦比較有變化。</div>'}
+      ${eaten.length ? eaten.map((p, i) => personalRowHtml(p, i, "eaten", daysSince(p.at) === 0 ? "今天" : `${daysSince(p.at)} 天前`)).join("") : '<div class="meta-line">在店家卡片按「更多」→「記錄吃過」，接下來一週會排在後面，推薦比較有變化。</div>'}
+      ${
+        closed.length
+          ? `<div id="food-closed-section" class="new-shop-section-title" style="margin-top:12px;">🚪 你標記倒閉的店（${closed.length}）</div>
+             ${closed.map((c) => `<div class="food-closed-row"><span>${escapeHtml(c.name)}</span><button class="btn btn-soft btn-sm js-unmark-closed" data-key="${escapeHtml(c.key)}" type="button">復原</button></div>`).join("")}`
+          : ""
+      }
     `;
+    bodyEl.querySelectorAll(".js-unmark-closed").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        unmarkClosed(btn.dataset.key);
+        render();
+        if (lastListData) renderPlaceList(document.getElementById("food-results"), lastListData);
+      });
+    });
     const listOf = (kind) => (kind === "fav" ? favs : eaten);
     bodyEl.querySelectorAll(".js-personal-analyze").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1170,6 +1260,7 @@ function openPersonalPanel() {
   document.getElementById("food-modal-title").textContent = PANEL_TITLE;
   render();
   modal.classList.add("open");
+  if (toClosed) document.getElementById("food-closed-section")?.scrollIntoView({ block: "start" });
   // Mark saved shops that have since closed (free lookup, no paid API)
   fetchExtras([...getFavorites(), ...getEatenHistory().slice(0, 20)], null).then((got) => {
     const stillOpen = modal.classList.contains("open") && document.getElementById("food-modal-title").textContent === PANEL_TITLE;
@@ -1210,6 +1301,15 @@ function buildGeminiAppPrompt(res, place) {
     .join("\n");
 }
 
+/** What the dish list is based on, so a handful of sources is not mistaken for a consensus. */
+function dishBasisText(ai) {
+  const bits = [];
+  if (ai.review_text_count) bits.push(`${ai.review_text_count} 則 Google 評論`);
+  if (ai.article_count) bits.push(`${ai.article_count} 篇網路食記`);
+  if (!bits.length || ai.review_text_count == null) return "AI 整理自評論與食記，僅供參考。";
+  return `依 ${bits.join("、")}整理；Google 每家店最多只提供 5 則評論。2 處以上提到才標「必點」。`;
+}
+
 function buildShareText(res, place) {
   const name = res.name || place.name || "";
   const ai = res.ai_analysis || null;
@@ -1223,7 +1323,7 @@ function buildShareText(res, place) {
     .join("、");
   const lines = [`🍽️ ${name}${meta ? `（${meta}）` : ""}`];
   if (priceRange) lines.push(`💰 價位：${priceRange}`);
-  if (dishes) lines.push(`👍 必點：${dishes}`);
+  if (dishes) lines.push(`👍 推薦：${dishes}`);
   const addr = res.address || place.address;
   if (addr) lines.push(`📍 ${addr}`);
   const mapUrl = safeHttpUrl(res.google_maps_url || place.google_maps_url);
@@ -1353,16 +1453,18 @@ export async function openPlaceAnalysisModal(place, forceRefresh) {
     if (ai?.recommended_dishes?.length) {
       html += `
         <div class="card" style="padding:11px 12px;">
-          <div style="font-weight:700;">🍽️ 食記＆評論推薦必點菜色</div>
+          <div style="font-weight:700;">🍽️ 推薦菜色</div>
+          <div class="meta-line">${escapeHtml(dishBasisText(ai))}</div>
           ${ai.recommended_dishes
             .map(
               (d) => `
             <div class="dish-item ${d.possibly_discontinued === true ? "is-stale" : ""}">
               <div class="dish-head">
-                <span>${escapeHtml(d.name)}</span>
+                <span>${escapeHtml(d.name)}${dishMentions(d) == null ? "" : ` <span class="dish-level ${dishMentions(d) >= 2 ? "is-top" : ""}">${dishLevel(d)}</span>`}</span>
                 ${d.price_hint ? `<span class="price-tag">${escapeHtml(d.price_hint)}</span>` : ""}
               </div>
               ${d.reason ? `<div class="meta-line">${escapeHtml(d.reason)}</div>` : ""}
+              ${dishEvidenceText(d) ? `<div class="dish-recency">📎 ${escapeHtml(dishEvidenceText(d))}</div>` : ""}
               ${
                 d.possibly_discontinued === true
                   ? `<div class="dish-recency is-stale">⚠️ 只在較舊的食記出現${d.last_mentioned ? `（最近：${escapeHtml(d.last_mentioned)}）` : ""}，可能已停售</div>`

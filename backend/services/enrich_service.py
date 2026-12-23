@@ -59,7 +59,29 @@ CUISINE_LABELS: dict[str, str] = {
     "vegan": "純素", "bento": "便當", "teppanyaki": "鐵板燒", "dim_sum": "港點", "cantonese": "粵菜",
     "sichuan": "川菜", "hong_kong": "港式", "malaysian": "馬來", "mexican": "墨西哥", "spanish": "西班牙",
     "regional": "", "asian": "亞洲",
+    "dumplings": "水餃／鍋貼", "hotpot": "火鍋", "noodles": "麵食", "pasta": "義大利麵", "beef_bowl": "牛丼",
+    "steak": "牛排", "kebab": "沙威瑪", "donut": "甜甜圈", "fried_food": "炸物", "friture": "炸物", "juice": "果汁",
+    "fish": "海鮮", "buffet": "自助餐", "coffee": "咖啡", "rice_dumpling": "粽子", "pancake": "煎餅", "soup": "湯品",
+    "indonesian": "印尼", "cafe": "咖啡", "salad": "沙拉",
 }
+AMENITY_LABELS = {
+    "restaurant": "餐廳", "cafe": "咖啡店", "fast_food": "小吃／速食", "ice_cream": "冰品", "bar": "酒吧",
+    "pub": "酒吧", "food_court": "美食街", "beverages": "飲料店", "bakery": "麵包店", "pastry": "糕點",
+    "tea": "茶飲", "confectionery": "甜點", "deli": "熟食", "coffee": "咖啡店",
+}
+
+
+def osm_type_label(tags: dict[str, Any]) -> str:
+    """Chinese shop type from OSM tags; never shows raw English tag values."""
+    labels = []
+    for c in str(tags.get("cuisine") or "").replace(",", ";").split(";"):
+        c = c.strip()
+        label = CUISINE_LABELS.get(c.lower()) or (c if re.search(r"[\u4e00-\u9fff]", c) else "")
+        if label and label not in labels:
+            labels.append(label)
+    if labels:
+        return "・".join(labels[:2])
+    return AMENITY_LABELS.get(tags.get("amenity") or "") or AMENITY_LABELS.get(tags.get("shop") or "") or "餐飲"
 
 _COMPANY_SUFFIX_RE = re.compile(r"(股份有限公司|有限公司|企業社|商行|工作室|小吃部|小吃店)")
 _NON_WORD_RE = re.compile(r"[\s\-‐–—_·・•．.,，、()（）\[\]【】「」『』'\"/\\&＆+＋:：!！?？#＃@]+")

@@ -3,9 +3,12 @@
 Google Places has no "opening date", so new shops are found by comparison:
   * Each scan lists restaurants around every watch area (a small grid of Nearby
     searches ranked by distance, plus one Text Search for "新開幕").
-  * The first scan of an area is a baseline: everything is remembered, and only
-    shops with very few reviews are reported (likely just opened).
+  * The first scan of an area is a baseline: everything is remembered. Few reviews
+    alone does not mean "new" (old, duplicate and prank pins have few too), so only
+    "新開幕" text-search hits are reported.
   * Later scans report place_ids never seen before that still have few reviews.
+  * Pins anyone can add (almost no reviews, or an address without a street number)
+    are not reported; they are checked again on later scans.
 
 A scan costs ~6 Places calls per area and runs at most once per SCAN_MIN_INTERVAL,
 either lazily when the app asks for the list or from Cloud Scheduler.
@@ -15,6 +18,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import logging
+import re
 import threading
 import time
 import uuid
@@ -47,7 +51,7 @@ GRID_OFFSET_M = 300.0
 GRID_POINT_RADIUS_M = 400.0
 SHOP_KEEP_DAYS = 30
 SEEN_MAX_PER_AREA = 3000
-BASELINE_MAX_REVIEWS = 30  # first scan: recently opened shops with fewer than 30 reviews
+MIN_REVIEWS = 3  # fewer than this and the pin may be a prank, a duplicate or a test entry
 NEW_MAX_REVIEWS = 60  # later scans: a never-seen shop with fewer reviews than this
 TEXT_HIT_MAX_REVIEWS = 80  # "新開幕" text-search hit with fewer reviews than this
 
@@ -155,6 +159,16 @@ def _fetch_area_places(area: dict[str, Any]) -> tuple[dict[str, dict[str, Any]],
     return found, text_hits
 
 
+def _has_street_number(address: str) -> bool:
+    """False for pins whose address stops at a district or road, e.g. "110台灣臺北市信義區"."""
+    without_postal = re.sub(r"^\s*\d{3,6}(?=\D)|(?<=\s)\d{3,6}\s*$", "", address or "")
+    return bool(re.search(r"\d", without_postal))
+
+
+def _is_credible(reviews: int, address: str) -> bool:
+    return reviews >= MIN_REVIEWS and _has_street_number(address)
+
+
 def _shop_entry(p: dict[str, Any], area: dict[str, Any], reason: str, now: float) -> dict[str, Any]:
     loc = p.get("location") or {}
     lat, lon = float(loc["latitude"]), float(loc["longitude"])
@@ -224,14 +238,12 @@ def apply_scan_results(
 
         reason: Optional[str] = None
         if pid not in seen:
-            if is_baseline:
-                if reviews < BASELINE_MAX_REVIEWS:
-                    reason = f"評論很少（{reviews} 則），可能剛開幕"
-                elif pid in text_hits and reviews < TEXT_HIT_MAX_REVIEWS:
-                    reason = "搜尋「新開幕」找到"
-            elif reviews < NEW_MAX_REVIEWS:
+            credible = _is_credible(reviews, p.get("formattedAddress") or "")
+            if not is_baseline and not credible and reviews < NEW_MAX_REVIEWS:
+                continue  # not remembered, so a real new shop is reported once it has reviews
+            if credible and not is_baseline and reviews < NEW_MAX_REVIEWS:
                 reason = "最近才出現在地圖上"
-            elif pid in text_hits and reviews < TEXT_HIT_MAX_REVIEWS:
+            elif credible and pid in text_hits and reviews < TEXT_HIT_MAX_REVIEWS:
                 reason = "搜尋「新開幕」找到"
             seen[pid] = int(now)
 
@@ -255,6 +267,22 @@ def prune_shops(state: dict[str, Any], now: float) -> None:
         for pid, s in (state.get("shops") or {}).items()
         if s.get("first_seen", 0) > cutoff and s.get("area_id") in area_ids
     }
+
+
+def _drop_unreliable_shops(state: dict[str, Any]) -> bool:
+    """Remove shops reported under older, looser rules. Returns True if any was removed."""
+    shops = state.get("shops") or {}
+    areas = state.get("areas") or {}
+    dropped = False
+    for pid, s in list(shops.items()):
+        baseline_guess = str(s.get("reason") or "").startswith("評論很少")
+        if not baseline_guess and _is_credible(s.get("review_count") or 0, s.get("address") or ""):
+            continue
+        del shops[pid]
+        dropped = True
+        if not baseline_guess:  # really appeared later: let it be reported once it is credible
+            (areas.get(s.get("area_id")) or {}).get("seen", {}).pop(pid, None)
+    return dropped
 
 
 def _heal_misplaced_mrt_areas(state: dict[str, Any]) -> bool:
@@ -307,7 +335,8 @@ class NewShopService:
         raw.setdefault("areas", {})
         raw.setdefault("shops", {})
         raw.setdefault("last_scan", 0)
-        if _heal_misplaced_mrt_areas(raw):
+        healed = _heal_misplaced_mrt_areas(raw)
+        if _drop_unreliable_shops(raw) or healed:
             cache_store.set(STATE_CACHE_KEY, raw, STATE_TTL_SECONDS)
         return raw
 

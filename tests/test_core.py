@@ -127,6 +127,24 @@ class ApiValidationAndAuthTests(unittest.TestCase):
             r = client.post("/api/food/analyze", json={"place_id": "../etc/passwd", "name": "test"})
             self.assertEqual(r.status_code, 400)
 
+    def test_bad_numbers_and_half_coords_are_400_not_500(self) -> None:
+        with app.test_client() as client:
+            board = {"from_lat": 25.04, "from_lon": 121.5, "to_lat": 25.05, "to_lon": 121.51}
+            for bad in ("abc", [], {"x": 1}):
+                r = client.post("/api/alerts/board", json={**board, "lead_minutes": bad})
+                self.assertEqual(r.status_code, 400, f"board lead_minutes={bad!r}")
+                r = client.post(
+                    "/api/alerts/board-stop",
+                    json={"route_key": "x", "stop_key": "y", "duration_minutes": bad},
+                )
+                self.assertEqual(r.status_code, 400, f"board-stop duration={bad!r}")
+                r = client.post("/api/alerts/alight", json={"route_key": "x", "lead_stops": bad})
+                self.assertEqual(r.status_code, 400, f"alight lead_stops={bad!r}")
+            r = client.post("/api/food/analyze", json={"name": "【測試資料】店", "lat": 25.04})
+            self.assertEqual(r.status_code, 400)
+        rate_limiter.clear("alerts_write", "127.0.0.1")
+        rate_limiter.clear("alerts", "127.0.0.1")
+
     def test_pin_header_only_and_lockout(self) -> None:
         config.APP_ACCESS_PIN = "secret99"
         with app.test_client() as client:

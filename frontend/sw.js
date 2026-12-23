@@ -1,14 +1,17 @@
-const CACHE_NAME = "tw-transit-food-v58";
+const CACHE_NAME = "tw-transit-food-v68";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
-  "/css/styles.css?v=58",
+  "/css/styles.css?v=68",
   "/js/theme-init.js",
+  "/js/icons.js",
   "/js/api.js",
   "/js/app.js",
   "/js/map.js",
   "/js/mrt.js",
   "/js/bus.js",
+  "/js/bus-plan-render.js",
+  "/js/bus-route-detail.js",
   "/js/plan-format.js",
   "/js/food.js",
   "/js/food-rank.js",
@@ -17,9 +20,11 @@ const SHELL_ASSETS = [
   "/js/place-picker.js",
   "/js/alerts.js",
   "/js/new-shops.js",
+  "/js/new-shops-group.js",
   "/js/nav-history.js",
   "/js/theme.js",
   "/js/sync.js",
+  "/js/cost-watch.js",
   "/manifest.json",
   "/icon.svg",
   "/vendor/leaflet/leaflet.css",
@@ -52,7 +57,8 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") return;
   const url = new URL(event.request.url);
-  if (url.pathname.startsWith("/api/") || url.origin !== self.location.origin) {
+  // Audio is left to the browser: Safari needs range requests, which cached copies cannot answer
+  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/audio/") || url.origin !== self.location.origin) {
     return;
   }
 
@@ -103,22 +109,50 @@ self.addEventListener("push", (event) => {
       payload.body = event.data.text();
     }
   }
-  event.waitUntil(
-    self.registration.showNotification(payload.title, {
-      body: payload.body,
-      icon: "/icon.svg",
-      badge: "/icon.svg",
-      tag: payload.tag || "twtf-alert",
-      renotify: true,
-      requireInteraction: Boolean(payload.urgent),
-      vibrate: [500, 150, 500, 150, 700, 200, 500, 150, 500],
-      actions: [{ action: "ack", title: "✅ 我知道了" }],
-    })
-  );
+  const show = self.registration.showNotification(payload.title, {
+    body: payload.body,
+    icon: "/icon.svg",
+    badge: "/icon.svg",
+    tag: payload.tag || "twtf-alert",
+    renotify: true,
+    requireInteraction: Boolean(payload.urgent),
+    silent: false,
+    vibrate: [500, 150, 500, 150, 700, 200, 500, 150, 500],
+    data: { alertId: payload.alert_id || "", ackToken: payload.ack_token || "" },
+    actions: [{ action: "ack", title: "✅ 我知道了" }],
+  });
+  // Tells an open page that pushes really arrive on this device
+  const tellPages = self.clients
+    .matchAll({ type: "window", includeUncontrolled: true })
+    .then((list) =>
+      list.forEach((c) => c.postMessage({ type: "twtf-push-received", alertId: payload.alert_id || "" }))
+    );
+  event.waitUntil(Promise.all([show, tellPages.catch(() => {})]));
+});
+
+/** The user has seen it: stop repeating the push, and stop the alarm on an open page. */
+function acknowledge(notification) {
+  const { alertId, ackToken } = notification.data || {};
+  if (!alertId || !ackToken) return Promise.resolve();
+  const pages = self.clients
+    .matchAll({ type: "window", includeUncontrolled: true })
+    .then((list) => list.forEach((c) => c.postMessage({ type: "twtf-alert-ack", alertId })));
+  const server = fetch("/api/alerts/ack", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ alert_id: alertId, ack_token: ackToken }),
+  });
+  return Promise.all([pages.catch(() => {}), server.catch(() => {})]);
+}
+
+self.addEventListener("notificationclose", (event) => {
+  event.waitUntil(acknowledge(event.notification));
 });
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
+  event.waitUntil(acknowledge(event.notification));
+  if (event.action === "ack") return;
   event.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clientList) => {
       for (const client of clientList) {

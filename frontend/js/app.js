@@ -5,12 +5,15 @@ import {
   escapeHtml,
   getFavoriteRoutes,
   getFavoriteStops,
+  rememberPeerApiUrl,
   resetPrimaryCooldown,
   setPrimaryApiUrl,
   setSecondaryApiUrl,
   showToast,
   state,
 } from "./api.js";
+import { cloudCostHtml } from "./cost-watch.js";
+import { iconSvg } from "./icons.js";
 import { THEME_CHOICES, getThemeChoice, initTheme, setThemeChoice } from "./theme.js";
 import {
   focusCoordinatesOnMap,
@@ -18,6 +21,7 @@ import {
   invalidateMapSize,
   locateUser,
   lockRouteDirectionOnMap,
+  previewPlanOnMap,
   setMapTileLayer,
 } from "./map.js";
 import { initBusModule, openBusRoute, resumeBusAutoRefresh, stopBusAutoRefresh } from "./bus.js";
@@ -214,6 +218,7 @@ function usageCardHtml(usage) {
       ${official}
       ${placesSkuMetersHtml(usage.places, hostLabel, meter)}
       ${billingCheckHtml(usage.billing, usage.billing_check)}
+      ${cloudCostHtml(usage.billing)}
       ${meter("AI 食記分析", usage.gemini)}
       ${geminiMailHtml(usage.gemini, usage.gemini_mail, meter)}
       ${usage.exa ? meter("網路食記搜尋 Exa", usage.exa) : ""}
@@ -225,6 +230,8 @@ async function refreshHealth() {
   try {
     const res = await apiFetch("/api/health");
     state.features = res.features;
+    // Only this site's own backend says who its peer is (the peer's own answer names this site)
+    if (state.activeBackend === "same_origin" && res.features?.peer_url) rememberPeerApiUrl(res.features.peer_url);
     state.usage = res.usage || null;
   } catch {
     state.features = null;
@@ -342,10 +349,10 @@ async function renderSettings() {
   const themeChoice = getThemeChoice();
   body.innerHTML = `
     <div class="card">
-      <div style="font-weight:700;margin-bottom:8px;">🎨 外觀（只存在這支手機）</div>
+      <div style="font-weight:700;margin-bottom:8px;">外觀主題（僅儲存於此裝置）</div>
       <div class="chips-row" style="padding:0;">
         ${THEME_CHOICES.map(
-          (c) => `<button class="chip ${c.id === themeChoice ? "active" : ""}" data-theme-choice="${c.id}" type="button">${c.label}</button>`
+          (c) => `<button class="chip ${c.id === themeChoice ? "active" : ""}" data-theme-choice="${c.id}" type="button">${iconSvg(c.icon || "monitor", 15)}<span>${escapeHtml(c.label)}</span></button>`
         ).join("")}
       </div>
     </div>
@@ -401,7 +408,9 @@ async function renderSettings() {
         <div style="font-weight:700;">🖥️ 自己的主機（選用，只用雲端不必填）</div>
         ${
           !state.primaryApiUrl && !state.secondaryApiUrl
-            ? `<span class="dir-badge">☁️ 使用目前網站後端</span>`
+            ? state.activeBackend === "peer"
+              ? `<span class="dir-badge" style="background:var(--warn-soft);color:var(--warn-text);">🟠 這個網站的後端無回應・另一台主機接手中</span>`
+              : `<span class="dir-badge">☁️ 使用目前網站後端</span>`
             : state.activeBackend === "primary"
             ? `<span class="dir-badge" style="background:var(--ok-soft);color:var(--ok-text);">🟢 主要主機連線中</span>`
             : state.activeBackend === "secondary"
@@ -667,6 +676,13 @@ document.addEventListener("DOMContentLoaded", () => {
     if (uid) {
       switchTab("mrt");
       openMrtStation(system || "TRTC", uid);
+    }
+  });
+
+  window.addEventListener("twtf:preview-plan", (e) => {
+    if (e.detail) {
+      switchTab("map");
+      previewPlanOnMap(e.detail);
     }
   });
 

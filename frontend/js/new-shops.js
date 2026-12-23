@@ -4,8 +4,26 @@ import { apiFetch, buildWalkNavUrl, escapeHtml, safeHttpUrl, showToast } from ".
 import { getFoodAnchor, openPlaceAnalysisModal } from "./food.js";
 import { locationIsDefault } from "./location.js";
 import { currentLocationPreset, pickPlace } from "./place-picker.js";
+import { ALL_AREAS, groupShopsByArea, validAreaFilter } from "./new-shops-group.js";
 
 const SEEN_KEY = "twtf_new_shops_seen_at";
+const AREA_FILTER_KEY = "twtf_new_shops_area";
+
+function getAreaFilter() {
+  try {
+    return localStorage.getItem(AREA_FILTER_KEY) || ALL_AREAS;
+  } catch {
+    return ALL_AREAS;
+  }
+}
+
+function setAreaFilter(id) {
+  try {
+    localStorage.setItem(AREA_FILTER_KEY, id);
+  } catch {
+    /* storage unavailable: filter just resets next visit */
+  }
+}
 let data = { areas: [], shops: [], max_areas: 4, places_configured: true };
 
 function getSeenAt() {
@@ -60,11 +78,11 @@ function updateBadges() {
   }
   bar.style.display = "";
   if (!data.areas.length) {
-    bar.innerHTML = "🆕 設定常去的區域，自動發現新開的店 ›";
+    bar.innerHTML = "🆕 新店"; // narrow button: keep every label short
   } else if (!data.shops.length) {
-    bar.innerHTML = `🆕 附近新店：目前沒有新發現（關注 ${data.areas.length} 個區域）›`;
+    bar.innerHTML = "🆕 新店 0";
   } else {
-    bar.innerHTML = `🆕 附近新店 <strong>${data.shops.length}</strong> 家${unread ? `<span class="new-badge">${unread} 家未看</span>` : ""} ›`;
+    bar.innerHTML = `<span>🆕 新店 ${data.shops.length}</span>${unread ? `<span class="new-badge">${unread} 未看</span>` : ""}`;
   }
 }
 
@@ -87,7 +105,7 @@ function shopCardHtml(s, idx) {
       </div>
       ${s.address ? `<div class="meta-line">${escapeHtml(s.address)}</div>` : ""}
       <div class="food-card-actions">
-        <button class="btn btn-primary btn-sm js-new-shop-analyze" data-idx="${idx}" type="button">✨ 必點・價格・現況</button>
+        <button class="btn btn-primary btn-sm js-new-shop-analyze" data-idx="${idx}" type="button">✨ 菜色・現況</button>
         <a class="btn btn-dark btn-sm" href="${buildWalkNavUrl(s.lat, s.lon, s.name)}" target="_blank" rel="noopener">🧭 導航</a>
         <a class="btn btn-outline btn-sm" href="${escapeHtml(safeHttpUrl(s.google_maps_url))}" target="_blank" rel="noopener">🗺️ 地圖</a>
       </div>
@@ -100,6 +118,9 @@ function renderPanel() {
   const anchor = getFoodAnchor();
   const maxAreas = data.max_areas || 4;
   const canAdd = data.areas.length < maxAreas;
+  const groups = groupShopsByArea(data.areas, data.shops, getSeenAt());
+  const filter = validAreaFilter(getAreaFilter(), groups);
+  const countOf = (id) => groups.find((g) => g.id === id)?.shops.length ?? 0;
   const lastScan = data.last_scan ? new Date(data.last_scan * 1000).toLocaleString("zh-TW", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "尚未掃描";
 
   let html = "";
@@ -116,7 +137,7 @@ function renderPanel() {
               .map(
                 (a) => `
             <div class="new-shop-area-row">
-              <span>${escapeHtml(a.name)}${a.ready ? "" : '<span class="meta-line">（下次掃描建立基準）</span>'}</span>
+              <button class="new-shop-area-name js-area-filter" data-area="${escapeHtml(a.id)}" type="button" aria-label="只看 ${escapeHtml(a.name)} 的新店">${escapeHtml(a.name)}<span class="new-shop-area-count">${countOf(a.id)} 家</span>${a.ready ? "" : '<span class="meta-line">（下次掃描建立基準）</span>'}</button>
               <button class="btn btn-soft btn-sm js-remove-area" data-id="${escapeHtml(a.id)}" data-name="${escapeHtml(a.name)}" type="button" aria-label="刪除 ${escapeHtml(a.name)}">✕</button>
             </div>`
               )
@@ -143,13 +164,37 @@ function renderPanel() {
   if (data.scan_error) html += `<div class="food-source-note">${escapeHtml(data.scan_error)}</div>`;
 
   if (data.shops.length) {
-    html += data.shops.map((s, i) => shopCardHtml(s, i)).join("");
+    const chip = (id, label, count, unread) =>
+      `<button class="chip js-area-filter${filter === id ? " active" : ""}" data-area="${escapeHtml(id)}" type="button" aria-pressed="${filter === id}">${escapeHtml(label)} ${count}${unread ? `<span class="new-badge">${unread} 未看</span>` : ""}</button>`;
+    const totalUnread = groups.reduce((n, g) => n + g.unread, 0);
+    html += `<div class="chips-row new-shop-filter" role="group" aria-label="依關注區域篩選">${chip(ALL_AREAS, "全部", data.shops.length, totalUnread)}${groups
+      .filter((g) => g.shops.length)
+      .map((g) => chip(g.id, g.name, g.shops.length, g.unread))
+      .join("")}</div>`;
+    const shown = filter === ALL_AREAS ? groups.filter((g) => g.shops.length) : groups.filter((g) => g.id === filter);
+    html += shown
+      .map(
+        (g) => `
+      <div class="new-shop-group-title">📍 ${escapeHtml(g.name)}・${g.shops.length} 家${g.unread ? `<span class="new-badge">${g.unread} 家未看</span>` : ""}</div>
+      ${g.shops.length ? g.shops.map(({ shop, idx }) => shopCardHtml(shop, idx)).join("") : '<div class="food-source-note">這一區目前沒有新發現。</div>'}`
+      )
+      .join("");
     html += `<div class="food-source-note">依「新出現在 Google 地圖、評論數還很少」判斷，可能包含換名或剛被登錄的老店。</div>`;
   } else if (data.areas.length) {
     html += `<div class="food-source-note">目前沒有新發現。第一次掃描會先記下現有店家當作基準，之後新出現的店才會列在這裡。</div>`;
   }
 
   bodyEl.innerHTML = html;
+
+  bodyEl.querySelectorAll(".js-area-filter").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.area;
+      // Tapping the active area (or its row again) goes back to "all"
+      setAreaFilter(id === filter && id !== ALL_AREAS ? ALL_AREAS : id);
+      renderPanel();
+      bodyEl.querySelector(".new-shop-filter")?.scrollIntoView({ block: "nearest" });
+    });
+  });
 
   bodyEl.querySelector("#btn-scan-now")?.addEventListener("click", async (ev) => {
     const btn = ev.currentTarget;
@@ -204,6 +249,18 @@ function renderPanel() {
 
   bodyEl.querySelectorAll(".js-remove-area").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      // Deleting drops the area's baseline too, so it takes a second tap
+      if (!btn.dataset.armed) {
+        btn.dataset.armed = "1";
+        btn.textContent = "確定刪除？";
+        btn.classList.add("btn-danger");
+        setTimeout(() => {
+          delete btn.dataset.armed;
+          btn.textContent = "✕";
+          btn.classList.remove("btn-danger");
+        }, 4000);
+        return;
+      }
       btn.disabled = true;
       try {
         const nm = btn.dataset.name ? `?name=${encodeURIComponent(btn.dataset.name)}` : "";

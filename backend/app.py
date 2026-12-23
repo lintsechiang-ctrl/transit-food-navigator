@@ -59,6 +59,19 @@ def _json_dict_body() -> dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
+def _body_int(body: dict[str, Any], key: str, default: int) -> int:
+    """Whole number from a JSON body; empty -> default, anything else non-numeric -> ValueError (400)."""
+    raw = body.get(key)
+    if raw is None or raw == "" or raw is False:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        raise ValueError(f"{key} 格式錯誤")
+    try:
+        return int(float(raw))
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{key} 格式錯誤") from None
+
+
 def _paid_api_pin_guard():
     """Block paid Google Places / Gemini endpoints when REQUIRE_PIN_FOR_PAID_API=true and no PIN is set."""
     if config.REQUIRE_PIN_FOR_PAID_API and not config.APP_ACCESS_PIN:
@@ -113,6 +126,9 @@ def _allowed_cors_origin(origin: str) -> Optional[str]:
         return None
     if cleaned in config.CORS_ALLOWED_ORIGINS:
         return cleaned
+    # The other host this one points pages to (cloud -> home PC): pages opened there call back here
+    if config.PEER_API_URL.startswith("https://") and cleaned == config.PEER_API_URL:
+        return cleaned
     # Allow HTTPS Tailscale Funnel nodes (*.ts.net) for Home PC <-> Backup PC failover
     if config.ALLOW_TAILSCALE_CORS and cleaned.startswith("https://"):
         host = cleaned[len("https://") :]
@@ -129,6 +145,7 @@ def _allowed_cors_origin(origin: str) -> Optional[str]:
 
 
 EXTERNAL_USAGE_PATH = "/api/usage/gemini-external"
+ALERT_ACK_PATH = "/api/alerts/ack"
 
 
 def _resolve_pin_role(provided_pin: str) -> Optional[str]:
@@ -159,6 +176,8 @@ def check_pin_gate():
         return None
     if request.path == EXTERNAL_USAGE_PATH:
         return None  # has its own token (X-Usage-Token), checked in the view
+    if request.path == ALERT_ACK_PATH and request.method == "POST":
+        return None  # called by the service worker, which has no PIN; needs the alert's own random token
 
     pin_secret = config.APP_ACCESS_PIN
     if not pin_secret:
@@ -559,6 +578,15 @@ def api_alerts_list():
     return jsonify({"ok": True, "alerts": alert_service.list_for_client(client_id)})
 
 
+@app.post(ALERT_ACK_PATH)
+def api_alerts_ack():
+    if not rate_limiter.allow("alerts_ack", get_client_ip(request), limit=120, window_sec=600):
+        return jsonify({"ok": False, "error": "操作過於頻繁，請稍後再試"}), 429
+    body = _json_dict_body()
+    ok = alert_service.acknowledge(str(body.get("alert_id") or ""), str(body.get("ack_token") or ""))
+    return jsonify({"ok": ok}), (200 if ok else 404)
+
+
 @app.post("/api/alerts/alight")
 def api_alerts_create_alight():
     ip = get_client_ip(request)
@@ -592,7 +620,7 @@ def api_alerts_create_alight():
             dest_pos=dest_pos,
             dest_lat=dest_lat,
             dest_lon=dest_lon,
-            lead_stops=int(body.get("lead_stops") or 2),
+            lead_stops=_body_int(body, "lead_stops", 3),
             subscription=body.get("subscription") if isinstance(body.get("subscription"), dict) else None,
         )
         return jsonify({"ok": True, "alert": alert})
@@ -616,6 +644,11 @@ def api_alerts_create_board():
     if not (_valid_lat_lon(from_lat, from_lon) and _valid_lat_lon(to_lat, to_lon)):
         return jsonify({"ok": False, "error": "請提供有效的起訖經緯度"}), 400
 
+    try:
+        lead_minutes = _body_int(body, "lead_minutes", 6)
+        duration_minutes = _body_int(body, "duration_minutes", 45)
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
     alert = alert_service.create_board_alert(
         client_id=str(body.get("client_id") or ""),
         from_lat=from_lat,
@@ -625,8 +658,8 @@ def api_alerts_create_board():
         to_lon=to_lon,
         to_name=str(body.get("to_name") or "目的地"),
         pole_id=str(body.get("pole_id") or "").strip() or None,
-        lead_minutes=int(body.get("lead_minutes") or 6),
-        duration_minutes=int(body.get("duration_minutes") or 45),
+        lead_minutes=lead_minutes,
+        duration_minutes=duration_minutes,
         subscription=body.get("subscription") if isinstance(body.get("subscription"), dict) else None,
     )
     return jsonify({"ok": True, "alert": alert})
@@ -646,8 +679,8 @@ def api_alerts_create_stop_board():
             go_back=str(body.get("go_back") or "0"),
             stop_key=str(body.get("stop_key") or ""),
             stop_name=str(body.get("stop_name") or ""),
-            lead_minutes=int(body.get("lead_minutes") or 5),
-            duration_minutes=int(body.get("duration_minutes") or 45),
+            lead_minutes=_body_int(body, "lead_minutes", 5),
+            duration_minutes=_body_int(body, "duration_minutes", 45),
             subscription=body.get("subscription") if isinstance(body.get("subscription"), dict) else None,
         )
     except ValueError as exc:
@@ -772,7 +805,7 @@ def api_food_nearby():
     data = food_service.search_nearby_food(
         lat=lat, lon=lon, radius_m=radius, category=category, keyword=keyword, mode=mode, more=more, osm_extra=osm_extra  # type: ignore[arg-type]
     )
-    here = bool(data.get("budget_exhausted")) and places_budget.blocked_here(data.get("budget_sku"))
+    here = bool(data.get("budget_exhausted") or data.get("basic_fallback")) and places_budget.blocked_here(data.get("budget_sku"))
     return jsonify({"ok": True, "lat": lat, "lon": lon, **data, "quota_exhausted_here": here})
 
 
@@ -876,9 +909,11 @@ def api_food_analyze():
                 return jsonify({"ok": False, "error": "無效的店家經緯度"}), 400
         except (TypeError, ValueError):
             return jsonify({"ok": False, "error": "無效的店家經緯度"}), 400
+    elif raw_lat is not None or raw_lon is not None:
+        return jsonify({"ok": False, "error": "無效的店家經緯度"}), 400
     else:
-        lat_f = raw_lat
-        lon_f = raw_lon
+        lat_f = None
+        lon_f = None
 
     try:
         data = food_service.analyze_place(

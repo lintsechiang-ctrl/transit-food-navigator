@@ -18,8 +18,8 @@ const SYSTEMS = [
   { id: "TMRT", name: "台中捷運" },
   { id: "KRTC", name: "高雄捷運" },
   { id: "KLRT", name: "高雄輕軌" },
-  { id: "THSR", name: "🚄 高鐵" },
-  { id: "TRA", name: "🚆 台鐵" },
+  { id: "THSR", name: "台灣高鐵" },
+  { id: "TRA", name: "台鐵" },
 ];
 
 const isRailSystem = (sys) => sys === "THSR" || sys === "TRA";
@@ -60,6 +60,16 @@ const TRA_POPULAR_STATIONS = [
   { id: "6000", name: "台東" },
 ];
 
+const SEARCH_EXAMPLES = {
+  TRTC: "西門、市政府",
+  TYMC: "機場、A18",
+  TMRT: "市政府、文心",
+  KRTC: "左營、美麗島",
+  KLRT: "駁二、哈瑪星",
+  THSR: "台北、左營",
+  TRA: "斗六、花蓮",
+};
+
 let activeSystem = "TRTC";
 let activeStationUid = null;
 let showAllStations = false; // reset when switching system
@@ -69,6 +79,16 @@ let searchDebounceTimer = null;
 let stationDetailSeq = 0;
 let onOpenRouteCb = null;
 let onOpenFoodCb = null;
+
+/** Highlight the chosen system, keep its tab on screen, and match the search example to it. */
+function syncSystemTabs() {
+  const tabsEl = document.getElementById("mrt-system-tabs");
+  tabsEl.querySelectorAll(".system-tab").forEach((b) => b.classList.toggle("active", b.dataset.sys === activeSystem));
+  const tab = tabsEl.querySelector(".system-tab.active");
+  if (tab) tabsEl.scrollLeft = tab.offsetLeft - tabsEl.offsetLeft - (tabsEl.clientWidth - tab.offsetWidth) / 2;
+  const eg = SEARCH_EXAMPLES[activeSystem];
+  document.getElementById("mrt-search-input").placeholder = eg ? `搜尋車站（如 ${eg}）` : "搜尋車站";
+}
 
 export function initMrtModule({ onOpenRoute, onOpenFood }) {
   onOpenRouteCb = onOpenRoute;
@@ -81,6 +101,7 @@ export function initMrtModule({ onOpenRoute, onOpenFood }) {
   ).join("");
 
   const searchInput = document.getElementById("mrt-search-input");
+  syncSystemTabs();
 
   tabsEl.querySelectorAll(".system-tab").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -89,7 +110,6 @@ export function initMrtModule({ onOpenRoute, onOpenFood }) {
       }
       activeSystem = btn.dataset.sys;
       showAllStations = false;
-      tabsEl.querySelectorAll(".system-tab").forEach((b) => b.classList.toggle("active", b === btn));
       showStationListPane();
       loadStationList();
     });
@@ -110,7 +130,6 @@ export function initMrtModule({ onOpenRoute, onOpenFood }) {
     if (d.dest) railOdState[d.mode].dest = d.dest;
     if (d.date) railOdState[d.mode].date = d.date;
     searchInput.value = "";
-    tabsEl.querySelectorAll(".system-tab").forEach((b) => b.classList.toggle("active", b.dataset.sys === activeSystem));
     document.querySelector('.nav-btn[data-tab="mrt"]')?.click();
     showStationListPane();
     loadStationList().then(() => {
@@ -158,6 +177,7 @@ function showStationListPane() {
   document.getElementById("mrt-detail-pane").style.display = "none";
   document.getElementById("mrt-back-btn").style.display = "none";
   document.getElementById("mrt-system-tabs").style.display = "flex";
+  syncSystemTabs();
 }
 
 export async function loadStationList() {
@@ -202,7 +222,7 @@ export async function loadStationList() {
                 </div>
                 ${st.distance_m !== null ? `<div class="meta-line">📍 ${st.distance_m >= 1000 ? `${(st.distance_m / 1000).toFixed(1)} 公里` : `${st.distance_m}m`}${st.walk_min <= 25 ? `（走路約 ${st.walk_min} 分）` : ""}</div>` : ""}
               </div>
-              <span style="color:var(--brand);font-weight:700;">進站＆轉乘 ›</span>
+              <span style="color:var(--text-muted);font-weight:700;font-size:13.5px;">進站＆轉乘 ›</span>
             </div>
           </div>
         `;
@@ -257,6 +277,13 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
+/** Countdown, plus where the train ends when that is not the direction's only terminus. */
+function trainEtaHtml(t, dirLabel) {
+  const dest = t.dest_name || "";
+  const showDest = dest && (!dirLabel.includes(dest) || dirLabel.includes("／"));
+  return `<span class="mrt-train">${etaPillHtml(t.eta)}${showDest ? `<span class="mrt-train-dest">到${escapeHtml(dest)}</span>` : ""}</span>`;
+}
+
 async function loadAndRenderStationDetail(silent) {
   if (!activeStationUid) return;
   const seq = ++stationDetailSeq;
@@ -303,7 +330,7 @@ async function loadAndRenderStationDetail(silent) {
                 const where =
                   first && first.stops_away > 0 && first.train_station
                     ? `列車在 ${escapeHtml(first.train_station)}（距 ${first.stops_away} 站）`
-                    : first && first.stops_away === 0
+                    : first && first.stops_away === 0 && first.eta?.seconds != null && first.eta.seconds <= 60
                     ? "列車正在本站進站"
                     : "";
                 return `
@@ -314,7 +341,7 @@ async function loadAndRenderStationDetail(silent) {
                   ${where ? `<div class="meta-line" style="margin:0;">${where}</div>` : ""}
                 </div>
                 <div class="mrt-dir-etas">
-                  ${d.trains.length ? d.trains.map((t) => etaPillHtml(t.eta)).join("") : `<span class="meta-line" style="margin:0;">暫無進站列車</span>`}
+                  ${d.trains.length ? d.trains.map((t) => trainEtaHtml(t, d.label)).join("") : `<span class="meta-line" style="margin:0;">暫無進站列車</span>`}
                 </div>
               </div>`;
               })
@@ -408,9 +435,9 @@ async function loadAndRenderStationDetail(silent) {
             <strong style="font-size:19px;">${escapeHtml(st.name)}</strong>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
-            <a class="btn btn-outline btn-sm" href="${buildWalkNavUrl(st.lat, st.lon, st.name + "捷運站")}" target="_blank" rel="noopener">🧭 導航去捷運站</a>
-            <button id="btn-mrt-direct-bus" class="btn btn-soft btn-sm" type="button">🔀 查公車到這站</button>
-            <button id="btn-mrt-food" class="btn btn-primary btn-sm" type="button">🍜 附近美食</button>
+            <a class="btn btn-outline btn-sm" href="${buildWalkNavUrl(st.lat, st.lon, st.name + "捷運站")}" target="_blank" rel="noopener">步行導航</a>
+            <button id="btn-mrt-direct-bus" class="btn btn-soft btn-sm" type="button">規劃到此站</button>
+            <button id="btn-mrt-food" class="btn btn-primary btn-sm" type="button">站旁美食</button>
           </div>
         </div>
       </div>
@@ -561,7 +588,7 @@ async function loadRailListAndOd(mode, q) {
                 </div>
                 ${st.distance_m != null ? `<div class="meta-line">📍 ${st.distance_m >= 1000 ? `${(st.distance_m / 1000).toFixed(1)} 公里` : `${st.distance_m}m`}${st.walk_min <= 25 ? `（走路約 ${st.walk_min} 分）` : ""}</div>` : ""}
               </div>
-              <span style="color:var(--brand);font-weight:700;">即時看板 ›</span>
+              <span style="color:var(--text-muted);font-weight:700;font-size:13.5px;">即時看板 ›</span>
             </div>
           </div>
         `
@@ -771,6 +798,8 @@ async function loadRailListAndOd(mode, q) {
 
 async function openRailStationDetail(mode, stationId) {
   stopMrtAutoRefresh();
+  // Forget the MRT station, or switching tabs and back would resume it over this board
+  activeStationUid = null;
   document.getElementById("mrt-list-pane").style.display = "none";
   document.getElementById("mrt-detail-pane").style.display = "flex";
   document.getElementById("mrt-back-btn").style.display = "inline-flex";

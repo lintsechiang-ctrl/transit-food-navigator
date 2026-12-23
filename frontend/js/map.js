@@ -7,11 +7,13 @@ import {
   escapeHtml,
   etaPillHtml,
   routesWithClosedFold,
+  safeHexColor,
   showToast,
   state,
   toggleFavoriteStop,
   getFavoriteStops,
 } from "./api.js";
+import { iconSvg } from "./icons.js";
 import {
   bearingDeg,
   compassNeedsPermission,
@@ -135,17 +137,22 @@ export function setMapTileLayer(kind) {
 }
 
 let sheetMode = "half";
+let planPreviewGroup = null;
+let activePlanPreview = null;
 
 function setSheetState(mode) {
   if (!sheetEl) return;
   sheetMode = mode;
+  sheetEl.style.height = "";
+  sheetEl.classList.remove("is-dragging");
   sheetEl.classList.toggle("collapsed", mode === "collapsed");
   sheetEl.classList.toggle("expanded", mode === "expanded");
+  sheetEl.dataset.snap = mode === "collapsed" ? "peek" : mode === "expanded" ? "full" : "half";
   const chev = document.getElementById("map-sheet-chev");
   if (chev) {
     chev.textContent = mode === "expanded" ? "▾" : "⌃";
   }
-  setTimeout(() => map && map.invalidateSize(), 230);
+  setTimeout(() => map && map.invalidateSize(), 260);
 }
 
 export function initMapModule({ onOpenRoute, onOpenFood, onSwitchTab }) {
@@ -169,6 +176,7 @@ export function initMapModule({ onOpenRoute, onOpenFood, onSwitchTab }) {
   tileLayer = createTileLayer(state.mapLayer).addTo(map);
   stopLayerGroup = L.layerGroup().addTo(map);
   lockLayerGroup = L.layerGroup().addTo(map);
+  planPreviewGroup = L.layerGroup().addTo(map);
 
   // GPS accuracy halo + "you" dot with a cone showing which way you face / walk
   accuracyCircle = L.circle([state.userLat, state.userLon], {
@@ -195,38 +203,83 @@ export function initMapModule({ onOpenRoute, onOpenFood, onSwitchTab }) {
   });
 
   const sheetToggle = document.getElementById("map-sheet-toggle");
-  let touchStartY = null;
+  let dragState = null;
   let suppressClick = false;
-  sheetToggle.addEventListener(
-    "touchstart",
-    (e) => {
-      touchStartY = e.touches?.[0]?.clientY ?? null;
-    },
-    { passive: true }
-  );
-  sheetToggle.addEventListener(
-    "touchend",
-    (e) => {
-      if (touchStartY == null) return;
-      const endY = e.changedTouches?.[0]?.clientY;
-      const dy = endY != null ? endY - touchStartY : 0;
-      touchStartY = null;
-      if (Math.abs(dy) >= 30) {
-        suppressClick = true;
-        setTimeout(() => {
-          suppressClick = false;
-        }, 250);
-        if (dy < 0) {
-          setSheetState(sheetMode === "collapsed" ? "half" : "expanded");
-        } else {
-          setSheetState(sheetMode === "expanded" ? "half" : "collapsed");
-        }
-      }
-    },
-    { passive: true }
-  );
+
+  sheetToggle.addEventListener("pointerdown", (e) => {
+    if (window.innerWidth >= 960 || !sheetEl) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    const containerH = sheetEl.parentElement?.getBoundingClientRect().height || window.innerHeight;
+    const startH = sheetEl.getBoundingClientRect().height;
+    dragState = {
+      id: e.pointerId,
+      startY: e.clientY,
+      lastY: e.clientY,
+      lastT: performance.now(),
+      vy: 0,
+      startH,
+      containerH,
+      moved: false,
+    };
+    sheetToggle.setPointerCapture?.(e.pointerId);
+  });
+
+  sheetToggle.addEventListener("pointermove", (e) => {
+    if (!dragState || e.pointerId !== dragState.id || !sheetEl) return;
+    const dy = e.clientY - dragState.startY;
+    if (!dragState.moved && Math.abs(dy) < 6) return;
+    dragState.moved = true;
+    const now = performance.now();
+    const dt = Math.max(1, now - dragState.lastT);
+    dragState.vy = (e.clientY - dragState.lastY) / dt; // px/ms (+ = downwards)
+    dragState.lastY = e.clientY;
+    dragState.lastT = now;
+
+    sheetEl.classList.add("is-dragging");
+    sheetEl.classList.remove("collapsed", "expanded");
+    sheetEl.dataset.snap = "dragging";
+    const minH = 56;
+    const maxH = Math.round(dragState.containerH * 0.84);
+    const nextH = Math.max(minH, Math.min(maxH, Math.round(dragState.startH - dy)));
+    sheetEl.style.height = `${nextH}px`;
+  });
+
+  const finishSheetDrag = (e) => {
+    if (!dragState || (e && e.pointerId !== dragState.id) || !sheetEl) return;
+    const st = dragState;
+    dragState = null;
+    try {
+      if (e) sheetToggle.releasePointerCapture?.(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+    if (!st.moved) return;
+    suppressClick = true;
+    setTimeout(() => {
+      suppressClick = false;
+    }, 240);
+
+    const curH = sheetEl.getBoundingClientRect().height;
+    const ratio = curH / Math.max(1, st.containerH);
+    // Fast flick gesture overrides static position threshold
+    if (st.vy < -0.45) {
+      setSheetState(sheetMode === "collapsed" ? "half" : "expanded");
+    } else if (st.vy > 0.45) {
+      setSheetState(sheetMode === "expanded" ? "half" : "collapsed");
+    } else if (ratio < 0.24) {
+      setSheetState("collapsed");
+    } else if (ratio > 0.61) {
+      setSheetState("expanded");
+    } else {
+      setSheetState("half");
+    }
+  };
+
+  sheetToggle.addEventListener("pointerup", finishSheetDrag);
+  sheetToggle.addEventListener("pointercancel", finishSheetDrag);
+
   sheetToggle.addEventListener("click", () => {
-    if (suppressClick) return;
+    if (suppressClick || window.innerWidth >= 960) return;
     const next = sheetMode === "half" ? "expanded" : sheetMode === "expanded" ? "collapsed" : "half";
     setSheetState(next);
   });
@@ -529,6 +582,7 @@ export function focusCoordinatesOnMap(lat, lon) {
 }
 
 export function lockRouteDirectionOnMap(lock) {
+  clearPlanPreview(false);
   state.routeLock = lock;
   activePoleId = null;
   state.selectedStop = null;
@@ -562,6 +616,99 @@ export function lockRouteDirectionOnMap(lock) {
 export function clearRouteDirectionLock() {
   state.routeLock = null;
   renderLockOverlay();
+}
+
+export function clearPlanPreview(hideBanner = true) {
+  activePlanPreview = null;
+  if (planPreviewGroup) planPreviewGroup.clearLayers();
+  if (hideBanner && !state.routeLock) {
+    const banner = document.getElementById("map-lock-banner");
+    if (banner) banner.style.display = "none";
+  }
+}
+
+export function previewPlanOnMap(payload) {
+  if (!map || !planPreviewGroup || !payload) return;
+  state.routeLock = null;
+  if (lockLayerGroup) lockLayerGroup.clearLayers();
+  planPreviewGroup.clearLayers();
+  activePlanPreview = payload;
+
+  const segments = Array.isArray(payload.segments) ? payload.segments : [];
+  const waypoints = Array.isArray(payload.waypoints) ? payload.waypoints : [];
+  const allPts = [];
+
+  segments.forEach((seg) => {
+    if (!Array.isArray(seg.points) || seg.points.length < 2) return;
+    const latlngs = seg.points
+      .filter((pt) => Number.isFinite(pt[0]) && Number.isFinite(pt[1]))
+      .map((pt) => {
+        allPts.push([pt[0], pt[1]]);
+        return [pt[0], pt[1]];
+      });
+    if (latlngs.length < 2) return;
+    const isWalk = seg.kind === "walk";
+    const color = isWalk ? "#6b7280" : safeHexColor(seg.color, "#1d4ed8");
+    L.polyline(latlngs, {
+      color,
+      weight: isWalk ? 3.5 : 5,
+      dashArray: isWalk ? "6, 8" : null,
+      opacity: isWalk ? 0.8 : 0.92,
+    }).addTo(planPreviewGroup);
+  });
+
+  waypoints.forEach((wp) => {
+    if (!Number.isFinite(wp.lat) || !Number.isFinite(wp.lon)) return;
+    allPts.push([wp.lat, wp.lon]);
+    const bg =
+      wp.role === "origin"
+        ? "#059669"
+        : wp.role === "dest"
+        ? "#dc2626"
+        : safeHexColor(wp.color, "#111315");
+    L.marker([wp.lat, wp.lon], {
+      icon: L.divIcon({
+        className: "",
+        html: `<div class="plan-preview-pin" style="background:${bg};">${escapeHtml(wp.badge || "●")}</div>`,
+        iconSize: [null, 26],
+        iconAnchor: [14, 13],
+      }),
+      zIndexOffset: wp.role === "origin" || wp.role === "dest" ? 960 : 880,
+    })
+      .bindTooltip(escapeHtml(wp.label || ""), { direction: "top" })
+      .addTo(planPreviewGroup);
+  });
+
+  setSheetState("collapsed");
+  const banner = document.getElementById("map-lock-banner");
+  if (banner) {
+    banner.style.display = "flex";
+    banner.innerHTML = `
+      <div style="min-width:0;">
+        <div style="font-weight:800;">路線預覽：${escapeHtml(payload.title || "規劃方案")}</div>
+        <div style="font-size:12px;opacity:0.88;">${escapeHtml(payload.subtitle || "實線為乘車段・虛線為步行轉乘段")}</div>
+      </div>
+      <div style="display:flex;gap:6px;flex-shrink:0;">
+        <button id="btn-back-to-plan" class="btn btn-primary btn-sm" type="button">返回方案</button>
+        <button id="btn-clear-preview" class="btn btn-sm" style="background:rgba(255,255,255,0.18);color:#fff;" type="button">✕</button>
+      </div>
+    `;
+    banner.querySelector("#btn-clear-preview")?.addEventListener("click", () => clearPlanPreview(true));
+    banner.querySelector("#btn-back-to-plan")?.addEventListener("click", () => {
+      document.querySelector('.nav-btn[data-tab="bus"]')?.click();
+    });
+  }
+
+  if (allPts.length >= 2) {
+    const fit = () => {
+      map.invalidateSize();
+      map.fitBounds(allPts, { paddingTopLeft: [44, 150], paddingBottomRight: [44, 80], maxZoom: 16 });
+    };
+    fit();
+    setTimeout(fit, 260);
+  } else if (allPts.length === 1) {
+    map.setView(allPts[0], 16);
+  }
 }
 
 function renderLockOverlay() {
@@ -683,9 +830,9 @@ function renderStopsSheet() {
               .join("")}
           </div>
           <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;">
-            <a class="btn btn-dark btn-sm" href="${buildWalkNavUrl(pole.lat, pole.lon, pole.name)}" target="_blank" rel="noopener">🧭 導航去這根站牌</a>
-            <button class="btn btn-soft btn-sm js-pole-direct" data-pole="${escapeHtml(pole.pole_id)}" type="button">🔀 從這站去哪裡</button>
-            <button class="btn btn-outline btn-sm js-pole-food" data-pole="${escapeHtml(pole.pole_id)}" type="button">🍜 站旁美食</button>
+            <a class="btn btn-dark btn-sm" href="${buildWalkNavUrl(pole.lat, pole.lon, pole.name)}" target="_blank" rel="noopener">${iconSvg("locate", 14)} 步行導航</a>
+            <button class="btn btn-soft btn-sm js-pole-direct" data-pole="${escapeHtml(pole.pole_id)}" type="button">${iconSvg("route", 14)} 從這站規劃</button>
+            <button class="btn btn-outline btn-sm js-pole-food" data-pole="${escapeHtml(pole.pole_id)}" type="button">${iconSvg("utensils", 14)} 站旁美食</button>
           </div>
         </div>
       `;

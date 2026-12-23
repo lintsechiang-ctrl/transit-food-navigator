@@ -201,9 +201,31 @@ export function pricePerPerson(place) {
   return null;
 }
 
+/**
+ * Did the user mark this shop as closed? The same shop has another key when it comes from another
+ * source (Google / free map), so the same name within about 80 m counts too.
+ */
+export function isMarkedClosed(place, key, notes) {
+  if (!notes) return false;
+  if (notes[key]?.closed) return true;
+  const name = normName(place.name);
+  return Object.values(notes).some((n) => {
+    if (!n?.closed || n.lat == null || place.lat == null || normName(n.name) !== name) return false;
+    const dy = (n.lat - place.lat) * 111320;
+    const dx = (n.lon - place.lon) * 111320 * Math.cos((place.lat * Math.PI) / 180);
+    return Math.hypot(dx, dy) <= 80;
+  });
+}
+
 export const AVOID_REASON = "你標記不再回訪";
 
 export const GOOGLE_CLOSED_REASON = "Google 標示永久歇業";
+
+/** OSM shop that Overture Maps (a fresher free map) can't find nearby, or marks closed. */
+export const FREE_MAP_CLOSED_REASON = {
+  missing: "其他免費地圖找不到，可能已歇業",
+  closed: "其他免費地圖標示已歇業",
+};
 
 export const CLOSURE_REASON = {
   closed: "評論說可能已歇業",
@@ -215,7 +237,7 @@ export const CLOSURE_REASON = {
 export function closureReason(place) {
   if (place.closure_flag?.source === "google") return GOOGLE_CLOSED_REASON;
   if (place.business_status === "CLOSED_TEMPORARILY") return "Google 標示暫停營業";
-  return CLOSURE_REASON[place.closure_flag?.level] || null;
+  return CLOSURE_REASON[place.closure_flag?.level] || FREE_MAP_CLOSED_REASON[place.maybe_closed] || null;
 }
 
 /** Why a place does not fit the mode (empty array = it fits). */
@@ -283,7 +305,9 @@ export function rankPlaces(
 ) {
   const favorites = personal?.favorites || new Set();
   const eatenDays = personal?.eatenDays || new Map();
-  const rows = places.map((place) => {
+  const keyFor = (p) => (keyOf ? keyOf(p) : p.place_id);
+  const listed = places.filter((p) => !isMarkedClosed(p, keyFor(p), personal?.notes));
+  const rows = listed.map((place) => {
     const info = openInfo(place, mow);
     const reasons = hasGoogleData && mode !== "all" ? mismatchReasons(place, mode, info) : [];
     if (openOnly && info.state === "closed" && !reasons.includes("現在沒營業")) {
@@ -299,7 +323,7 @@ export function rankPlaces(
     // Only names the user chose to hide (no built-in chain list)
     const chain = matchesKeywords(place.name, extraHidden);
     if (chain) reasons.unshift("你設定隱藏的店");
-    const key = keyOf ? keyOf(place) : place.place_id;
+    const key = keyFor(place);
     if (personal?.notes?.[key]?.avoid) reasons.unshift(AVOID_REASON);
     const days = eatenDays.has(key) ? eatenDays.get(key) : null;
     return {
@@ -336,5 +360,5 @@ export function rankPlaces(
 
   const matched = rows.filter((r) => !r.reasons.length).sort(sorter);
   const others = rows.filter((r) => r.reasons.length).sort(sorter);
-  return { matched, others };
+  return { matched, others, markedClosed: places.length - listed.length };
 }

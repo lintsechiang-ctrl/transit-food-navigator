@@ -23,10 +23,11 @@ AREA = {"id": "a1", "name": "公司", "lat": 25.0420, "lon": 121.5080, "seen": {
 DAY = 86400
 
 
-def place(pid: str, reviews: int, dlat: float = 0.001, status: str = "OPERATIONAL") -> dict:
+def place(pid: str, reviews: int, dlat: float = 0.001, status: str = "OPERATIONAL", address: str = "100台灣臺北市中正區測試路 1 號") -> dict:
     return {
         "id": pid,
         "displayName": {"text": f"店{pid}"},
+        "formattedAddress": address,
         "location": {"latitude": AREA["lat"] + dlat, "longitude": AREA["lon"]},
         "userRatingCount": reviews,
         "rating": 4.5,
@@ -39,12 +40,12 @@ def fresh_area() -> dict:
 
 
 class DetectionTests(unittest.TestCase):
-    def test_baseline_reports_only_near_zero_reviews_and_text_hits(self) -> None:
+    def test_baseline_reports_only_text_hits(self) -> None:
         state: dict = {"areas": {}, "shops": {}}
         area = fresh_area()
         found = {"old": place("old", 900), "tiny": place("tiny", 3), "promo": place("promo", 40)}
         reported = ns.apply_scan_results(state, area, found, {"promo"}, now=1000 * DAY)
-        self.assertEqual(sorted(reported), ["promo", "tiny"])
+        self.assertEqual(sorted(reported), ["promo"])
         self.assertEqual(set(area["seen"]), {"old", "tiny", "promo"})
         self.assertTrue(area["baseline_at"])
 
@@ -58,9 +59,45 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(reported, ["new"])
         self.assertEqual(state["shops"]["new"]["reason"], "最近才出現在地圖上")
 
+    def test_prank_pins_wait_until_credible(self) -> None:
+        state: dict = {"areas": {}, "shops": {}}
+        area = fresh_area()
+        area["baseline_at"] = 1
+        vague = "110台灣臺北市信義區"
+        pins = {
+            "zero": place("zero", 0),
+            "one": place("one", 1),
+            "vague": place("vague", 9, address=vague),
+            "road": place("road", 9, address="110台灣臺北市信義區松壽路"),
+        }
+        self.assertEqual(ns.apply_scan_results(state, area, pins, {"zero"}, now=1000 * DAY), [])
+        self.assertEqual(ns.apply_scan_results(state, area, {"zero": place("zero", 5)}, set(), now=1003 * DAY), ["zero"])
+
+    def test_street_number_detection(self) -> None:
+        for addr in ("110台灣臺北市信義區松壽路12號5F", "3樓, No. 12號松高路信義區臺北市台灣 110420", "2 Songshou road, 信義區臺北市台灣 110"):
+            self.assertTrue(ns._has_street_number(addr), addr)
+        for addr in ("", "110台灣臺北市信義區", "松壽路信義區臺北市台灣 110"):
+            self.assertFalse(ns._has_street_number(addr), addr)
+
+    def test_shops_from_older_rules_are_dropped(self) -> None:
+        ok = {"area_id": "a1", "address": "測試路 1 號", "review_count": 40, "reason": "搜尋「新開幕」找到"}
+        state = {
+            "areas": {"a1": {**AREA, "seen": {"guess": 1, "late": 1, "ok": 1}}},
+            "shops": {
+                "guess": {**ok, "reason": "評論很少（20 則），可能剛開幕"},
+                "late": {**ok, "review_count": 0, "reason": "最近才出現在地圖上"},
+                "ok": ok,
+            },
+        }
+        self.assertTrue(ns._drop_unreliable_shops(state))
+        self.assertEqual(list(state["shops"]), ["ok"])
+        self.assertEqual(set(state["areas"]["a1"]["seen"]), {"guess", "ok"})
+        self.assertFalse(ns._drop_unreliable_shops(state))
+
     def test_reported_shop_is_updated_not_repeated(self) -> None:
         state: dict = {"areas": {}, "shops": {}}
         area = fresh_area()
+        area["baseline_at"] = 1
         ns.apply_scan_results(state, area, {"tiny": place("tiny", 3)}, set(), now=1000 * DAY)
         reported = ns.apply_scan_results(state, area, {"tiny": place("tiny", 25)}, set(), now=1001 * DAY)
         self.assertEqual(reported, [])
@@ -119,7 +156,7 @@ class ServiceTests(unittest.TestCase):
 
     def test_lazy_scan_runs_once_per_interval(self) -> None:
         self.svc.add_area("公司", AREA["lat"], AREA["lon"])
-        fetch = mock.Mock(return_value=({"tiny": place("tiny", 2)}, set()))
+        fetch = mock.Mock(return_value=({"tiny": place("tiny", 5)}, {"tiny"}))
         with mock.patch.object(ns, "_fetch_area_places", fetch):
             first = self.svc.get_new_shops()
             second = self.svc.get_new_shops()

@@ -44,10 +44,32 @@ export const state = {
   pinPending: false,
   primaryApiUrl: loadSavedApiUrl("twtf_primary_api"),
   secondaryApiUrl: loadSavedApiUrl("twtf_secondary_api"),
-  activeBackend: "same_origin", // "primary" | "secondary" | "fallback" | "same_origin"
+  // The other host as told by this site's own backend (/api/health peer_url): used automatically
+  // when this site's backend stops answering and no host was set by hand.
+  peerApiUrl: loadSavedApiUrl("twtf_peer_api"),
+  activeBackend: "same_origin", // "primary" | "secondary" | "fallback" | "same_origin" | "peer"
   primaryDownUntil: 0,
   secondaryDownUntil: 0,
+  originDownUntil: 0,
 };
+
+/** Remember the other host announced by this site's own backend (only https, never this site). */
+export function rememberPeerApiUrl(raw) {
+  let normalized = "";
+  try {
+    normalized = normalizePrimaryApiUrl(raw);
+  } catch {
+    return;
+  }
+  if (!normalized.startsWith("https://") || normalized === window.location.origin) return;
+  if (normalized === state.peerApiUrl) return;
+  state.peerApiUrl = normalized;
+  try {
+    localStorage.setItem("twtf_peer_api", normalized);
+  } catch {
+    /* ignore storage error */
+  }
+}
 
 export function setPrimaryApiUrl(raw) {
   const normalized = normalizePrimaryApiUrl(raw);
@@ -304,7 +326,14 @@ export async function apiFetch(path, options = {}) {
       chain.push({ slot: "secondary", base: state.secondaryApiUrl, downProp: "secondaryDownUntil" });
     }
   }
-  if (!seenBases.has(origin)) {
+  const peer = state.peerApiUrl;
+  if (!hasCustomNodes && peer && peer !== origin) {
+    // No host set by hand: this site first, then the other host it told us about
+    if (now >= state.originDownUntil) {
+      chain.push({ slot: "same_origin", base: origin, downProp: "originDownUntil" });
+    }
+    chain.push({ slot: "peer", base: peer, downProp: null });
+  } else if (!seenBases.has(origin)) {
     chain.push({ slot: hasCustomNodes ? "fallback" : "same_origin", base: origin, downProp: null });
   } else if (!chain.length) {
     // All configured nodes are in cooldown and current origin was one of them: retry current origin
@@ -333,11 +362,13 @@ export async function apiFetch(path, options = {}) {
         ? await fetchWithTimeout(url, { ...options, headers }, LAST_NODE_TIMEOUT_MS)
         : await fetchWithTimeout(url, { ...options, headers }, timeoutMs);
       const parsed = await candidate.json().catch(() => null);
+      // Every API answer is JSON: a non-JSON error page (gateway, hosting 404) means the backend is gone
       const isGatewayDown =
         !isLast &&
         (candidate.status === 502 ||
           candidate.status === 504 ||
-          (candidate.status === 503 && (!parsed || typeof parsed.ok !== "boolean")));
+          (candidate.status === 503 && (!parsed || typeof parsed.ok !== "boolean")) ||
+          (!parsed && candidate.status >= 400));
       if (!isGatewayDown) {
         resp = candidate;
         data = parsed || { ok: false, error: `HTTP ${candidate.status}` };

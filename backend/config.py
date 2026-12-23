@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import gzip
 import json
 import logging
 import os
@@ -90,7 +91,14 @@ GCP_PROJECT_ID: str = os.getenv("GCP_PROJECT_ID", "").strip()
 BILLING_EXPORT_DATASET: str = os.getenv("BILLING_EXPORT_DATASET", "billing_export").strip()
 # The other host, tried by the app when THIS host's free-quota share is spent. The home PC's peer
 # is Cloud Run; Cloud Run has none unless PEER_API_URL is set (the home PC sits behind Tailscale).
-PEER_API_URL: str = os.getenv("PEER_API_URL", "" if (os.getenv("K_SERVICE") or _env_bool("USE_FIRESTORE")) else CLOUD_RUN_URL).strip().rstrip("/")
+# The cloud learns the home PC's public address from HOME_PUBLIC_URL (synced by deploy_cloud.ps1),
+# so a page opened on the cloud can move to the home PC when the cloud stops answering.
+HOME_PUBLIC_URL: str = os.getenv("HOME_PUBLIC_URL", "").strip().rstrip("/")
+PEER_API_URL: str = os.getenv(
+    "PEER_API_URL", HOME_PUBLIC_URL if (os.getenv("K_SERVICE") or _env_bool("USE_FIRESTORE")) else CLOUD_RUN_URL
+).strip().rstrip("/")
+# Free-trial end date shown in settings (YYYY-MM-DD, from the Console billing overview); optional
+FREE_TRIAL_ENDS: str = os.getenv("FREE_TRIAL_ENDS", "").strip()
 
 _DEFAULT_CORS_ORIGINS = ",".join(
     o
@@ -303,6 +311,30 @@ class CacheStore:
             self._mem.move_to_end(key)
         self._evict_mem_locked(time.time() if now is None else now)
 
+    # Firestore rejects arrays nested directly in arrays (hours.spans, timetable stops ...)
+    # and indexes every leaf (40,000 entries per document). Store the value as one JSON
+    # string instead, gzip'd bytes when large (bytes fields are not expanded or indexed).
+    _FS_GZIP_MIN_BYTES = 2048
+    _FS_MAX_BYTES = 1_000_000  # Firestore documents are capped at 1 MiB
+
+    @classmethod
+    def _encode_firestore_value(cls, value: Any) -> dict[str, Any] | None:
+        raw = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(raw) < cls._FS_GZIP_MIN_BYTES:
+            return {"value_json": raw.decode("utf-8")}
+        packed = gzip.compress(raw, compresslevel=6)
+        if len(packed) > cls._FS_MAX_BYTES:
+            return None
+        return {"value_gz": packed}
+
+    @staticmethod
+    def _decode_firestore_value(data: dict[str, Any]) -> Any:
+        if data.get("value_gz") is not None:
+            return json.loads(gzip.decompress(bytes(data["value_gz"])).decode("utf-8"))
+        if data.get("value_json") is not None:
+            return json.loads(data["value_json"])
+        return data.get("value")  # documents written before 2026/12/21
+
     @staticmethod
     def _safe_doc_id(key: str) -> str:
         return "".join(ch if ch.isalnum() or ch in ("-", "_", ".") else "_" for ch in key)[:240]
@@ -337,7 +369,7 @@ class CacheStore:
                     data = doc.to_dict() or {}
                     exp = float(data.get("expires_at", 0))
                     if exp > now:
-                        val = data.get("value")
+                        val = self._decode_firestore_value(data)
                         with self._lock:
                             self._mem_put_locked(key, exp, val)
                         return val
@@ -362,13 +394,17 @@ class CacheStore:
 
         if self._firestore_client is not None:
             try:
+                encoded = self._encode_firestore_value(value)
+                if encoded is None:
+                    logging.getLogger(__name__).warning("Cache value too large for Firestore, memory only: %s", key)
+                    return
                 self._firestore_client.collection(FIRESTORE_COLLECTION).document(
                     self._safe_doc_id(key)
                 ).set(
                     {
                         "expires_at": exp,
                         "expire_at": datetime.fromtimestamp(exp, timezone.utc),
-                        "value": value,
+                        **encoded,
                         "updated_at": time.time(),
                     },
                     timeout=5.0,

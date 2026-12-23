@@ -241,5 +241,47 @@ class ChargeStopTests(unittest.TestCase):
         self.assertTrue(pb.places_budget.try_consume(0))
 
 
+class ServiceCostTests(unittest.TestCase):
+    """All services this month: free tier, free-trial credit and what is really owed."""
+
+    def test_free_tier_trial_and_owed_are_split(self) -> None:
+        rows = [
+            {"service": "Cloud Run", "cost": "3.2564", "trial": "-0.0239", "free_tier": "-3.2325", "currency": "TWD"},
+            {"service": "Artifact Registry", "cost": "0.0001", "trial": "-0.0001", "free_tier": "0"},
+            {"service": "Places API (New)", "cost": "0", "trial": "0", "free_tier": "0"},
+        ]
+        out = be.summarize_services(rows)
+        self.assertEqual(out["currency"], "TWD")
+        self.assertAlmostEqual(out["beyond_free"], 0.024, places=4)
+        self.assertAlmostEqual(out["trial_used"], 0.024, places=4)
+        self.assertEqual(out["owed"], 0.0)
+        self.assertTrue(out["beyond_alert"])
+        self.assertFalse(out["owed_alert"])
+        self.assertEqual([r["service"] for r in out["rows"]], ["Cloud Run", "Artifact Registry"])
+
+    def test_all_within_free_tier_raises_nothing(self) -> None:
+        out = be.summarize_services([{"service": "Cloud Run", "cost": "1.5", "trial": "0", "free_tier": "-1.5"}])
+        self.assertFalse(out["beyond_alert"])
+        self.assertFalse(out["owed_alert"])
+        self.assertEqual(out["beyond_free"], 0.0)
+
+    def test_cost_not_covered_by_any_credit_is_owed(self) -> None:
+        out = be.summarize_services([{"service": "Cloud Run", "cost": "2", "trial": "-0.5", "free_tier": "-1"}])
+        self.assertTrue(out["owed_alert"])
+        self.assertAlmostEqual(out["owed"], 0.5)
+
+    def test_query_covers_every_service(self) -> None:
+        q = be.build_services_query("p", "billing_export", datetime(2026, 12, 1, tzinfo=be.TAIPEI_TZ))
+        self.assertNotIn("places", q.lower())
+        self.assertIn("GROUP BY service", q)
+        self.assertIn("type = 'PROMOTION'", q)
+
+    def test_trial_end_date_is_added_to_the_cached_bill(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(be, "_cached", {"status": "ok"}), mock.patch.object(be, "_next_refresh", float("inf")),                 mock.patch.object(be.config, "FREE_TRIAL_ENDS", "2027-03-01"), mock.patch.dict(os.environ, {"BILLING_EXPORT": "1"}):
+            self.assertEqual(be.get_billing_usage()["trial_ends"], "2027-03-01")
+
+
 if __name__ == "__main__":
     unittest.main()
