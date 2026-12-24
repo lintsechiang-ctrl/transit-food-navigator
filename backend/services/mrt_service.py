@@ -6,7 +6,7 @@ import json
 import logging
 import re
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 import requests
@@ -15,10 +15,23 @@ from backend.config import DATA_DIR
 from backend.geo import estimate_walk_minutes, haversine_m
 from backend.services.bus_service import bus_service
 from backend.services.tdx_service import tdx_service
+from backend.services.transit_timetable import service_time, to_clock, transit_timetables
 
 logger = logging.getLogger(__name__)
 
+TAIPEI_TZ = timezone(timedelta(hours=8))
+
 CODE_NUM_RE = re.compile(r"^([A-Za-z_]+?)(\d+)([A-Za-z]?)$")
+
+def code_order(code: str) -> tuple[int, int, str]:
+    """Order along a line: O1 < O2 < … < O14 < OT1; R4 < R4A < R5; RK1 after R24; C20 < C21A < C21."""
+    m = CODE_NUM_RE.match(code)
+    if not m:
+        return (9, 999, code)
+    if code == "C21A":  # 內惟藝術中心 was opened between C20 and C21
+        return (1, 20, "Z")
+    return (len(m.group(1)), int(m.group(2)), m.group(3).upper())
+
 
 LINE_COLORS: dict[str, str] = {
     "BL": "#0070bd",
@@ -32,7 +45,20 @@ LINE_COLORS: dict[str, str] = {
     "KR_R": "#e3002c",
     "KR_O": "#f39800",
     "KL_C": "#6eb92b",
+    "LB": "#79bde8",
+    "V": "#d0607a",
+    "K": "#a08c4a",
 }
+
+# Branches leaving a line's main sequence: (system, line) -> [(junction code, branch codes outward)].
+# Trains of the "through" branches run on past the junction; the others are shuttles.
+LINE_BRANCHES: dict[tuple[str, str], list[tuple[str, list[str], bool]]] = {
+    ("TRTC", "O"): [("O12", ["O50", "O51", "O52", "O53", "O54"], True)],  # 蘆洲
+    ("TRTC", "G"): [("G03", ["G03A"], False)],  # 小碧潭
+    ("TRTC", "R"): [("R22", ["R22A"], False)],  # 新北投
+    ("NTDLRT", "V"): [("V09", ["V28", "V27", "V26"], True)],  # 淡海輕軌藍海線
+}
+TAIPEI_SYSTEMS = ("TRTC", "NTDLRT", "NTALRT")  # planned together as one network
 
 SYSTEM_META: list[dict[str, str]] = [
     {"id": "TRTC", "name": "台北捷運"},
@@ -40,6 +66,8 @@ SYSTEM_META: list[dict[str, str]] = [
     {"id": "TMRT", "name": "台中捷運"},
     {"id": "KRTC", "name": "高雄捷運"},
     {"id": "KLRT", "name": "高雄輕軌"},
+    {"id": "NTDLRT", "name": "淡海輕軌"},
+    {"id": "NTALRT", "name": "安坑輕軌"},
 ]
 
 
@@ -156,28 +184,17 @@ class MrtService:
         for (sys_id, line_id), entries in by_line.items():
             adj: dict[str, list[tuple[str, int]]] = {}
             by_code = {code: st for _, _, code, st in entries}
-            main_entries = sorted((n, code, st) for n, sfx, code, st in entries if not sfx and not (sys_id == "TRTC" and line_id == "O" and n >= 50))
-            for i in range(len(main_entries) - 1):
-                _, c1, s1 = main_entries[i]
-                _, c2, s2 = main_entries[i + 1]
-                link(adj, sys_id, c1, s1, c2, s2)
-
-            # Branch spur codes (e.g. G03A -> G03, R22A -> R22) connect only to their base code
-            for num, sfx, code, st in entries:
-                if sfx:
-                    base_hit = next((c for n, s2, c, _ in entries if n == num and not s2), None)
-                    if base_hit and base_hit in by_code:
-                        link(adj, sys_id, base_hit, by_code[base_hit], code, st)
-
-            # TRTC Orange Line Luzhou branch (O50..O54) branches from O12 Daqiaotou
-            if sys_id == "TRTC" and line_id == "O":
-                luzhou = sorted((n, code, st) for n, sfx, code, st in entries if not sfx and n >= 50)
-                if luzhou and "O12" in by_code:
-                    link(adj, sys_id, "O12", by_code["O12"], luzhou[0][1], luzhou[0][2])
-                    for i in range(len(luzhou) - 1):
-                        _, c1, s1 = luzhou[i]
-                        _, c2, s2 = luzhou[i + 1]
-                        link(adj, sys_id, c1, s1, c2, s2)
+            branches = LINE_BRANCHES.get((sys_id, line_id), [])
+            branch_codes = {c for _, codes, _ in branches for c in codes}
+            # Outside Taipei a suffix is a later infill station (R4 < R4A < R5) and a longer prefix an
+            # extension past the end (O14 < OT1, R24 < RK1); Taipei's suffix codes are branches.
+            main_codes = sorted((code for _, _, code, _ in entries if code not in branch_codes), key=code_order)
+            for c1, c2 in zip(main_codes, main_codes[1:]):
+                link(adj, sys_id, c1, by_code[c1], c2, by_code[c2])
+            for junction, codes, _ in branches:
+                chain = [c for c in [junction, *codes] if c in by_code]
+                for c1, c2 in zip(chain, chain[1:]):
+                    link(adj, sys_id, c1, by_code[c1], c2, by_code[c2])
 
             self._line_adj[(sys_id, line_id)] = adj
 
@@ -232,6 +249,74 @@ class MrtService:
                 if st and st["name"] not in names:
                     names.append(st["name"])
             out.append({"next_code": nbr, "reach": seen, "terminals": names})
+        return out
+
+    def train_service(
+        self, sys_id: str, line_id: str, code: str, to_code: str, minute: int, day_bit: int
+    ) -> Optional[dict[str, Any]]:
+        """Official first / last train at `code` going as far as `to_code`; None when nothing is published.
+
+        {"first", "last", "ok", "dest"} in minutes of the service day. A station the operator left out borrows
+        its neighbour's times.
+        """
+        adj = self._line_adj.get((sys_id, line_id)) or {}
+        metro = transit_timetables.metro
+        if not metro.has_line(sys_id, adj):
+            return None
+
+        far = (0, "")  # longest run: its destination is the usual headsign
+
+        def usable(at: str, via: str = "") -> list[tuple[Optional[int], int]]:
+            nonlocal far
+            out = []
+            for dest, dest_name, first, last in metro.rows(sys_id, at, day_bit):
+                if line_id == "KL_C":  # circular: every train passes every station
+                    out.append((first, last))
+                    continue
+                path = self._shortest_line_path(sys_id, line_id, at, dest) or []
+                if to_code in path and (not via or via in path):
+                    out.append((first, last))
+                    far = max(far, (len(path), dest_name))
+            return out
+
+        hits = usable(code)
+        if not hits:
+            for nbr, sec in adj.get(code, []):
+                hits += [(f + round(sec / 60) if f is not None else None, e + round(sec / 60)) for f, e in usable(nbr, code)]
+        if not hits:
+            return None
+        firsts = [f for f, _ in hits if f is not None]
+        first, last = (min(firsts) if firsts else 6 * 60), max(e for _, e in hits)
+        return {"first": first, "last": last, "ok": first <= minute <= last, "dest": far[1]}
+
+    def first_last_trains(self, sys_id: str, st: dict[str, Any], now: Optional[datetime] = None) -> list[dict[str, Any]]:
+        """Today's first and last train per line and direction of one station."""
+        minute, day_bit = service_time(now or datetime.now(TAIPEI_TZ))
+        out: list[dict[str, Any]] = []
+        for c in st.get("codes", []):
+            line_id = c["line"]
+            base = {"line_id": line_id, "line_color": LINE_COLORS.get(line_id, c.get("color") or "#0b8f83")}
+            if line_id == "KL_C":
+                rows = transit_timetables.metro.rows(sys_id, c["code"], day_bit)
+                if rows:
+                    first, last = min(r[2] for r in rows if r[2] is not None), max(r[3] for r in rows)
+                    out.append({**base, "dest": "環狀線（兩個方向）", "first": to_clock(first), "last": to_clock(last),
+                                "gone": minute > last, "minutes_left": last - minute})
+                continue
+            for d in self._station_directions(sys_id, line_id, c["code"]):
+                ends: list[tuple[str, dict[str, Any]]] = []
+                for name in d["terminals"]:
+                    end_code = self._line_name_to_code.get((sys_id, line_id, name), "")
+                    svc = self.train_service(sys_id, line_id, c["code"], end_code, minute, day_bit)
+                    if svc:
+                        ends.append((name, svc))
+                if not ends:  # e.g. 新北投: the shuttle only goes to the junction
+                    svc = self.train_service(sys_id, line_id, c["code"], d["next_code"], minute, day_bit)
+                    if svc and svc["dest"]:
+                        ends.append((svc["dest"], svc))
+                for name, svc in ends:
+                    out.append({**base, "dest": name, "first": to_clock(svc["first"]), "last": to_clock(svc["last"]),
+                                "gone": minute > svc["last"], "minutes_left": svc["last"] - minute})
         return out
 
     def _group_arrivals(
@@ -444,7 +529,7 @@ class MrtService:
 
         # Nearby Greater Taipei bus stops (for TRTC & northern TYMC stations)
         nearby_bus_stops: list[dict[str, Any]] = []
-        if sys_id in ("TRTC", "TYMC") and 24.8 <= st["lat"] <= 25.3:
+        if sys_id in (*TAIPEI_SYSTEMS, "TYMC") and 24.8 <= st["lat"] <= 25.3:
             try:
                 nearby_bus_stops = bus_service.get_nearby_physical_stops(
                     st["lat"], st["lon"], radius_m=280.0, limit=12
@@ -459,6 +544,7 @@ class MrtService:
             "tdx_error": tdx_error,
             "arrivals": arrivals,
             "line_groups": line_groups,
+            "first_last": self.first_last_trains(sys_id, st),
             "nearby_bus_stops": nearby_bus_stops,
         }
 

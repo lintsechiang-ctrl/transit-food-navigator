@@ -361,3 +361,26 @@ test("groupShopsByArea splits shops per watch area and keeps original indexes", 
   assert.equal(newShopsGroup.validAreaFilter("removed", groups), "all");
   assert.equal(newShopsGroup.validAreaFilter(null, groups), "all");
 });
+
+test("scheduled buses keep their timetable label, also after a transfer", async () => {
+  const { legEta } = await import("../frontend/js/plan-format.js");
+  const eta = { seconds: 1800, status: "timetable", label: "14:35 班表" };
+  assert.equal(legEta({ eta }, { reach_min: 12 }, true).label, eta.label);
+});
+
+test("disruption notices: only the systems in the plans, escaped", async () => {
+  const { planSystems, transitAlertsHtml } = await import("../frontend/js/transit-alerts.js");
+  const plans = [{ legs: [{ type: "walk" }, { type: "mrt", segments: [{ system: "NTDLRT" }, { system: "TRTC" }] }, { type: "intercity_rail", mode: "TRA" }] }];
+  assert.deepEqual(planSystems(plans), ["NTDLRT", "TRA", "TRTC"]);
+  assert.match(transitAlertsHtml([{ system_name: "台鐵", title: "<b>" }]), /&lt;b&gt;/);
+  assert.equal(transitAlertsHtml([]), "");
+});
+
+test("right side of the road: checked by the next stop, wrong side only when it differs", async () => {
+  const { sideCheckHtml } = await import("../frontend/js/plan-format.js");
+  assert.match(sideCheckHtml("乙", "甲"), /站錯邊/);
+  assert.doesNotMatch(sideCheckHtml("乙", "乙"), /站錯邊/);
+  assert.match(sideCheckHtml("<b>", ""), /&lt;b&gt;/);
+  assert.match(sideCheckHtml("乙", "", "923"), /923 的下一站/);
+  assert.equal(sideCheckHtml("", "甲"), "");
+});

@@ -11,7 +11,7 @@
 2. Gemini 金鑰應來自「沒綁帳單」的 AI Studio 專案；不要建議使用 AI Pro 的 Cloud 抵免額（需綁帳單、預付）。
 3. 用模擬資料在瀏覽器測試時，店名標「【測試資料】」、地址用「測試路 N 號」，測完清掉 localStorage。
 4. 不要叫使用者在 GCP / Firebase 按「升級」。不要在回覆中重複 `.env` 或部署指令檔裡的金鑰。
-5. 修改前端檔案後，要提高 `frontend/sw.js` 的 `CACHE_NAME` 版本（目前 v68；`styles.css?v=68` 也要一起改）。
+5. 修改前端檔案後，要提高 `frontend/sw.js` 的 `CACHE_NAME` 版本（目前 v70；`styles.css?v=70` 也要一起改）。
 6. 後端要能在 Python 3.12 執行（Docker 用 3.12，本機是 3.14）。
 
 ## 架構
@@ -28,9 +28,16 @@
   - `planner_service.py`：多元轉乘規劃（直達、捷運、公車↔捷運、公車↔公車），
     採用官方捷運站間時間與轉乘步行時間（`backend/data/mrt_travel_times.json`），
     服務時間（v65）：`plan_trip` 用 contextvar `_plan_clock`（出發時刻、是否指定時間）；`_usable_routes(routes, 到站分鐘)` 以 `bus_service.runs_at()`（首末班＋到該站車程，假日另計）濾掉收班路線，
-    指定時間時把即時到站換成「約每 N 分」、不帶車號；捷運段超出約 06:00–24:00 的方案由 `_plan_runs` 剔除並回 `service_notice`。每段 `reach_min`＝出發後幾分鐘到站，前端 `legEta()` 用它把轉乘站倒數改成「到站後 N 分」。
+    指定時間時把即時到站換成「約每 N 分」、不帶車號；捷運每一段（含轉乘）由 `_plan_runs`／`_metro_leg_runs` 用官方首末班車檢查（v69；淡海、安坑沒有官方資料才用約 06:00–24:00）並回 `service_notice`。每段 `reach_min`＝出發後幾分鐘到站，前端 `legEta()` 用它把轉乘站倒數改成「到站後 N 分」。
     `_bus_reachable_hubs()` 依公車路線自動找轉乘站，`_select_diverse_plans()` 控制顯示多樣性。
     起站即時倒數：班距長的路線（如 660）信任到 min(60, 班距×1.5) 分，超過才視為異常改用班距估；前端在建議路線列顯示「即時 X 分（疑似異常，依班距估約 Y 分）」。
+  - 班表（v69）：`backend/data/timetable/`（進 git，約 1.6MB，不需呼叫 TDX）＝20 縣市公車 `bus_*.json.gz`、公路客運 `bus_InterCity.json.gz`、捷運首末班與班距 `metro.json.gz`。
+    `transit_timetable.py` 讀取（服務日 03:00 換日、00:30→1470；星期遮罩一=1…日=64、假日 128；最多留 3 個檔在記憶體）。更新：`tools/build_transit_data.py`（TDX 原始檔→輸出）→ `tools/update_timetable_data.py <輸出資料夾>`，建議每月一次。
+    外縣市公車 `_with_timetable()`：有即時就用即時，否則用該站班表（ETA `status: timetable`），收班或要等超過 120 分就不列；沒有班表的路線只在 05:30–22:00 建議。TDX 下載失敗時 `_bundled_index()` 用這份站序頂上。
+    `coach_service.py`：公路／國道客運，12 公里以上的行程由 `_build_coach_plans` 列最多 3 案（車程依站距估算）。
+    `transit_alerts.py`＋`/api/transit/alerts?systems=`：捷運、高鐵、台鐵異常通知（快取 10 分，取不到時回 `unavailable`，不會說成正常）；前端 `transit-alerts.js`。
+    `MrtGraph` 節點是（車站, 服務），支線（新北投、小碧潭、蘆洲、藍海線）分開算，轉乘次數才正確；三鶯線 LB、淡海 V、安坑 K 併在雙北路網，V／K 車程為估算。
+  - 站牌分側（v70）：畫面不寫往東／往西（一般人看不懂），一律用「下一站」標示。`geo.with_next_stop()` 把 `compass.label` 改成「下一站 X」，並帶 `next`／`wrong_next`（對面那側的下一站）；`side_check()` 是單一路線的版本，前端 `sideCheckHtml()` 顯示「下一站是 X 就對了／寫的是 Y 就站錯邊」。角度仍留在 `deg`、`arrow` 給地圖用。
   - `city_transit_service.py`（v58）：雙北以外的市內完整規劃（桃園、台中、台南、高雄；`CITY_CONFIGS` 加縣市框線＋捷運系統即可擴充）。 另有 16 個只有公車的縣市（基隆、新竹市／縣、苗栗、彰化、南投、雲林、嘉義市／縣、屏東、宜蘭、花蓮、台東、澎湖、金門、馬祖，`secondary`）：框線可與四都重疊，`city_candidates` 先列四都、其餘依框面積由小到大，`detect_city` 一找到兩端附近有站牌的城市就不再下載重疊縣市；TDX 限流失敗 60 秒後重試（其他錯誤 15 分）。
     兩端落在同一縣市框內（桃園邊界兩端都有雙北站牌時仍走雙北）就改用它：`plan_trip` 不再跑雙北公車／北捷那幾段。
     靜態資料：TDX `Bus/StopOfRoute/City/{City}` 每縣市 1 次呼叫，精簡成站點表＋站序（`compact_stop_of_route`），存 `LOCAL_CACHE_DIR/city_transit/stop_of_route_{代碼}.json.gz`
@@ -170,7 +177,7 @@
   .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"
   node --test tests\frontend_unit.test.mjs
   ```
-  目前後端 358 項、前端 21 項全過（3.14 與 3.12 都過）（另有語法檢查 `node --check frontend\js\*.js` 與 `frontend\sw.js`）。
+  目前後端 375 項、前端 24 項全過（3.14 與 3.12 都過）（另有語法檢查 `node --check frontend\js\*.js` 與 `frontend\sw.js`）。
 - 改版本號：`.venv\Scripts\python.exe tools\bump_version.py`（sw.js、index.html、CLAUDE.md 一次改齊）；`tests/test_release_consistency.py` 檢查版本號、sw.js 預快取清單、`firebase.json` 與 `backend/app.py` 的 CSP 是否一致。
 - 工具：`tools/plan_probe.py [網址] [名稱篩選…]`（實測路線規劃，含高雄／台中／台南／桃園四條市內路線）。
 - 金鑰只放 `.env`（不進版本控制）。不要在回覆中重複其中的值。

@@ -172,7 +172,7 @@ class SearchTests(unittest.TestCase):
 class MetroGraphTests(unittest.TestCase):
     def test_code_order_handles_suffix_and_extension_codes(self) -> None:
         def order(codes: list[str]) -> list[str]:
-            return sorted(codes, key=ct._code_order)
+            return sorted(codes, key=ct.code_order)
 
         self.assertEqual(order(["OT1", "O14", "O2"]), ["O2", "O14", "OT1"])
         self.assertEqual(order(["RK1", "R24", "R5", "R4A", "R4"]), ["R4", "R4A", "R5", "R24", "RK1"])
@@ -261,9 +261,11 @@ class CityDetectionAndCacheTests(unittest.TestCase):
         self.assertEqual(len(idx.patterns), 2)  # route 10 both ways; the test route is dropped
         refresh.assert_called_once_with("KHH")
 
+    @mock.patch.object(ct.CityTransitService, "_bundled_index", new=lambda self, code: None)
     def test_no_credentials_no_cache_returns_none(self) -> None:
         self.assertIsNone(self.svc.get_index("TNN"))
 
+    @mock.patch.object(ct.CityTransitService, "_bundled_index", new=lambda self, code: None)
     def test_failed_download_backs_off(self) -> None:
         with mock.patch.object(
             ct.tdx_service.__class__, "is_configured", new_callable=mock.PropertyMock, return_value=True
@@ -314,6 +316,7 @@ class PlanTripCityTests(unittest.TestCase):
         self.assertTrue(all("badge" in s for s in leg["segments"]))
         self.assertNotIn("站站", " ".join(x.get("text", "") for x in metro[0]["legs"]))
 
+    @mock.patch.object(ct.CityTransitService, "_bundled_index", new=lambda self, code: None)
     def test_unavailable_bus_data_still_answers_with_notice(self) -> None:
         svc = ct.CityTransitService(cache_dir=Path(tempfile.mkdtemp()))
         planner = PlannerService()

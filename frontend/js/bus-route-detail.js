@@ -21,6 +21,7 @@ import {
   locationStatusText,
   pickLocationButtonHtml,
 } from "./location.js";
+import { sideCheckHtml } from "./plan-format.js";
 
 const FAR_STOP_M = 1500;
 const DEFAULT_CHIPS = [
@@ -156,7 +157,7 @@ export async function searchBusRoutes(q) {
             (s) => `
           <div class="route-row js-pick-stop" data-lat="${s.lat}" data-lon="${s.lon}">
             <div>
-              <div style="font-weight:700;">${escapeHtml(s.name)} <span class="dir-badge">${escapeHtml(s.compass?.arrow || "")} ${escapeHtml(s.compass?.label || "")}</span></div>
+              <div style="font-weight:700;">${escapeHtml(s.name)} <span class="dir-badge">${escapeHtml(s.compass?.label || "")}</span></div>
               <div class="meta-line">${escapeHtml(s.address || "")}</div>
               <div class="meta-line">路線：${escapeHtml((s.route_names || []).join("、"))}</div>
             </div>
@@ -309,7 +310,7 @@ function renderDirectionDetail(route, curDir, scrollNearest = false) {
             <div style="font-size:12px;font-weight:700;color:var(--ok-text);">${boardStop ? "方案的上車站" : "防走錯方向・最近正確站牌"}</div>
             <div class="stop-title" style="margin-top:2px;">
               <span>${escapeHtml(rec.name)}</span>
-              <span class="dir-badge">${escapeHtml(rec.compass?.arrow || "")} ${escapeHtml(rec.compass?.label || "")}</span>
+              <span class="dir-badge">${escapeHtml(rec.compass?.label || "")}</span>
             </div>
           </div>
           ${etaPillHtml(rec.eta)}
@@ -322,9 +323,9 @@ function renderDirectionDetail(route, curDir, scrollNearest = false) {
                 <button id="btn-far-stop-plan" class="btn btn-primary btn-sm" type="button">規劃怎麼到這個站牌</button></div>`
             : ""
         }
+        ${sideCheckHtml(rec.compass?.next, rec.compass?.wrong_next || opp?.compass?.next)}
         ${rec.next_stops?.length ? `<div class="meta-line">上車後下兩站：<strong>${escapeHtml(rec.next_stops.join(" → "))}</strong></div>` : ""}
         ${boardStop ? "" : `<div style="margin-top:6px;font-size:13.5px;font-weight:700;color:${catchColor};">${escapeHtml(rec.catch_text)}</div>`}
-        ${opp ? `<div class="meta-line" style="color:var(--danger-text);margin-top:4px;">請勿走到對向「${escapeHtml(opp.name)}」（${escapeHtml(opp.address || opp.compass?.label || "反方向")}）</div>` : ""}
         <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;">
           <a class="btn btn-primary btn-sm" href="${buildWalkNavUrl(rec.lat, rec.lon, rec.name)}" target="_blank" rel="noopener">導航去此站牌</a>
           <button id="btn-lock-on-map" class="btn btn-outline btn-sm" type="button">地圖鎖定方向</button>
@@ -353,7 +354,7 @@ function renderDirectionDetail(route, curDir, scrollNearest = false) {
                 ${isNear ? `<span class="dir-badge nearest-pill">${boardStop ? "方案上車站" : "目前最近站牌"}</span>` : ""}
               </div>
               <div class="meta-line" style="margin-top:1px;">
-                ${escapeHtml(st.compass?.arrow || "")} ${escapeHtml(st.compass?.label || "")}${st.distance_m !== null ? `・${formatDistance(st.distance_m)}` : ""}${st.address ? `｜${escapeHtml(st.address)}` : ""}
+                ${escapeHtml(st.compass?.label || "")}${st.distance_m !== null ? `・${formatDistance(st.distance_m)}` : ""}${st.address ? `｜${escapeHtml(st.address)}` : ""}
               </div>
               ${busesHtml ? `<div>${busesHtml}</div>` : ""}
             </div>

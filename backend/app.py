@@ -729,6 +729,14 @@ def api_mrt_station_detail(system: str, station_uid: str):
     return jsonify({"ok": True, **detail})
 
 
+@app.get("/api/transit/alerts")
+def api_transit_alerts():
+    from backend.services.transit_alerts import transit_alert_service
+
+    systems = [s for s in request.args.get("systems", "").split(",") if s][:6]
+    return jsonify({"ok": True, **transit_alert_service.get(systems)})
+
+
 @app.get("/api/rail/stations")
 def api_rail_stations():
     mode = request.args.get("mode", "THSR")

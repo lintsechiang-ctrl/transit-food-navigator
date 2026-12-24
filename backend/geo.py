@@ -73,6 +73,33 @@ def bearing_to_zh(deg: Optional[float]) -> dict[str, object]:
     return {"label": label, "short": short, "arrow": arrow, "deg": round(norm)}
 
 
+def with_next_stop(
+    compass: dict[str, object], names: list[str], wrong_next: str = ""
+) -> dict[str, object]:
+    """Name a stop's side by the next stop: riders can check that on the sign, unlike 往西.
+
+    names: the next stop of each route there. wrong_next: the next stop on the other side of the road.
+    """
+    counts: dict[str, int] = {}
+    for n in names:
+        if n:
+            counts[n] = counts.get(n, 0) + 1
+    top = sorted(counts, key=lambda n: -counts[n])
+    if not top:
+        return {**compass, "label": "終點站", "short": "終點站"}
+    text = top[0] if counts[top[0]] >= 0.6 * sum(counts.values()) else "／".join(top[:2])
+    out = {**compass, "label": f"下一站 {text}", "short": f"下一站 {text}", "next": text}
+    # A stop name served from both sides cannot tell them apart
+    if wrong_next and not counts.keys() & set(wrong_next.split("／")):
+        out["wrong_next"] = wrong_next
+    return out
+
+
+def strip_direction_hint(address: str) -> str:
+    """'中央路四段60-3號(向南)' -> '中央路四段60-3號'"""
+    return re.sub(r"\s*[（(]\s*[向往][東西南北]{1,2}\s*[)）]", "", address or "")
+
+
 def angular_diff(a: float, b: float) -> float:
     """Return smallest difference in degrees [0, 180] between two bearings."""
     diff = abs((a - b + 180.0) % 360.0 - 180.0)

@@ -934,7 +934,7 @@ class AlertService:
                     plate_txt = f"（車號 {bid}）" if bid else ""
                     title = f"🚌 {r['route_name']} {r['eta']['label']}進站！可回「{alert['to_name']}」"
                     body = (
-                        f"{r['route_name']}{plate_txt} 即將抵達「{pole['name']}({cand['compass']})」，"
+                        f"{r['route_name']}{plate_txt} 即將抵達「{pole['name']}（{cand['compass']}）」，"
                         f"搭 {r['stops_count']} 站直達「{r['dest_stop_name']}」！"
                     )
                     self._emit_event(alert, title, body, tag=f"board-{token}", urgent=True)
@@ -942,7 +942,7 @@ class AlertService:
                     alert["notified_tokens"].add(urg_tok)
                     plate_txt = f"（車號 {bid}）" if bid else ""
                     title = f"🚨 {r['route_name']} 剩 {r['eta']['label']}進站！準備上車"
-                    body = f"{r['route_name']}{plate_txt} 即將進站「{pole['name']}({cand['compass']})」，請馬上準備招手！"
+                    body = f"{r['route_name']}{plate_txt} 即將進站「{pole['name']}（{cand['compass']}）」，請馬上準備招手！"
                     self._emit_event(alert, title, body, tag=f"board-u-{token}", urgent=True)
 
         candidates.sort(key=lambda c: c["eta_seconds"])

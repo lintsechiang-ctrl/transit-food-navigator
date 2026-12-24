@@ -8,9 +8,10 @@ import time
 from typing import Any, Optional
 
 from backend.config import cache_store
-from backend.geo import estimate_walk_minutes, haversine_m
+from backend.geo import estimate_walk_minutes, haversine_m, strip_direction_hint, with_next_stop
 from backend.services.bus_service import format_eta
 from backend.services.tdx_service import TdxRateLimitError, tdx_service
+from backend.services.transit_timetable import transit_timetables
 
 logger = logging.getLogger(__name__)
 
@@ -167,7 +168,7 @@ class NationwideBusService:
                 "name": (s.get("StopName") or {}).get("Zh_tw", "").strip() or uid,
                 "lat": float(slat),
                 "lon": float(slon),
-                "address": str(s.get("StopAddress") or "").strip(),
+                "address": strip_direction_hint(str(s.get("StopAddress") or "").strip()),
                 "bearing": str(s.get("Bearing") or "").strip().upper(),
                 "authority": str(s.get("AuthorityID") or "TW").strip(),
             }
@@ -314,6 +315,16 @@ class NationwideBusService:
         out: list[dict[str, Any]] = []
         for pole in poles_map.values():
             pole.pop("_seen_routes", None)
+            for r in pole["routes"]:
+                table = transit_timetables.city(TDX_PREFIX_TO_CITY.get(r["route_key"][4:7].upper(), ""))
+                check = table.side_check(r["route_key"][4:], int(r["go_back"]), r["stop_key"][4:]) if table else None
+                if check:
+                    r["next_stops"] = [check["next"]]
+                    r["_wrong"] = check["wrong_next"]
+            names = [r["next_stops"][0] for r in pole["routes"] if r.get("next_stops")]
+            wrong = next((w for w in (r.pop("_wrong", "") for r in list(pole["routes"])) if w), "")
+            if names:
+                pole["compass"] = with_next_stop(pole["compass"], names, wrong)
             pole["routes"].sort(key=lambda r: (r["eta"]["sort_key"], r["route_name"]))
             top_names = "、".join(r["route_name"] for r in pole["routes"][:4])
             pole["summary"] = f"經過：{top_names}" if top_names else ""

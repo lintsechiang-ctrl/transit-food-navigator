@@ -11,6 +11,7 @@ import {
   showToast,
   state,
 } from "./api.js";
+import { showTransitAlerts } from "./transit-alerts.js";
 
 const SYSTEMS = [
   { id: "TRTC", name: "台北捷運" },
@@ -18,6 +19,8 @@ const SYSTEMS = [
   { id: "TMRT", name: "台中捷運" },
   { id: "KRTC", name: "高雄捷運" },
   { id: "KLRT", name: "高雄輕軌" },
+  { id: "NTDLRT", name: "淡海輕軌" },
+  { id: "NTALRT", name: "安坑輕軌" },
   { id: "THSR", name: "台灣高鐵" },
   { id: "TRA", name: "台鐵" },
 ];
@@ -66,6 +69,8 @@ const SEARCH_EXAMPLES = {
   TMRT: "市政府、文心",
   KRTC: "左營、美麗島",
   KLRT: "駁二、哈瑪星",
+  NTDLRT: "崁頂、漁人碼頭",
+  NTALRT: "雙城、十四張",
   THSR: "台北、左營",
   TRA: "斗六、花蓮",
 };
@@ -183,6 +188,7 @@ function showStationListPane() {
 export async function loadStationList() {
   const listEl = document.getElementById("mrt-station-list");
   const q = document.getElementById("mrt-search-input").value.trim();
+  showTransitAlerts(document.getElementById("mrt-alerts"), [activeSystem]);
   if (isRailSystem(activeSystem)) {
     const res = await loadRailListAndOd(activeSystem, q);
     return res;
@@ -276,6 +282,30 @@ document.addEventListener("visibilitychange", () => {
     loadAndRenderStationDetail(true);
   }
 });
+
+/** First / last trains of the day by destination; the last ones left are highlighted. */
+export function firstLastHtml(rows, system) {
+  if (!rows?.length) {
+    return system === "NTDLRT" || system === "NTALRT"
+      ? `<div class="meta-line">官方沒有提供這條輕軌的首末班車資料，請以車站公告為準。</div>`
+      : "";
+  }
+  return rows
+    .map((r) => {
+      const left = r.minutes_left;
+      const note = r.gone
+        ? `<span class="meta-line" style="margin:0;">今日已收班</span>`
+        : left != null && left >= 0 && left <= 60
+        ? `<span style="color:var(--warn-text);font-weight:700;font-size:12px;">末班剩 ${left} 分</span>`
+        : "";
+      return `<div class="mrt-dir-row">
+        <span class="mrt-code-badge" style="background:${safeHexColor(r.line_color)};color:${r.line_id === "Y" ? "#16242b" : "#fff"};">${escapeHtml(r.line_id)}</span>
+        <div class="mrt-dir-main"><div class="mrt-dir-label">往 ${escapeHtml(r.dest)}</div>${note}</div>
+        <span style="white-space:nowrap;font-size:13px;">首 <strong>${escapeHtml(r.first)}</strong>・末 <strong>${escapeHtml(r.last)}</strong></span>
+      </div>`;
+    })
+    .join("");
+}
 
 /** Countdown, plus where the train ends when that is not the direction's only terminus. */
 function trainEtaHtml(t, dirLabel) {
@@ -382,6 +412,7 @@ async function loadAndRenderStationDetail(silent) {
           : "");
     }
 
+    const firstLast = firstLastHtml(data.first_last, targetSys);
     const busStops = data.nearby_bus_stops || [];
     const poleCardHtml = (pole) => `
           <div class="card" style="margin-top:8px;">
@@ -389,7 +420,7 @@ async function loadAndRenderStationDetail(silent) {
               <div>
                 <div class="stop-title">
                   <span>${escapeHtml(pole.name)}</span>
-                  <span class="dir-badge">${escapeHtml(pole.compass?.arrow || "")} ${escapeHtml(pole.compass?.label || "")}</span>
+                  <span class="dir-badge">${escapeHtml(pole.compass?.label || "")}</span>
                 </div>
                 <div class="meta-line">${pole.address ? `📍 站牌位置：${escapeHtml(pole.address)}（距捷運站 ${pole.distance_m}m）` : `📍 距捷運站 ${pole.distance_m}m`}</div>
               </div>
@@ -449,6 +480,7 @@ async function loadAndRenderStationDetail(silent) {
         </div>
         ${arrivalsHtml}
       </div>
+      ${firstLast ? `<div class="card"><strong>🕒 今天首末班車</strong>${firstLast}</div>` : ""}
 
       <div>
         <div style="font-weight:700;padding:4px 2px;">🚌 捷運站附近公車站牌即時進站（280m 內・依方向分開）</div>

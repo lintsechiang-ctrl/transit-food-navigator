@@ -629,7 +629,8 @@
     white-space: nowrap;
   }
 
-  .eta-pill.scheduled {
+  .eta-pill.scheduled,
+  .eta-pill.timetable {
     background: var(--surface-2);
     color: var(--text);
     border: 1px solid var(--border-strong);
@@ -1849,6 +1850,19 @@
     color: var(--warn-text);
     margin-top: 2px;
   }
+
+  .side-check {
+    margin-top: 8px;
+    padding: 8px 11px;
+    border-radius: 10px;
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: 13.5px;
+    line-height: 1.55;
+  }
+  .side-check strong { margin: 0 3px; font-size: 15px; }
+  .side-check-ok strong { color: var(--ok-text); }
+  .side-check-bad strong { color: var(--danger-text); }
 
   .mrt-exit-hint {
     background: var(--surface-2);

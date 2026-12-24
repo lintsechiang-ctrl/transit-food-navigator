@@ -13,11 +13,14 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from backend.geo import bearing_to_zh, estimate_walk_minutes, haversine_m, initial_bearing
+from backend.geo import bearing_to_zh, estimate_walk_minutes, haversine_m, initial_bearing, with_next_stop
 from backend.services.bus_service import bus_service
-from backend.services.mrt_service import LINE_COLORS, mrt_service
+from backend.services.mrt_service import LINE_BRANCHES, LINE_COLORS, TAIPEI_SYSTEMS, mrt_service
 from backend.services.tdx_service import tdx_service
 from backend.services.city_transit_service import station_label
+from backend.services.coach_service import coach_service
+from backend.services.tw_bus_service import TDX_PREFIX_TO_CITY
+from backend.services.transit_timetable import service_time, to_clock, transit_timetables
 
 logger = logging.getLogger(__name__)
 
@@ -81,12 +84,17 @@ class PlanClock:
 # Set by plan_trip; None (direct calls) means "now", without a service-hours check.
 _plan_clock: ContextVar[Optional[PlanClock]] = ContextVar("plan_clock", default=None)
 
-# Metro service hours in minutes of day. Trains keep running a little past midnight, so a
-# transfer is still allowed until METRO_XFER_CLOSE_MIN.
+# Metro service hours in minutes of day, for lines without official first / last trains (淡海、安坑
+# 輕軌). Trains keep running a little past midnight, so a transfer is allowed until METRO_XFER_CLOSE_MIN.
 METRO_OPEN_MIN = 5 * 60 + 55
 METRO_CLOSE_MIN = 24 * 60
 METRO_XFER_CLOSE_MIN = 24 * 60 + 20
 METRO_LATE_MIN = 23 * 60 + 30
+TIMETABLE_MAX_WAIT_MIN = 120  # a longer wait for a scheduled bus is not a useful plan
+COACH_MIN_TRIP_M = 12000.0
+COACH_BUFFER_MIN = 5  # be at the stop this long before a scheduled coach
+METRO_EARLY_MIN = 10  # arriving this long before the first train is fine: wait on the platform
+METRO_TIGHT_MIN = 25  # warn when the last train leaves within this many minutes
 
 
 def _service_minute(when: datetime) -> int:
@@ -95,7 +103,72 @@ def _service_minute(when: datetime) -> int:
     return m + 1440 if m < 3 * 60 else m
 
 
+def _timetable_next(route: dict[str, Any], when: datetime) -> Optional[dict[str, Any]]:
+    """Next departure of a bus outside Taipei from the timetables on disk; None when it has none."""
+    uid = str(route.get("route_key") or "")
+    if not route.get("nationwide") or not uid.startswith("TDX:") or not route.get("dest_stop_key"):
+        return None
+    table = transit_timetables.city(TDX_PREFIX_TO_CITY.get(uid[4:7].upper(), ""))
+    if table is None:
+        return None
+    minute, day_bit = service_time(when)
+    return table.next_between(
+        uid[4:], int(route.get("go_back") or 0), route["stop_key"][4:], route["dest_stop_key"][4:], minute, day_bit
+    )
+
+
+def _with_timetable(route: dict[str, Any], start: datetime, reach_min: int) -> Optional[dict[str, Any]]:
+    """The route with its scheduled bus after reaching the pole; None when no more buses run today."""
+    when = start + timedelta(minutes=reach_min)
+    hit = _timetable_next(route, when)
+    if hit is None:
+        return route
+    if hit.get("ended"):
+        return None
+    wait = hit["at"] - service_time(when)[0]
+    if wait > TIMETABLE_MAX_WAIT_MIN:
+        return None
+    if hit.get("gap") and wait <= hit["gap"]:
+        eta = {"seconds": None, "status": "scheduled", "label": f"約每 {hit['gap']} 分", "sort_key": 900000}
+        return {**route, "est_headway_min": hit["gap"], "eta": eta, "approaching_bus": None}
+    seconds = (reach_min + wait) * 60
+    eta = {"seconds": seconds, "status": "timetable", "label": f"{to_clock(hit['at'])} 班表", "sort_key": seconds}
+    out = {**route, "eta": eta, "approaching_bus": None}
+    if hit.get("following"):
+        out["next_times"] = [to_clock(t) for t in hit["following"]]
+    return out
+
+
+def _label_city_pole(plan: dict[str, Any], leg: dict[str, Any]) -> None:
+    """A city pole merges nearby stops: name its side by the routes suggested here, not by one of them."""
+    pole, names = leg.get("pole") or {}, [r["next_stop"] for r in leg["routes"] if r.get("nationwide") and r.get("next_stop")]
+    if not names or not pole.get("compass"):
+        return
+    old = str(pole["compass"].get("label") or "")
+    compass = with_next_stop(pole["compass"], names)
+    leg["pole"] = {**pole, "compass": compass}
+    if old and old != compass["label"]:
+        for step in plan.get("steps") or []:
+            if pole["name"] in str(step.get("text") or ""):
+                step["text"] = step["text"].replace(f"（{old}）", f"（{compass['label']}）")
+
+
+def _side_check(route: dict[str, Any]) -> Optional[dict[str, str]]:
+    """What the sign must show at the boarding stop, and what it shows on the wrong side of the road."""
+    key, stop = str(route.get("route_key") or ""), str(route.get("stop_key") or "")
+    if not route.get("nationwide"):
+        return bus_service.side_check(stop)
+    table = transit_timetables.city("InterCity" if route.get("coach") else TDX_PREFIX_TO_CITY.get(key[4:7].upper(), ""))
+    return table.side_check(key[4:], int(route.get("go_back") or 0), stop[4:]) if table else None
+
+
 def _bus_runs_at(route: dict[str, Any], when: datetime) -> bool:
+    if route.get("nationwide"):
+        hit = _timetable_next(route, when)
+        if hit is not None:
+            return not hit.get("ended") and hit["at"] - service_time(when)[0] <= TIMETABLE_MAX_WAIT_MIN
+        # Outside Taipei most routes stop early: without a timetable only suggest them by day
+        return 5 * 60 + 30 <= when.hour * 60 + when.minute <= 22 * 60
     runs = bus_service.runs_at(route.get("route_key") or "", route.get("stop_key") or "", when)
     # Unknown timetable: assume it runs, except in the small hours when almost nothing does
     return runs if runs is not None else not (0 <= when.hour < 5)
@@ -106,8 +179,11 @@ def _usable_routes(routes: list[dict[str, Any]], reach_min: int = 0) -> list[dic
     clock = _plan_clock.get()
     if clock is not None and clock.scheduled:
         at = clock.start + timedelta(minutes=reach_min)
-        return [
-            {
+        out = []
+        for r in routes:
+            if not _bus_runs_at(r, at):
+                continue
+            plain = {
                 **r,
                 "eta": {
                     "seconds": None,
@@ -117,9 +193,10 @@ def _usable_routes(routes: list[dict[str, Any]], reach_min: int = 0) -> list[dic
                 },
                 "approaching_bus": None,
             }
-            for r in routes
-            if _bus_runs_at(r, at)
-        ]
+            timed = _with_timetable(plain, clock.start, reach_min)
+            if timed is not None:
+                out.append(timed)
+        return out
     active = [r for r in routes if (r.get("eta") or {}).get("status") not in INACTIVE_ETA_STATUSES]
     if clock is None:
         return active
@@ -129,7 +206,46 @@ def _usable_routes(routes: list[dict[str, Any]], reach_min: int = 0) -> list[dic
         sec = (r.get("eta") or {}).get("seconds")
         return sec is not None and sec >= reach_min * 60 - 20
 
-    return [r for r in active if _live_catchable(r) or _bus_runs_at(r, at)]
+    out = []
+    for r in active:
+        if _live_catchable(r):
+            out.append(r)
+        elif _bus_runs_at(r, at):
+            timed = _with_timetable(r, clock.start, reach_min)
+            if timed is not None:
+                out.append(timed)
+    return out
+
+
+def _metro_leg_runs(leg: dict[str, Any], at: datetime, live_first: bool) -> bool:
+    """Follow a metro leg train by train against the official first / last trains.
+
+    Adds ``last_train`` (and ``last_train_left_min``) to each segment. False when a train on the
+    way has stopped running (or not started). live_first: the first train is on the board now.
+    """
+    minute, day_bit = service_time(at)
+    t = minute + (0 if leg.get("after_bus") else MRT_GATE_MIN)  # on the platform
+    segs = leg.get("segments") or []
+    if not segs:
+        return live_first or METRO_OPEN_MIN <= t + (leg.get("wait_min") or 0) <= METRO_CLOSE_MIN
+    ride_left = max(0, (leg.get("ride_min") or 0) - sum(s.get("est_min") or 0 for s in segs))
+    change = ride_left / (len(segs) - 1) if len(segs) > 1 else 0  # walking + waiting per change
+    for i, seg in enumerate(segs):
+        sys_id = seg.get("system") or (leg.get("from_station") or {}).get("system") or "TRTC"
+        svc = mrt_service.train_service(sys_id, seg["line"], seg.get("from_code") or "", seg.get("to_code") or "", round(t), day_bit)
+        if svc is not None:
+            if not (i == 0 and live_first) and not (svc["first"] - METRO_EARLY_MIN <= t <= svc["last"]):
+                return False
+            seg["last_train"] = to_clock(svc["last"])
+            seg["last_train_left_min"] = round(svc["last"] - t)
+        elif not (i == 0 and live_first) and not (METRO_OPEN_MIN <= t <= (METRO_XFER_CLOSE_MIN if i else METRO_CLOSE_MIN)):
+            return False
+        if i == 0:
+            t += leg.get("wait_min") or 0
+            if svc is not None:
+                t = min(max(t, svc["first"]), max(svc["last"], minute))
+        t += (seg.get("est_min") or 0) + change
+    return True
 
 
 def _plan_runs(plan: dict[str, Any], dep_dt: datetime, live_now: bool) -> bool:
@@ -139,19 +255,59 @@ def _plan_runs(plan: dict[str, Any], dep_dt: datetime, live_now: bool) -> bool:
             continue
         at = dep_dt + timedelta(minutes=leg["reach_min"])
         if leg["type"] == "mrt":
-            if live_now and "進站" in (leg.get("wait_text") or "") and leg["reach_min"] < 30 and not leg.get("after_bus"):
-                continue  # a real train is on the board right now
-            board = _service_minute(at + timedelta(minutes=leg.get("wait_min") or 0))
-            segs = leg.get("segments") or []
-            last_change = board + sum(s.get("est_min") or 0 for s in segs[:-1])
-            if not (METRO_OPEN_MIN <= board <= METRO_CLOSE_MIN) or last_change > METRO_XFER_CLOSE_MIN:
+            # a real train is on the board right now
+            live = live_now and "進站" in (leg.get("wait_text") or "") and leg["reach_min"] < 30 and not leg.get("after_bus")
+            if not _metro_leg_runs(leg, at, live):
                 return False
-            if board >= METRO_LATE_MIN:
+            tight = min((s for s in leg.get("segments") or [] if s.get("last_train_left_min") is not None),
+                        key=lambda s: s["last_train_left_min"], default=None)
+            if tight and tight["last_train_left_min"] <= METRO_TIGHT_MIN:
+                plan["service_note"] = f"{tight['from_name']}站往{tight['headsign']}末班車 {tight['last_train']}，請提早到站"
+            elif tight is None and _service_minute(at) >= METRO_LATE_MIN:
                 plan["service_note"] = "接近捷運末班，請先確認車站末班車時間"
         elif not live_now and leg["type"] == "bus_pole" and leg.get("routes"):
             if not _bus_runs_at(leg["routes"][0], at):
                 return False
     return True
+
+
+def _trim_first_wait(plan: dict[str, Any]) -> int:
+    """Leave later so the first scheduled bus is not waited for too long. Returns the minutes saved."""
+    legs = plan["legs"]
+    ix = next((i for i, leg in enumerate(legs) if leg["type"] != "walk"), None)
+    if ix is None or legs[ix]["type"] != "bus_pole" or legs[ix]["routes"][0]["eta"].get("status") != "timetable":
+        return 0
+    slack = int(legs[ix]["wait_min"]) - COACH_BUFFER_MIN
+    if slack <= 0:
+        return 0
+    plan["total_min"] -= slack
+    legs[ix]["wait_min"] -= slack
+    for i, leg in enumerate(legs):
+        if i > ix and leg.get("reach_min") is not None:
+            leg["reach_min"] -= slack
+        if leg["type"] != "bus_pole":
+            continue
+        kept = []
+        for r in leg["routes"]:
+            if r["eta"].get("status") == "timetable":
+                sec = r["eta"]["seconds"] - slack * 60
+                if sec < leg["reach_min"] * 60:
+                    continue
+                r = {**r, "eta": {**r["eta"], "seconds": sec, "sort_key": sec}}
+            kept.append(r)
+        leg["routes"] = kept
+    return slack
+
+
+def _coach_access_leg(direction: str, stop: dict[str, Any], access: dict[str, Any]) -> dict[str, Any]:
+    """Like _access_leg, worded for a coach stop."""
+    leg = _access_leg(direction, {"id": stop["uid"], **stop}, access)
+    label = f"「{stop['name']}」" if stop["name"].endswith("站") else f"「{stop['name']}」站牌"
+    if direction == "from_station" and access["by"] == "walk":
+        leg["text"] = f"從{label}步行至終點"
+    else:
+        leg["text"] = leg["text"].replace(f"{stop['name']}站", label)
+    return leg
 
 
 def _is_special_route(route: dict[str, Any]) -> bool:
@@ -239,10 +395,19 @@ LINE_NAMES: dict[str, str] = {
     "O": "中和新蘆線",
     "BR": "文湖線",
     "Y": "環狀線",
+    "LB": "三鶯線",
+    "V": "淡海輕軌",
+    "K": "安坑輕軌",
 }
+# Out-of-station changes: (station code, station code, minutes on foot when no official figure)
+STREET_TRANSFERS = (
+    ("BL08", "Y17", 9.0), ("BL01", "LB01", 6.0), ("R27", "V01", 4.0), ("Y08", "K09", 5.0),
+    ("G13", "BL12", 5.5), ("G13", "R10", 5.5),
+)
 
 # Ordered station code sequences per line (main + branches)
 _CODE_ORDER_RE = re.compile(r"^([A-Z]+)(\d+)([A-Z]?)$")
+BRANCH_SEP = "~"  # "O~1" = trains of the orange line's first branch
 
 
 def _sort_line_code(code: str) -> tuple[int, str]:
@@ -253,96 +418,79 @@ def _sort_line_code(code: str) -> tuple[int, str]:
 
 
 class MrtGraph:
-    """Weighted Taipei Metro (TRTC) topology graph supporting Dijkstra shortest paths."""
+    """Weighted Greater Taipei metro + light-rail graph supporting Dijkstra shortest paths.
+
+    Nodes are (station uid, service). A line with branches has one service per train pattern
+    (O: 迴龍–南勢角, O~1: 蘆洲–南勢角; R~1: the 新北投 shuttle), so changing trains at the
+    junction counts as a transfer instead of looking like a through ride.
+    """
 
     def __init__(self, stations: list[dict[str, Any]]) -> None:
         self.stations: dict[str, dict[str, Any]] = {}
         self.by_code: dict[str, dict[str, Any]] = {}
-        self.nodes: dict[tuple[str, str], str] = {}  # (uid, line) -> code
+        self.nodes: dict[tuple[str, str], str] = {}  # (uid, service) -> code
         self.edges: dict[tuple[str, str], list[tuple[tuple[str, str], float, int, int]]] = {}
-        self.line_terminals: dict[str, dict[str, str]] = {}
-
-        line_groups: dict[str, list[tuple[str, str]]] = {}  # line -> [(code, uid)]
+        self.services: dict[str, list[str]] = {}  # service -> station codes in running order
+        self._services_at: dict[str, list[str]] = {}  # uid -> services
 
         self._official_hops: dict[str, int] = (mrt_service._official_hops.get("TRTC") or {})
         self._official_transfers: dict[str, float] = (mrt_service._official_transfers or {})
 
+        line_codes: dict[str, list[str]] = {}
+        line_of: dict[str, str] = {}
         for st in stations:
-            uid = st["uid"]
-            self.stations[uid] = st
-            codes = st.get("codes") or []
+            self.stations[st["uid"]] = st
+            for c in st.get("codes") or []:
+                self.by_code[c["code"]] = st
+                line_of[c["code"]] = c["line"]
+                line_codes.setdefault(c["line"], []).append(c["code"])
+
+        branches_of = {line: rows for (sys_id, line), rows in LINE_BRANCHES.items() if sys_id in TAIPEI_SYSTEMS}
+        for line, codes in line_codes.items():
+            rows = branches_of.get(line, [])
+            branch_codes = {c for _, chain, _ in rows for c in chain}
+            main = sorted((c for c in codes if c not in branch_codes), key=_sort_line_code)
+            self.services[line] = main
+            for n, (junction, chain, through) in enumerate(rows, 1):
+                if junction not in main:
+                    continue
+                trunk = main[: main.index(junction) + 1] if through else [junction]
+                self.services[f"{line}{BRANCH_SEP}{n}"] = [*trunk, *(c for c in chain if c in self.by_code)]
+
+        for svc, codes in self.services.items():
             for c in codes:
-                code = c["code"]
-                line = c["line"]
-                self.by_code[code] = st
-                self.nodes[(uid, line)] = code
-                line_groups.setdefault(line, []).append((code, uid))
+                uid = self.by_code[c]["uid"]
+                self.nodes[(uid, svc)] = c
+                self._services_at.setdefault(uid, []).append(svc)
+            for c1, c2 in zip(codes, codes[1:]):
+                n1, n2 = (self.by_code[c1]["uid"], svc), (self.by_code[c2]["uid"], svc)
+                self._add_track_pair(n1, c1, n2, c2, self.base_line(svc))
 
-            # In-station interchange edges using official TDX TRTC transfer walking minutes + platform wait
-            for i in range(len(codes)):
-                for j in range(i + 1, len(codes)):
-                    c1, c2 = codes[i]["code"], codes[j]["code"]
-                    n1 = (uid, codes[i]["line"])
-                    n2 = (uid, codes[j]["line"])
-                    w12 = self._transfer_minutes(c1, c2)
-                    w21 = self._transfer_minutes(c2, c1)
-                    self.edges.setdefault(n1, []).append((n2, w12, 0, 1))
-                    self.edges.setdefault(n2, []).append((n1, w21, 0, 1))
+        # Changes inside a station: official walking minutes + platform wait
+        for uid, svcs in self._services_at.items():
+            for s1 in svcs:
+                for s2 in svcs:
+                    l1, l2 = self.base_line(s1), self.base_line(s2)
+                    if s1 == s2:
+                        continue
+                    code = self.nodes[(uid, s1)]
+                    if l1 == l2 and code not in {row[0] for row in branches_of.get(l1, [])}:
+                        continue  # same line, same platform: only worth it at the junction
+                    w = self._transfer_minutes(code, self.nodes[(uid, s2)], fallback_walk=1.0 if l1 == l2 else 3.0)
+                    self.edges.setdefault((uid, s1), []).append(((uid, s2), w, 0, 1))
 
-        # Build consecutive track edges per line
-        for line, pairs in line_groups.items():
-            main_pairs = sorted(
-                [(c, u) for c, u in pairs if not c.endswith("A") and not (line == "O" and int(_CODE_ORDER_RE.match(c).group(2)) >= 50)],
-                key=lambda x: _sort_line_code(x[0]),
-            )
-            if main_pairs:
-                self.line_terminals[line] = {
-                    "low": self.stations[main_pairs[0][1]]["name"],
-                    "high": self.stations[main_pairs[-1][1]]["name"],
-                }
-            for k in range(len(main_pairs) - 1):
-                c1, u1 = main_pairs[k]
-                c2, u2 = main_pairs[k + 1]
-                self._add_track_pair((u1, line), c1, (u2, line), c2, line)
+        for c1, c2, walk in STREET_TRANSFERS:
+            if c1 not in self.by_code or c2 not in self.by_code:
+                continue
+            u1, u2 = self.by_code[c1]["uid"], self.by_code[c2]["uid"]
+            w = self._transfer_minutes(c1, c2, fallback_walk=walk)
+            for s1 in (x for x in self._services_at[u1] if self.base_line(x) == line_of[c1]):
+                for s2 in (x for x in self._services_at[u2] if self.base_line(x) == line_of[c2]):
+                    self._add_bi_edge((u1, s1), (u2, s2), weight=w, stops=0, transfers=1)
 
-            # Branch lines
-            if line == "O":
-                luzhou = sorted(
-                    [(c, u) for c, u in pairs if int(_CODE_ORDER_RE.match(c).group(2)) >= 50],
-                    key=lambda x: _sort_line_code(x[0]),
-                )
-                if luzhou and "O12" in self.by_code:
-                    o12_uid = self.by_code["O12"]["uid"]
-                    first_c, first_uid = luzhou[0]
-                    self._add_track_pair((o12_uid, "O"), "O12", (first_uid, "O"), first_c, "O")
-                    for k in range(len(luzhou) - 1):
-                        c1, u1 = luzhou[k]
-                        c2, u2 = luzhou[k + 1]
-                        self._add_track_pair((u1, "O"), c1, (u2, "O"), c2, "O")
-            elif line == "G":
-                if "G03" in self.by_code and "G03A" in self.by_code:
-                    u1, u2 = self.by_code["G03"]["uid"], self.by_code["G03A"]["uid"]
-                    self._add_track_pair((u1, "G"), "G03", (u2, "G"), "G03A", "G", default_w=3.0)
-            elif line == "R":
-                if "R22" in self.by_code and "R22A" in self.by_code:
-                    u1, u2 = self.by_code["R22"]["uid"], self.by_code["R22A"]["uid"]
-                    self._add_track_pair((u1, "R"), "R22", (u2, "R"), "R22A", "R", default_w=2.8)
-
-        # Out-of-station transfers: 新埔 (BL08) <-> 新埔民生 (Y17) & 北門 (G13) <-> 台北車站 (BL12/R10)
-        if "BL08" in self.by_code and "Y17" in self.by_code:
-            w_xy = self._transfer_minutes("BL08", "Y17", fallback_walk=9.0)
-            self._add_bi_edge(
-                (self.by_code["BL08"]["uid"], "BL"),
-                (self.by_code["Y17"]["uid"], "Y"),
-                weight=w_xy,
-                stops=0,
-                transfers=1,
-            )
-        if "G13" in self.by_code and "BL12" in self.by_code:
-            tp_uid = self.by_code["BL12"]["uid"]
-            bm_uid = self.by_code["G13"]["uid"]
-            self._add_bi_edge((bm_uid, "G"), (tp_uid, "BL"), weight=7.5, stops=0, transfers=1)
-            self._add_bi_edge((bm_uid, "G"), (tp_uid, "R"), weight=7.5, stops=0, transfers=1)
+    @staticmethod
+    def base_line(svc: str) -> str:
+        return svc.split(BRANCH_SEP)[0]
 
     def _transfer_minutes(self, c1: str, c2: str, fallback_walk: float = 3.0) -> float:
         walk = self._official_transfers.get(f"{c1}>{c2}")
@@ -352,6 +500,8 @@ class MrtGraph:
             walk = fallback_walk
         # Cross-platform / short transfers (<=2m walk) add ~1.5m effective wait; longer halls add ~2.0m
         wait_part = 1.5 if walk <= 2.0 else 2.0
+        to_line = (_CODE_ORDER_RE.match(c2) or [None, ""])[1]
+        wait_part = {"V": 6.0, "K": 6.0, "LB": 4.0, "Y": 3.5}.get(to_line, wait_part)  # longer headways
         return round(float(walk) + wait_part, 1)
 
     def _add_track_pair(
@@ -385,7 +535,7 @@ class MrtGraph:
             return default_w
         s1, s2 = self.stations[uid1], self.stations[uid2]
         d = haversine_m(s1["lat"], s1["lon"], s2["lat"], s2["lon"])
-        speed = 450.0 if line == "BR" else 390.0 if line == "Y" else 530.0
+        speed = 450.0 if line == "BR" else 390.0 if line == "Y" else 330.0 if line in ("V", "K") else 530.0
         return max(1.7, round(d / speed + 0.4, 1))
 
     def _add_bi_edge(
@@ -394,22 +544,17 @@ class MrtGraph:
         self.edges.setdefault(n1, []).append((n2, weight, stops, transfers))
         self.edges.setdefault(n2, []).append((n1, weight, stops, transfers))
 
-    def _infer_headsign(self, line: str, from_code: str, to_code: str) -> str:
-        if line == "O":
-            n_to = _sort_line_code(to_code)[0]
-            n_from = _sort_line_code(from_code)[0]
-            if n_to >= 50 or (n_from >= 50 and n_to > n_from):
-                return "蘆洲"
-            if n_from >= 50 and n_to < n_from:
-                return "南勢角"
-        if line == "G" and to_code == "G03A":
-            return "小碧潭"
-        if line == "R" and to_code == "R22A":
-            return "新北投"
-        terms = self.line_terminals.get(line)
-        if not terms:
-            return LINE_NAMES.get(line, line)
-        return terms["high"] if _sort_line_code(to_code) > _sort_line_code(from_code) else terms["low"]
+    def _headsign(self, line: str, from_code: str, to_code: str) -> str:
+        """Where the trains going that way end; several when more than one pattern serves the ride."""
+        ends: list[str] = []
+        for svc, codes in self.services.items():
+            if self.base_line(svc) != line or from_code not in codes or to_code not in codes:
+                continue
+            end = codes[-1] if codes.index(to_code) > codes.index(from_code) else codes[0]
+            name = self.by_code[end]["name"]
+            if name not in ends:
+                ends.append(name)
+        return "／".join(ends) or LINE_NAMES.get(line, line)
 
     def shortest_path(self, origin_uid: str, dest_uid: str) -> Optional[dict[str, Any]]:
         cached = self._shortest_path_cached(origin_uid, dest_uid)
@@ -430,8 +575,8 @@ class MrtGraph:
         best: dict[tuple[str, str], tuple[float, int, int]] = {}
         parent: dict[tuple[str, str], Optional[tuple[tuple[str, str], float, int, int]]] = {}
 
-        for c in origin_st.get("codes", []):
-            start_node = (origin_uid, c["line"])
+        for svc in self._services_at.get(origin_uid, []):
+            start_node = (origin_uid, svc)
             best[start_node] = (0.0, 0, 0)
             parent[start_node] = None
             heapq.heappush(pq, (0.0, 0, 0, start_node))
@@ -472,8 +617,9 @@ class MrtGraph:
         for n_from, n_to, w, ds, dx in steps:
             if dx > 0:
                 continue  # interchange hop
-            line = n_from[1]
-            if segments and segments[-1]["line"] == line:
+            svc = n_from[1]
+            line = self.base_line(svc)
+            if segments and segments[-1]["service"] == svc:
                 seg = segments[-1]
                 seg["to_uid"] = n_to[0]
                 seg["to_name"] = self.stations[n_to[0]]["name"]
@@ -483,6 +629,7 @@ class MrtGraph:
             else:
                 segments.append(
                     {
+                        "service": svc,
                         "line": line,
                         "line_name": LINE_NAMES.get(line, line),
                         "color": LINE_COLORS.get(line, "#0b8f83"),
@@ -502,8 +649,10 @@ class MrtGraph:
 
         for seg in segments:
             seg["est_min"] = max(2, round(seg["raw_min"]))
-            seg["headsign"] = self._infer_headsign(seg["line"], seg["from_code"], seg["to_code"])
+            seg["system"] = self.stations[seg["from_uid"]].get("system", "TRTC")
+            seg["headsign"] = self._headsign(seg["line"], seg["from_code"], seg["to_code"])
             seg.pop("raw_min", None)
+            seg.pop("service", None)
 
         total_cost, total_xfer, total_stops = best[target_node]
         return {
@@ -784,11 +933,15 @@ def _timed_rail_plan(mode: str, icon: str, label: str, km: float, it: dict[str, 
     }
 
 
+def taipei_metro_stations() -> list[dict[str, Any]]:
+    return [{**st, "system": sys_id} for sys_id in TAIPEI_SYSTEMS for st in mrt_service._by_system.get(sys_id, [])]
+
+
 class PlannerService:
     """Combines Greater Taipei direct buses, Taipei MRT, and Bus<->MRT transfer options."""
 
     def __init__(self) -> None:
-        self._graph = MrtGraph(mrt_service._by_system.get("TRTC", []))
+        self._graph = MrtGraph(taipei_metro_stations())
         self._mrt_list = list(self._graph.stations.values())
         self._plan_lock = threading.Lock()
         self._plan_cache: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
@@ -830,16 +983,27 @@ class PlannerService:
         hits.sort(key=lambda x: x[0])
         return hits[:limit]
 
+    @staticmethod
+    def _headway_wait(system: str, line: str, fallback: int, reach_min: int = 0) -> int:
+        """Average wait from the official headway at that time of day."""
+        clock = _plan_clock.get()
+        minute, day_bit = service_time((clock.start if clock else datetime.now(TAIPEI_TZ)) + timedelta(minutes=reach_min))
+        return transit_timetables.metro.wait_min(system, line, minute, day_bit) or fallback
+
     def _estimate_mrt_wait_min(
         self,
         origin_uid: str,
         first_line: str,
         from_code: str = "",
         to_code: str = "",
+        reach_min: int = 0,
     ) -> tuple[int, str]:
         clock = _plan_clock.get()
-        if not tdx_service.is_configured or (clock is not None and clock.scheduled):
-            return 3, "約 3 分（預估班距）"
+        system = (self._graph.stations.get(origin_uid) or {}).get("system", "TRTC")
+        usual = self._headway_wait(system, first_line, 6 if system != "TRTC" else 3, reach_min)
+        usual_text = f"約 {usual} 分（預估班距）"
+        if not tdx_service.is_configured or (clock is not None and clock.scheduled) or system != "TRTC":
+            return usual, usual_text
         try:
             st = self._graph.stations[origin_uid]
             codes = {c["code"] for c in st.get("codes", [])}
@@ -878,7 +1042,7 @@ class PlannerService:
                 if not dest_id:
                     mins_all.append(est_min)
             if mins_short and not mins_dir:
-                w = min(mins_short) + 3
+                w = min(mins_short) + usual
                 return w, f"約 {w} 分（預估班距，前一班不到這站）"
             chosen = mins_dir or mins_all
             if chosen:
@@ -886,7 +1050,7 @@ class PlannerService:
                 return max(1, best_min), ("進站中" if best_min <= 0 else f"約 {best_min} 分進站")
         except Exception:
             logger.debug("Live MRT wait estimation skipped")
-        return 3, "約 3 分（預估班距）"
+        return usual, usual_text
 
     @staticmethod
     def _pick_bus_wait_and_best(
@@ -922,6 +1086,8 @@ class PlannerService:
 
         def _route_wait_min(r: dict[str, Any]) -> tuple[int, int]:
             eta_sec = r["eta"]["seconds"]
+            if r["eta"].get("status") == "timetable":
+                return max(0, round((eta_sec - reach_sec) / 60)), eta_sec
             live_w: Optional[int] = None
             # Transfer stops (reach >= 10m) require at least a 60s safety buffer to catch a live bus;
             # origin stops allow a 20s brisk-walk margin.
@@ -1027,7 +1193,7 @@ class PlannerService:
                         "total_min": total_min,
                         "transfers": 0,
                         "total_walk_m": total_walk_m,
-                        "summary_text": f"在「{pole['name']}({pole['compass']['short']})」搭 {preview_names}",
+                        "summary_text": f"在「{pole['name']}（{pole['compass']['short']}）」搭 {preview_names}",
                         "legs": [
                             {
                                 "type": "walk",
@@ -1129,8 +1295,8 @@ class PlannerService:
                         },
                         {
                             "type": "mrt",
-                            "from_station": {"uid": o_st["uid"], "name": o_st["name"], "lat": o_st["lat"], "lon": o_st["lon"], "codes": o_st["codes"]},
-                            "to_station": {"uid": d_st["uid"], "name": d_st["name"], "lat": d_st["lat"], "lon": d_st["lon"], "codes": d_st["codes"]},
+                            "from_station": {"uid": o_st["uid"], "system": o_st.get("system", "TRTC"), "name": o_st["name"], "lat": o_st["lat"], "lon": o_st["lon"], "codes": o_st["codes"]},
+                            "to_station": {"uid": d_st["uid"], "system": d_st.get("system", "TRTC"), "name": d_st["name"], "lat": d_st["lat"], "lon": d_st["lon"], "codes": d_st["codes"]},
                             "reach_min": walk1_min,
                             "wait_min": wait_min,
                             "wait_text": wait_text,
@@ -1274,7 +1440,10 @@ class PlannerService:
             routes = self._routes_best_first(routes, best_bus)
             walk2_min = estimate_walk_minutes(d2) if d2 > 40 else 0
             walk_to_station_min = estimate_walk_minutes(best_bus.get("dest_distance_m") or 0)
-            xfer_min = walk_to_station_min + MRT_GATE_MIN + MRT_DEFAULT_WAIT_MIN
+            xfer_min = walk_to_station_min + MRT_GATE_MIN + self._headway_wait(
+                hub.get("system", "TRTC"), mrt_path["segments"][0]["line"], MRT_DEFAULT_WAIT_MIN,
+                walk1_min + bus_wait_min + best_bus["est_ride_min"],
+            )
             total_min = (
                 walk1_min
                 + bus_wait_min
@@ -1327,8 +1496,8 @@ class PlannerService:
                         "type": "mrt",
                         "after_bus": True,
                         "reach_min": walk1_min + bus_wait_min + best_bus["est_ride_min"],
-                        "from_station": {"uid": hub["uid"], "name": hub["name"], "lat": hub["lat"], "lon": hub["lon"], "codes": hub["codes"]},
-                        "to_station": {"uid": d_st["uid"], "name": d_st["name"], "lat": d_st["lat"], "lon": d_st["lon"], "codes": d_st["codes"]},
+                        "from_station": {"uid": hub["uid"], "system": hub.get("system", "TRTC"), "name": hub["name"], "lat": hub["lat"], "lon": hub["lon"], "codes": hub["codes"]},
+                        "to_station": {"uid": d_st["uid"], "system": d_st.get("system", "TRTC"), "name": d_st["name"], "lat": d_st["lat"], "lon": d_st["lon"], "codes": d_st["codes"]},
                         "wait_min": xfer_min,
                         "wait_text": f"下車步行進站＋候車約 {xfer_min} 分",
                         "ride_min": mrt_path["ride_min"],
@@ -1504,8 +1673,8 @@ class PlannerService:
                     },
                     {
                         "type": "mrt",
-                        "from_station": {"uid": o_st["uid"], "name": o_st["name"], "lat": o_st["lat"], "lon": o_st["lon"], "codes": o_st["codes"]},
-                        "to_station": {"uid": hub["uid"], "name": hub["name"], "lat": hub["lat"], "lon": hub["lon"], "codes": hub["codes"]},
+                        "from_station": {"uid": o_st["uid"], "system": o_st.get("system", "TRTC"), "name": o_st["name"], "lat": o_st["lat"], "lon": o_st["lon"], "codes": o_st["codes"]},
+                        "to_station": {"uid": hub["uid"], "system": hub.get("system", "TRTC"), "name": hub["name"], "lat": hub["lat"], "lon": hub["lon"], "codes": hub["codes"]},
                         "reach_min": walk1_min,
                         "wait_min": mrt_wait_min,
                         "wait_text": mrt_wait_text,
@@ -1834,9 +2003,11 @@ class PlannerService:
                 plans.extend(self._city_metro_to_bus_plans(cts, idx, graph, from_lat, from_lon, to_lat, to_lon, reach))
         info["notices"].insert(
             0,
-            f"{cfg['name']}市區規劃：公車站序來自 TDX 每日資料，車程依距離估算；"
+            f"{cfg['name']}市區規劃：公車站序來自 TDX "
+            + ("備用資料（暫時連不上每日資料），" if idx is not None and idx.bundled else "每日資料，")
+            + "車程依距離估算；"
             + ("起站即時到站來自 TDX，" if info["live_eta"] else "")
-            + "轉乘後的公車與捷運等車時間依班距估算",
+            + "其他公車依班表，沒有班表的依班距估算",
         )
         return plans, info, direct_res
 
@@ -1852,7 +2023,7 @@ class PlannerService:
                     continue
                 walk1 = estimate_walk_minutes(d1)
                 walk2 = estimate_walk_minutes(d2) if d2 > 40 else 0
-                wait = graph.line_wait(path["first_line"])
+                wait = self._headway_wait(path["segments"][0]["system"], path["first_line"], graph.line_wait(path["first_line"]))
                 total = walk1 + MRT_GATE_MIN + wait + path["ride_min"] + MRT_GATE_MIN + walk2
                 icon, name = self._metro_kind_label(path)
                 o_name, d_name = station_label(o_st["name"]), station_label(d_st["name"])
@@ -1935,7 +2106,7 @@ class PlannerService:
             routes = self._routes_best_first(routes, best_bus)
             to_st_m = best_bus.get("dest_distance_m") or 0
             to_st_min = estimate_walk_minutes(to_st_m) if to_st_m > 30 else 0
-            m_wait = graph.line_wait(path["first_line"])
+            m_wait = self._headway_wait(path["segments"][0]["system"], path["first_line"], graph.line_wait(path["first_line"]))
             walk2 = estimate_walk_minutes(d2) if d2 > 40 else 0
             total = (
                 pole["walk_min"] + bus_wait + best_bus["est_ride_min"] + to_st_min + MRT_GATE_MIN
@@ -2027,7 +2198,7 @@ class PlannerService:
                 continue
             _, d1, o_st, path = best_orig
             walk1 = estimate_walk_minutes(d1)
-            m_wait = graph.line_wait(path["first_line"])
+            m_wait = self._headway_wait(path["segments"][0]["system"], path["first_line"], graph.line_wait(path["first_line"]))
             base = walk1 + MRT_GATE_MIN + m_wait + path["ride_min"] + MRT_GATE_MIN
             picked = self._pick_best_pole_option(poles, base_reach_min=base, multi_route_pool=True)
             if picked is None:
@@ -2165,6 +2336,10 @@ class PlannerService:
             city_plans, city_info, direct_res = self._build_city_plans(
                 city_code, from_lat, from_lon, to_lat, to_lon, prio
             )
+            if t_mode == "arrive":
+                city_plans = self._city_plans_arriving(
+                    city_plans, start_dt, target_dt, city_code, from_lat, from_lon, to_lat, to_lon, prio
+                )
             plans.extend(city_plans)
         else:
             direct_res = bus_service.plan_direct_buses(
@@ -2223,6 +2398,9 @@ class PlannerService:
                     )
                 )
 
+        if straight_m >= COACH_MIN_TRIP_M:
+            plans.extend(self._build_coach_plans(from_lat, from_lon, to_lat, to_lon, t_mode, start_dt, target_dt))
+
         target_date_str = target_dt.strftime("%Y-%m-%d")
         out_of_service: set[str] = set()
         for p in plans:
@@ -2250,6 +2428,9 @@ class PlannerService:
             p["crosses_midnight"] = p["arrival_date"] != p["departure_date"]
             p["is_past_departure"] = t_mode == "arrive" and dep_dt < now_tpe
             for leg in p.get("legs") or []:
+                if leg.get("type") == "bus_pole" and leg.get("routes"):
+                    leg["side_check"] = _side_check(leg["routes"][0])
+                    _label_city_pole(p, leg)
                 if leg.get("type") == "intercity_rail" and not leg.get("target_date"):
                     leg["target_date"] = p["departure_date"]
 
@@ -2262,7 +2443,7 @@ class PlannerService:
                     "可改選 06:00 之後出發，或改搭計程車。"
                 )
             elif out_of_service:
-                service_notice = "這個時間部分捷運或公車已收班，以下只列出還搭得到的方案（捷運約 06:00–24:00）。"
+                service_notice = "這個時間部分捷運或公車已收班，以下只列出還搭得到的方案。"
 
         if prio == "least_walk":
             plans.sort(key=lambda p: (p["total_walk_m"] // 120, _effective_min(p), p["transfers"]))
@@ -2306,6 +2487,159 @@ class PlannerService:
                 self._plan_cache.clear()
             self._plan_cache[cache_key] = (time.monotonic() + 20.0, result)
         return result
+
+    def _city_plans_arriving(
+        self, plans: list[dict[str, Any]], start: datetime, target: datetime, *args: Any
+    ) -> list[dict[str, Any]]:
+        """"Arrive by" with timetabled buses: start earlier until their real times fit.
+
+        plans were built for a rough start time; those without a scheduled bus are kept as they are
+        (the caller counts back from the target).
+        """
+
+        def timetabled(p: dict[str, Any]) -> bool:
+            return any(
+                leg["type"] == "bus_pole" and (leg["routes"][0].get("eta") or {}).get("status") == "timetable"
+                for leg in p["legs"]
+            )
+
+        out = {p["id"]: p for p in plans if not timetabled(p)}
+        fits: dict[str, dict[str, Any]] = {}
+        for earlier in (0, 30, 60, 90):
+            begin = start - timedelta(minutes=earlier)
+            if earlier:
+                _plan_clock.set(PlanClock(start=begin, scheduled=True))
+                plans = self._build_city_plans(*args)[0]
+            late = False
+            for p in plans:
+                if not timetabled(p) or p["id"] in fits:
+                    continue
+                if begin + timedelta(minutes=int(p["total_min"])) > target:
+                    late = True
+                    continue
+                slack = _trim_first_wait(p)
+                p["fixed_departure_dt"] = begin + timedelta(minutes=slack)
+                p["fixed_arrival_dt"] = p["fixed_departure_dt"] + timedelta(minutes=int(p["total_min"]))
+                fits[p["id"]] = p
+            if fits or not late:
+                break
+        _plan_clock.set(PlanClock(start=start, scheduled=True))
+        return list(out.values()) + [p for i, p in fits.items() if i not in out]
+
+    def _build_coach_plans(
+        self, from_lat: float, from_lon: float, to_lat: float, to_lon: float,
+        t_mode: str, start: datetime, target: datetime,
+    ) -> list[dict[str, Any]]:
+        """公路客運／國道客運: one coach, timed with its timetable, plus the way to and from its stops."""
+        index = coach_service.index()
+        if index is None:
+            return []
+        arrive = t_mode == "arrive"
+        base_min, day_bit = service_time(target if arrive else start)
+        base_dt = target if arrive else start
+        plans: list[dict[str, Any]] = []
+        for c in index.corridors((from_lat, from_lon), (to_lat, to_lon)):
+            a, b = c["from"], c["to"]
+            trip_m = haversine_m(a["lat"], a["lon"], b["lat"], b["lon"])
+            if trip_m < COACH_MIN_TRIP_M * 0.6 or trip_m < 1.5 * (a["distance_m"] + b["distance_m"]):
+                continue  # mostly spent getting to and from the coach
+            access, egress = _station_access(a["distance_m"]), _station_access(b["distance_m"])
+            if arrive:
+                rides = index.timed(c, day_bit, arrive_by=base_min - egress["minutes"])
+            else:
+                rides = index.timed(c, day_bit, after=base_min + access["minutes"] + COACH_BUFFER_MIN)
+            if not rides:
+                continue
+            best = rides[0]
+            if arrive:
+                leave = best["at"] - COACH_BUFFER_MIN - access["minutes"]
+            else:
+                leave = base_min
+            access = _timed_access(access, leave % 1440)
+            if egress["by"] == "transit" and _is_late_night(best["arrive"] % 1440):
+                egress = _taxi_access(egress, "late_night")
+            end = best["arrive"] + egress["minutes"]
+            reach = access["minutes"]
+            routes = []
+            for x in rides[:6]:
+                if x["at"] < leave + reach:
+                    continue
+                table, r = index.table, x["route"]
+                names = [table.stops[s][1] for s in r["s"][x["i"]: x["j"] + 1]]
+                seconds = (x["at"] - leave) * 60
+                routes.append({
+                    "route_key": f"TDX:{r['route']}",
+                    "route_name": r["n"],
+                    "go_back": str(r["d"]),
+                    "dest_go_back": str(r["d"]),
+                    "headsign": table.stops[r["s"][-1]][1],
+                    "stop_key": f"TDX:{table.stops[r['s'][x['i']]][0]}",
+                    "eta": {
+                        "seconds": seconds, "status": "timetable", "sort_key": seconds,
+                        "label": f"約每 {x['gap']} 分" if x.get("gap") else f"{to_clock(x['at'])} 班表",
+                    },
+                    "next_times": [to_clock(t) for t in x.get("following") or []],
+                    "next_stop": names[1] if len(names) > 1 else "",
+                    "approaching_bus": None,
+                    "est_ride_min": x["ride"],
+                    "est_headway_min": x.get("gap") or 60,
+                    "stops_count": x["j"] - x["i"],
+                    "dest_stop_name": b["name"],
+                    "dest_distance_m": round(b["distance_m"]),
+                    "via_stops": names if len(names) <= 40 else names[:20] + ["…"] + names[-19:],
+                    "nationwide": True,
+                    "coach": True,
+                })
+            if not routes:
+                continue
+            following = index.table.stops[best["route"]["s"][best["i"] + 1]]
+            if haversine_m(a["lat"], a["lon"], following[2], following[3]) <= 2000:
+                compass = with_next_stop(bearing_to_zh(initial_bearing(a["lat"], a["lon"], following[2], following[3])), [following[1]])
+            else:  # straight on to the motorway: the direction of a far stop says nothing about the kerb
+                compass = {"label": f"下一站 {following[1]}", "short": "站", "arrow": "→"}
+            leave_dt = base_dt + timedelta(minutes=leave - base_min)
+            plans.append({
+                "id": f"coach:{a['uid']}:{b['uid']}",
+                "kind": "coach",
+                "kind_label": "🚌 公路／國道客運",
+                "total_min": end - leave,
+                "transfers": int(access["by"] != "walk") + int(egress["by"] != "walk"),
+                "total_walk_m": access["walk_m"] + egress["walk_m"],
+                "summary_text": f"{to_clock(best['at'])} 在「{a['name']}」搭客運 {best['route']['n']} 到「{b['name']}」（依班表，車程為估算）",
+                "fixed_departure_dt": leave_dt,
+                "fixed_arrival_dt": leave_dt + timedelta(minutes=end - leave),
+                "legs": [
+                    _coach_access_leg("to_station", a, access),
+                    {
+                        "type": "bus_pole",
+                        "coach": True,
+                        "pole": {
+                            "pole_id": f"TW:{a['uid']}", "name": a["name"], "address": "", "lat": a["lat"], "lon": a["lon"],
+                            "compass": {k: compass[k] for k in ("label", "short", "arrow")},
+                            "distance_m": round(a["distance_m"]), "walk_min": estimate_walk_minutes(a["distance_m"]),
+                            "summary": f"共 {len(routes)} 條客運可到・建議先搭 {best['route']['n']}",
+                        },
+                        "routes": routes,
+                        "best_route_name": best["route"]["n"],
+                        "reach_min": reach,
+                        "wait_min": best["at"] - leave - reach,
+                        "ride_min": best["ride"],
+                    },
+                    _coach_access_leg("from_station", b, egress),
+                ],
+            })
+        plans.sort(key=lambda p: (p["total_min"], p["total_walk_m"]))
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for p in plans:
+            name = p["legs"][1]["best_route_name"]
+            if name in seen:
+                continue
+            seen.add(name)
+            out.append(p)
+            if len(out) >= 3:
+                break
+        return out
 
     @staticmethod
     def _build_intercity_rail_plans(

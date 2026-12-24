@@ -23,17 +23,12 @@ import {
   getFreshLocation,
   locationStatusText,
 } from "./location.js";
+import { sideCheckHtml } from "./plan-format.js";
 
 let map = null;
 let accuracyCircle = null;
 let lockLine = null;
 let lockDistanceHistory = [];
-
-const COMPASS_8 = ["北", "東北", "東", "東南", "南", "西南", "西", "西北"];
-
-function compassName(deg) {
-  return COMPASS_8[Math.round(deg / 45) % 8];
-}
 
 /** Where a target is relative to the way you face: 正前方 / 右前方 / … / 後方. */
 function relativeDirection(bearing, heading) {
@@ -94,7 +89,7 @@ function updateLockGuidance() {
     text = `站牌在你的${rel.text}・${dist}m`;
     ok = rel.ok;
   } else {
-    text = `站牌在你的${compassName(bearing)}方・${dist}m（拿起手機或走幾步就會顯示前後左右）`;
+    text = `離站牌 ${dist}m（拿起手機或走幾步，就會顯示在你的前後左右哪一邊）`;
   }
   if (gettingFarther) {
     text = `⚠️ 距離變遠了（${first.dist}m → ${dist}m），可能走反了・${text}`;
@@ -731,7 +726,8 @@ function renderLockOverlay() {
   banner.innerHTML = `
     <div style="min-width:0;">
       <div style="font-weight:700;">✅ 鎖定：${escapeHtml(lock.routeName)} ${escapeHtml(lock.headsign)}</div>
-      <div style="font-size:12px;opacity:0.9;">請走去「${escapeHtml(t.name)}」${escapeHtml(t.compass?.label || "")}（${escapeHtml(t.address || "綠點位置")}）</div>
+      <div style="font-size:12px;opacity:0.9;">請走去「${escapeHtml(t.name)}」（${escapeHtml(t.address || "綠點位置")}）</div>
+      ${lock.sideCheck ? sideCheckHtml(lock.sideCheck.next, lock.sideCheck.wrong_next, lock.sideCheck.route) : sideCheckHtml(t.compass?.next, t.compass?.wrong_next || opp?.compass?.next)}
       <div id="lock-guidance" class="lock-guidance" aria-live="polite"></div>
     </div>
     <div style="display:flex;gap:6px;flex-shrink:0;">
@@ -754,13 +750,13 @@ function renderLockOverlay() {
   L.marker([t.lat, t.lon], {
     icon: L.divIcon({
       className: "",
-      html: `<div class="stop-pin target-ok">${escapeHtml(t.compass?.arrow || "✓")}</div>`,
+      html: `<div class="stop-pin target-ok">✓</div>`,
       iconSize: [36, 36],
       iconAnchor: [18, 18],
     }),
     zIndexOffset: 950,
   })
-    .bindTooltip(`✅ 正確站牌：${escapeHtml(t.name)}（${escapeHtml(t.compass?.label || "")}）`, { permanent: true, direction: "top" })
+    .bindTooltip(`✅ 在這裡搭：${escapeHtml(t.name)}`, { permanent: true, direction: "top" })
     .addTo(lockLayerGroup);
 
   if (opp && (opp.lat !== t.lat || opp.lon !== t.lon)) {
@@ -773,7 +769,7 @@ function renderLockOverlay() {
       }),
       zIndexOffset: 800,
     })
-      .bindTooltip(`❌ 反方向站牌（別走錯這側）`, { permanent: true, direction: "bottom" })
+      .bindTooltip(`❌ 反方向，別走到這側`, { permanent: true, direction: "bottom" })
       .addTo(lockLayerGroup);
   }
 }
@@ -801,12 +797,12 @@ function renderStopsSheet() {
             <div>
               <div class="stop-title">
                 <span>${escapeHtml(pole.name)}</span>
-                <span class="dir-badge">${escapeHtml(pole.compass?.arrow || "")} ${escapeHtml(pole.compass?.label || "")}</span>
+                <span class="dir-badge">${escapeHtml(pole.compass?.label || "")}</span>
               </div>
               <div class="meta-line">
                 📍 ${escapeHtml(distanceFromLabel())} ${pole.distance_m}m（走路約 ${pole.walk_min} 分）${pole.address ? `｜${escapeHtml(pole.address)}` : ""}
               </div>
-              ${hasOpp ? `<div class="meta-line" style="color:var(--danger-text);">⚠️ 對向另有同名站牌，請確認下個經過站或按路線鎖定</div>` : ""}
+              ${hasOpp ? `<div class="meta-line" style="color:var(--danger-text);">⚠️ 馬路對面有同名站牌${pole.compass?.wrong_next ? `，那邊的下一站是 ${escapeHtml(pole.compass.wrong_next)}` : ""}</div>` : ""}
             </div>
             <button class="btn btn-soft btn-sm js-open-pole" data-pole="${escapeHtml(pole.pole_id)}" type="button">展開</button>
           </div>
@@ -855,7 +851,7 @@ function renderStopDetailInSheet(pole) {
     .map(
       (op) => `
       <button class="btn btn-outline btn-sm js-switch-opp" data-pole="${escapeHtml(op.pole_id)}" type="button">
-        ⇄ 切到對向（${escapeHtml(op.compass?.label || "")}${op.address ? `・${escapeHtml(op.address)}` : ""}・${op.route_count}線）
+        ⇄ 切到對面那側（${escapeHtml(op.compass?.label || "")}${op.address ? `・${escapeHtml(op.address)}` : ""}・${op.route_count}線）
       </button>
     `
     )
@@ -873,7 +869,7 @@ function renderStopDetailInSheet(pole) {
     <div class="card card-guide" style="margin-bottom:10px;">
       <div class="stop-title">
         <span>${escapeHtml(pole.name)}</span>
-        <span class="dir-badge">${escapeHtml(pole.compass?.arrow || "")} ${escapeHtml(pole.compass?.label || "")}</span>
+        <span class="dir-badge">${escapeHtml(pole.compass?.label || "")}</span>
       </div>
       <div class="meta-line">📍 位置：${escapeHtml(pole.address || `${pole.lat.toFixed(5)}, ${pole.lon.toFixed(5)}`)}</div>
       <div class="meta-line">🚶 距離目前位置 ${pole.distance_m} 公尺（步行約 ${pole.walk_min} 分鐘）</div>

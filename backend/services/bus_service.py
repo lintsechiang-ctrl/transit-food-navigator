@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -15,6 +16,7 @@ from typing import Any, Optional
 
 import requests
 
+from backend.config import LOCAL_CACHE_DIR
 from backend.http_client import pooled_get
 
 logger = logging.getLogger(__name__)
@@ -26,6 +28,8 @@ from backend.geo import (
     extract_address_direction_hint,
     haversine_m,
     initial_bearing,
+    strip_direction_hint,
+    with_next_stop,
 )
 
 CITY_SOURCES: dict[str, str] = {
@@ -50,6 +54,31 @@ def _fetch_gz_json(city: str, filename: str) -> list[dict[str, Any]]:
         return data
     items = data.get("BusInfo", [])
     return items if isinstance(items, list) else []
+
+
+def _fetch_static(city: str, filename: str) -> list[dict[str, Any]]:
+    """A daily feed, or its last good copy on this computer when the source is broken."""
+    copy = LOCAL_CACHE_DIR / "bus_static" / f"{city}_{filename}"
+    try:
+        rows = _fetch_gz_json(city, filename)
+        if not rows:
+            raise ValueError("empty feed")
+    except Exception as exc:
+        try:
+            rows = json.loads(gzip.decompress(copy.read_bytes()))
+        except Exception:
+            raise exc
+        logger.warning("Bus feed %s/%s is broken (%s); using the last good copy", city, filename, type(exc).__name__)
+        return rows
+    if os.getenv("TESTING") != "1":
+        try:
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            tmp = copy.with_suffix(".tmp")
+            tmp.write_bytes(gzip.compress(json.dumps(rows, ensure_ascii=False).encode("utf-8"), 6))
+            tmp.replace(copy)
+        except Exception as exc:
+            logger.warning("Could not keep a copy of the bus feed: %s", exc)
+    return rows
 
 
 def _fetch_gz_json_safe(city: str, filename: str) -> list[dict[str, Any]]:
@@ -328,19 +357,24 @@ class BusService:
 
     def _build_static_index(self) -> StaticBusIndex:
         with ThreadPoolExecutor(max_workers=4) as pool:
-            f_tpe_r = pool.submit(_fetch_gz_json, "TPE", "GetRoute.gz")
-            f_tpe_s = pool.submit(_fetch_gz_json, "TPE", "GetStop.gz")
-            f_ntpc_r = pool.submit(_fetch_gz_json, "NTPC", "GetRoute.gz")
-            f_ntpc_s = pool.submit(_fetch_gz_json, "NTPC", "GetStop.gz")
-
-            raw_routes = {
-                "TPE": f_tpe_r.result(),
-                "NTPC": f_ntpc_r.result(),
+            feeds = {
+                city: (pool.submit(_fetch_static, city, "GetRoute.gz"), pool.submit(_fetch_static, city, "GetStop.gz"))
+                for city in ("TPE", "NTPC")
             }
-            raw_stops = {
-                "TPE": f_tpe_s.result(),
-                "NTPC": f_ntpc_s.result(),
-            }
+            raw_routes: dict[str, list[dict[str, Any]]] = {}
+            raw_stops: dict[str, list[dict[str, Any]]] = {}
+            failed: Optional[Exception] = None
+            for city, (f_routes, f_stops) in feeds.items():
+                try:
+                    raw_routes[city], raw_stops[city] = f_routes.result(), f_stops.result()
+                except Exception as exc:
+                    raw_routes.pop(city, None)
+                    failed = exc
+            # One city is better than none, but never replace a complete index with a partial one
+            if failed is not None and (not raw_stops or self._static is not None):
+                raise failed
+            if failed is not None:
+                logger.warning("Bus feeds of one city are unavailable; serving the other: %s", failed)
 
         routes: dict[str, dict[str, Any]] = {}
         path_routes: dict[str, str] = {}
@@ -474,7 +508,7 @@ class BusService:
                 st["static_seg_min"] = round(seg_min, 3)
                 st["cum_min"] = round(cum_min, 2)
                 st["bearing"] = bearing
-                st["compass"] = bearing_to_zh(bearing)
+                st["compass"] = with_next_stop(bearing_to_zh(bearing), next_stops[:1])
                 st["next_stops"] = next_stops
                 st["headsign"] = headsign
                 st["route_name"] = route_name
@@ -482,6 +516,18 @@ class BusService:
                 stop_lookup[st["stop_key"]] = st
 
             route_stops.setdefault(route_key, {})[gb] = arr
+
+        # Same stop on the other side of the road: its next stop is how a rider notices the mistake
+        for dirs in route_stops.values():
+            for gb, arr in dirs.items():
+                others = {}
+                for other in dirs.get("1" if gb == "0" else "0", []):
+                    if other["next_stops"]:
+                        others.setdefault(other["name"], other)
+                for st in arr:
+                    other = others.get(st["name"])
+                    if other and st["next_stops"] and 12.0 <= haversine_m(st["lat"], st["lon"], other["lat"], other["lon"]) <= 200.0:
+                        st["compass"] = with_next_stop(st["compass"], st["next_stops"][:1], other["next_stops"][0])
 
         # Detect one-way turnaround loops (e.g. 912 at 市政府, 949 around 台電大樓/古亭/師大, 棕21/綠1)
         for route_key, dirs in route_stops.items():
@@ -640,6 +686,16 @@ class BusService:
             pole["opposite_pole_ids"] = opps[:3]
 
         physical_by_id = {p["pole_id"]: p for p in physical_stops}
+        for pole in physical_stops:
+            names = [r["next_stops"][0] for r in pole["routes"] if r["next_stops"]]
+            pole["compass"] = with_next_stop(pole["compass"], names)
+            pole["address"] = strip_direction_hint(pole["address"])
+        for pole in physical_stops:
+            for oid in pole["opposite_pole_ids"][:1]:
+                names = [r["next_stops"][0] for r in pole["routes"] if r["next_stops"]]
+                pole["compass"] = with_next_stop(pole["compass"], names, str(physical_by_id[oid]["compass"].get("next") or ""))
+        for st in stop_lookup.values():
+            st["address"] = strip_direction_hint(st["address"])
         return StaticBusIndex(
             built_at=time.time(),
             routes=routes,
@@ -651,6 +707,14 @@ class BusService:
             path_routes=path_routes,
         )
 
+    def side_check(self, stop_key: str) -> Optional[dict[str, str]]:
+        """{"next", "wrong_next"}: next stop of this route here, and on the wrong side of the road."""
+        st = self._static.stop_lookup.get(stop_key) if self._static is not None else None
+        compass = (st or {}).get("compass") or {}
+        if not compass.get("next"):
+            return None
+        return {"next": str(compass["next"]), "wrong_next": str(compass.get("wrong_next") or "")}
+
     def _get_static(self) -> StaticBusIndex:
         now = time.time()
         with self._static_lock:
@@ -660,6 +724,10 @@ class BusService:
                 return self._static
             try:
                 self._static = self._build_static_index()
+                if len({r["city"] for r in self._static.routes.values()}) == 1:
+                    self._static.built_at = now - STATIC_TTL_SECONDS  # half the data: try again in 5 minutes
+                    self._static_retry_after = now + 300.0
+                    return self._static
                 self._static_retry_after = 0.0
                 return self._static
             except Exception:

@@ -25,9 +25,11 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from backend.config import LOCAL_CACHE_DIR
-from backend.geo import bearing_to_zh, estimate_walk_minutes, haversine_m, initial_bearing
-from backend.services.mrt_service import LINE_COLORS, mrt_service
+from backend.geo import bearing_to_zh, estimate_walk_minutes, haversine_m, initial_bearing, with_next_stop
+from backend.services.mrt_service import LINE_COLORS, code_order, mrt_service
 from backend.services.tdx_service import TdxRateLimitError, tdx_service
+from backend.services.transit_timetable import transit_timetables
+from backend.services.tw_bus_service import TDX_PREFIX_TO_CITY
 
 logger = logging.getLogger(__name__)
 
@@ -112,7 +114,6 @@ LINE_META: dict[str, dict[str, Any]] = {
 METRO_XFER_WALK_M = 380.0  # out-of-station transfer between nearby stations of different lines
 SYSTEM_LABEL = {"KRTC": "捷運", "KLRT": "輕軌", "TMRT": "捷運", "TYMC": "機捷"}
 
-_CODE_RE = re.compile(r"^([A-Za-z]+?)(\d+)([A-Za-z]?)$")
 _COMPASS_KEYS = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
 
 
@@ -210,6 +211,7 @@ class CityBusIndex:
 
     def __init__(self, code: str, compact: dict[str, Any]) -> None:
         self.code = code
+        self.bundled = False
         self.stops: list[tuple[str, str, float, float]] = [
             (str(s[0]), str(s[1]), float(s[2]), float(s[3])) for s in compact.get("stops") or []
         ]
@@ -307,7 +309,7 @@ class CityBusIndex:
         if pos + 1 >= len(seq):
             return bearing_to_zh(None)
         a, b = self.stops[seq[pos]], self.stops[seq[pos + 1]]
-        return bearing_to_zh(initial_bearing(a[2], a[3], b[2], b[3]))
+        return with_next_stop(bearing_to_zh(initial_bearing(a[2], a[3], b[2], b[3])), [b[1]])
 
     def pole_payload(self, s_ix: int, p_ix: int, pos: int, dist_m: float) -> dict[str, Any]:
         s = self.stops[s_ix]
@@ -317,7 +319,7 @@ class CityBusIndex:
             "name": s[1],
             "norm_name": s[1],
             "address": "",
-            "compass": {"label": compass["label"], "short": compass["short"], "arrow": compass["arrow"]},
+            "compass": {k: compass[k] for k in ("label", "short", "arrow", "next") if k in compass},
             "lat": s[2],
             "lon": s[3],
             "distance_m": round(dist_m),
@@ -344,6 +346,8 @@ class CityBusIndex:
             "dest_go_back": str(pat["dir"]),
             "headsign": pat["headsign"],
             "stop_key": f"TDX:{board[0]}",
+            "dest_stop_key": f"TDX:{alight[0]}",
+            "next_stop": self.stops[seq[i + 1]][1],
             "eta": eta or unknown_eta(),
             "approaching_bus": {"bus_id": plate} if plate else None,
             "est_ride_min": self.ride_min(p_ix, i, j),
@@ -358,15 +362,6 @@ class CityBusIndex:
 
 # ---------------------------------------------------------------------------
 # Metro / light rail outside Taipei
-
-
-def _code_order(code: str) -> tuple[int, int, str]:
-    """O1 < O2 < … < O14 < OT1; R4 < R4A < R5; RK1 after R24; G8 < G8a < G9."""
-    m = _CODE_RE.match(code)
-    if not m:
-        return (9, 999, code)
-    prefix, num, suffix = m.group(1), int(m.group(2)), m.group(3).upper()
-    return (len(prefix), num, suffix)
 
 
 class CityMetroGraph:
@@ -384,7 +379,7 @@ class CityMetroGraph:
                 key = f"{sys_id}:{st['uid']}"
                 self.stations[key] = {**st, "key": key, "system": sys_id}
                 for c in st.get("codes") or []:
-                    by_line.setdefault(c["line"], []).append((_code_order(c["code"]), c["code"], key))
+                    by_line.setdefault(c["line"], []).append((code_order(c["code"]), c["code"], key))
                     self.code_of[(key, c["line"])] = c["code"]
         line_system: dict[str, str] = {}
         for line, entries in by_line.items():
@@ -521,6 +516,7 @@ class CityMetroGraph:
             segments.append(
                 {
                     "line": line,
+                    "system": self.stations[n_from[0]]["system"],
                     "badge": meta.get("badge", line),
                     "line_name": meta.get("name", line),
                     "color": LINE_COLORS.get(line, "#0b8f83"),
@@ -536,10 +532,19 @@ class CityMetroGraph:
             )
         if not segments:
             return None
+        saved = 0.0
+        for seg in segments:
+            # 機捷 publishes every station pair, so the express trains' real time is known
+            direct = (mrt_service._official_hops.get("TYMC") or {}).get(f"{seg['from_code']}>{seg['to_code']}")
+            if seg["system"] == "TYMC" and direct and direct / 60.0 < seg["raw_min"]:
+                seg["express"] = seg["raw_min"] - direct / 60.0 >= 3  # 直達車
+                saved += seg["raw_min"] - direct / 60.0
+                seg["raw_min"] = direct / 60.0
         for seg in segments:
             seg["est_min"] = max(2, round(seg.pop("raw_min")))
             seg["headsign"] = self._headsign(seg["line"], seg["from_uid"], seg["to_uid"])
         total_cost, total_xfer, total_stops = best[target]
+        total_cost -= saved
         return {
             "ride_min": max(2, round(total_cost)),
             "transfers": total_xfer,
@@ -674,18 +679,32 @@ class CityTransitService:
                 if now - disk[0] > INDEX_FRESH_SEC and tdx_service.is_configured:
                     self._refresh_in_background(code)
                 return idx
-            if not allow_download or not tdx_service.is_configured or now < self._retry_after.get(code, 0.0):
+            if not allow_download:
                 return None
+            if not tdx_service.is_configured or now < self._retry_after.get(code, 0.0):
+                return self._bundled_index(code)
             try:
                 data = self._download(code)
             except Exception as exc:
                 logger.warning("City transit %s download failed: %s", code, exc)
                 with self._lock:
                     self._retry_after[code] = time.time() + _retry_delay(exc)
-                return None
+                return self._bundled_index(code)
             if not data:
-                return None
+                return self._bundled_index(code)
             return self.set_index(code, data, data["fetched_at"])
+
+    def _bundled_index(self, code: str) -> Optional[CityBusIndex]:
+        """Stop sequences from the timetable files on disk while TDX cannot be reached."""
+        table = transit_timetables.city(TDX_PREFIX_TO_CITY.get(code, ""))
+        if table is None:
+            return None
+        idx = self.set_index(
+            code, {"stops": table.stops, "routes": [{**r, "r": r["route"]} for r in table.routes]},
+            time.time() - INDEX_FRESH_SEC - 1,  # stale: the next request refreshes it in the background
+        )
+        idx.bundled = True
+        return idx
 
     def metro(self, code: str) -> Optional[CityMetroGraph]:
         systems = tuple(CITY_CONFIGS.get(code, {}).get("metro") or ())
