@@ -201,6 +201,44 @@ class BusFeedTests(unittest.TestCase):
                 svc._build_static_index()
 
 
+class OfficialHeadwayTests(unittest.TestCase):
+    def _service(self):
+        from backend.services import bus_service as bs
+
+        def deps(day, *times):
+            return [{"PathAttributeId": "900", "DateType": "0", "DateValue": day, "DepartureTime": t} for t in times]
+
+        band = {"PathAttributeId": "2", "DateType": "0", "DateValue": "2", "LongHeadway": "20", "LowHeadway": "30"}
+        semi = [{**band, "StartTime": "2200", "EndTime": "0000"}, {**band, "DateType": "1", "DateValue": "20261225"}]
+        raw = {"TPE": (semi, deps("2", "0500", "0540", "0710", "0040") + deps("1", "0800", "1815"))}
+        svc = bs.BusService()
+        svc._static = bs.StaticBusIndex(built_at=0, headways=bs._official_headways(raw, {"TPE:900": "TPE:1"}))
+        return svc
+
+    def test_gap_between_departures_at_that_time(self) -> None:
+        svc = self._service()
+        monday = datetime(2026, 12, 21)
+        self.assertEqual(svc.headway_at("TPE:1", "", monday.replace(hour=5, minute=20)), 40)
+        self.assertEqual(svc.headway_at("TPE:1", "", monday.replace(hour=6)), 90)
+        self.assertEqual(svc.headway_at("TPE:1", "", datetime(2026, 12, 20, 9)), 615)  # Sunday
+        self.assertIsNone(svc.headway_at("TPE:1", "", datetime(2026, 12, 23, 9)))  # nothing published that day
+        self.assertIsNone(svc.headway_at("TPE:404", "", monday))
+
+    def test_band_that_ends_at_midnight(self) -> None:
+        self.assertEqual(self._service().headway_at("TPE:2", "", datetime(2026, 12, 21, 23, 30)), 25)
+
+    def test_rare_bus_is_not_a_short_wait(self) -> None:
+        from backend.services.planner_service import PlannerService
+
+        eta = {"seconds": None, "status": "scheduled"}
+        rare = {"route_name": "【測試資料】1", "est_headway_min": 90, "est_ride_min": 10, "eta": eta}
+        slower = {**rare, "route_name": "【測試資料】3", "est_headway_min": 10, "est_ride_min": 12}
+        self.assertEqual(PlannerService._pick_bus_wait_and_best([rare, slower], 20, True)[1]["route_name"], "【測試資料】3")
+        often = {"route_name": "【測試資料】2", "est_headway_min": 10, "est_ride_min": 20, "eta": eta}
+        self.assertEqual(PlannerService._pick_bus_wait_and_best([rare], 20)[0], 50)
+        self.assertEqual(PlannerService._pick_bus_wait_and_best([rare, often], 20)[1]["route_name"], "【測試資料】2")
+
+
 class AlertTests(unittest.TestCase):
     NORMAL = {"Alerts": [{"Title": "正常營運", "Description": "正常營運", "Status": 1}]}
     BAD = {"Alerts": [{"Title": "【測試資料】紅線延誤", "Description": "號誌異常", "Status": 2, "UpdateTime": "2026-12-24T08:33:24+08:00"}]}

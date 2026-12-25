@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 COLLECTION = "shared_budgets"
 CALL_TIMEOUT_SECONDS = 5.5
 RETRY_AFTER_ERROR_SECONDS = 60.0
+RETRY_AFTER_FIRST_ERROR_SECONDS = 8.0  # a single slow answer (cloud container just woke up)
 READ_CACHE_SECONDS = 180.0
 # Lowering a counter from the bill: only when it is clearly too high, keeping a safety margin
 DOWN_MIN_DIFF = 5
@@ -147,6 +148,7 @@ class SharedCounter:
         self._tried = False
         self._init_lock = threading.Lock()
         self._offline_until = 0.0
+        self._errors_in_a_row = 0
         self._last_error = ""
         self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="shared-budget")
         self._read_cache: dict[str, tuple[float, Optional[dict[str, Any]]]] = {}
@@ -209,14 +211,18 @@ class SharedCounter:
         """Run a Firestore call with a hard deadline; raise on timeout or error."""
         fut = self._pool.submit(fn)
         try:
-            return fut.result(timeout=CALL_TIMEOUT_SECONDS)
+            result = fut.result(timeout=CALL_TIMEOUT_SECONDS)
+            self._errors_in_a_row = 0
+            return result
         except FutureTimeout as exc:
             raise TimeoutError("Firestore did not answer in time") from exc
 
     def _note_error(self, exc: Exception) -> None:
         self._last_error = f"{type(exc).__name__}: {str(exc)[:160]}"
-        self._offline_until = time.time() + RETRY_AFTER_ERROR_SECONDS
-        logger.warning("Shared Places counter offline for %ds: %s", RETRY_AFTER_ERROR_SECONDS, self._last_error)
+        self._errors_in_a_row += 1
+        wait = RETRY_AFTER_FIRST_ERROR_SECONDS if self._errors_in_a_row == 1 else RETRY_AFTER_ERROR_SECONDS
+        self._offline_until = time.time() + wait
+        logger.warning("Shared Places counter offline for %ds: %s", wait, self._last_error)
 
     # ---- Counting ----
     def consume(

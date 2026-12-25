@@ -23,8 +23,7 @@ logger = logging.getLogger(__name__)
 TIMETABLE_DIR = DATA_DIR / "timetable"
 CUTOVER_MIN = 3 * 60
 MAX_CITIES = 3  # parsed files kept in memory (~6 MB per city, coaches 18 MB)
-BUS_M_PER_MIN = 330.0
-BUS_DWELL_MIN = 0.2
+COACH_DWELL_MIN = 0.2
 
 
 def coach_speed(gap_m: float) -> float:
@@ -129,15 +128,16 @@ class BusTimetable:
 
     def ride_min(self, r: dict[str, Any], i: int, j: int) -> int:
         """Minutes from stop position i to j, from the distances between stops."""
-        from backend.geo import haversine_m
+        from backend.geo import bus_hop_min, haversine_m
 
         cum = r.get("_cum")
         if cum is None:
             cum = [0.0]
             for a, b in zip(r["s"], r["s"][1:]):
                 sa, sb = self.stops[a], self.stops[b]
-                gap = haversine_m(sa[2], sa[3], sb[2], sb[3]) * (1.2 if self.coach else 1.0)
-                cum.append(cum[-1] + gap / (coach_speed(gap) if self.coach else BUS_M_PER_MIN) + BUS_DWELL_MIN)
+                gap = haversine_m(sa[2], sa[3], sb[2], sb[3])
+                road = gap * 1.2
+                cum.append(cum[-1] + (road / coach_speed(road) + COACH_DWELL_MIN if self.coach else bus_hop_min(gap)))
             r["_cum"] = cum
         return max(1, round(cum[j] - cum[i])) if j > i else 0
 

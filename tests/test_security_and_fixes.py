@@ -579,6 +579,26 @@ class RegressionHardeningTests(unittest.TestCase):
                 self.client.delete("/api/food/watch-areas/area1", headers={"X-App-Pin": "guest-a"}).status_code, 403
             )
 
+    def test_food_app_token_opens_food_only(self) -> None:
+        token = "t" * 40
+        head = {"X-Food-App-Token": token}
+        with (
+            mock.patch.object(config, "APP_ACCESS_PIN", "owner-pin"),
+            mock.patch.object(config, "FOOD_APP_TOKEN", token),
+            mock.patch("backend.app.food_service.search_nearby_food", return_value={"places": []}),
+        ):
+            self.assertEqual(self.client.get("/api/food/nearby?lat=25&lon=121.5", headers=head).status_code, 200)
+            usage = self.client.get("/api/food/usage", headers=head)
+            self.assertEqual(usage.status_code, 200)
+            self.assertIn("skus", usage.get_json()["places"])
+            self.assertEqual(self.client.get("/api/food/usage").status_code, 401)
+            self.assertEqual(self.client.get("/api/food/usage", headers={"X-Food-App-Token": "x" * 40}).status_code, 401)
+            for path in ("/api/mrt/stations?system=TRTC", "/api/alerts", "/api/sync"):
+                self.assertEqual(self.client.get(path, headers=head).status_code, 401, path)
+            with mock.patch.object(config, "FOOD_APP_TOKEN", "short"):
+                r = self.client.get("/api/food/usage", headers={"X-Food-App-Token": "short"})
+                self.assertEqual(r.status_code, 401)
+
     def test_guest_pin_revoked_immediately_when_removed(self) -> None:
         with (
             mock.patch.object(config, "APP_ACCESS_PIN", "owner-pin"),

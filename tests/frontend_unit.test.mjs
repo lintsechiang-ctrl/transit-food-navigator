@@ -384,3 +384,77 @@ test("right side of the road: checked by the next stop, wrong side only when it 
   assert.match(sideCheckHtml("乙", "", "923"), /923 的下一站/);
   assert.equal(sideCheckHtml("", "甲"), "");
 });
+
+const pushCheck = await import("../frontend/js/push-check.js");
+
+/** Fake device: `states` = what the server answers for each test push. */
+function fakePushDevice({ permission = "granted", usedKey = "AQID", states = ["ok"], arrives = true } = {}) {
+  const log = { subscribed: 0, unsubscribed: 0 };
+  let onMessage = null;
+  const makeSub = (key, n) => ({
+    endpoint: `https://push.test/${n}`,
+    options: { applicationServerKey: pushCheck.urlBase64ToUint8Array(key).buffer },
+    toJSON: () => ({ endpoint: `https://push.test/${n}` }),
+    unsubscribe: async () => {
+      log.unsubscribed += 1;
+      current = null;
+    },
+  });
+  let current = usedKey ? makeSub(usedKey, 0) : null;
+  const pushManager = {
+    getSubscription: async () => current,
+    subscribe: async () => (current = makeSub("AQID", ++log.subscribed)),
+  };
+  Object.assign(window, { Notification: 1, PushManager: 1 });
+  globalThis.Notification = { permission, requestPermission: async () => permission };
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      userAgent: "Android",
+      serviceWorker: { ready: Promise.resolve({ pushManager }), addEventListener: (_t, fn) => (onMessage = fn) },
+    },
+  });
+  pushCheck.initPushCheck();
+  globalThis.fetch = async (url, opts) => {
+    let data = { ok: true, public_key: "AQID" };
+    if (String(url).includes("test-push")) {
+      data = { ok: true, push_state: states.shift() };
+      const alertId = JSON.parse(opts.body).test_id;
+      if (data.push_state === "ok" && arrives) onMessage({ data: { type: "twtf-push-received", alertId } });
+    }
+    return { ok: true, status: 200, json: async () => data };
+  };
+  return log;
+}
+
+test("push check: passes on a healthy device without registering again", async () => {
+  const log = fakePushDevice();
+  const steps = {};
+  const res = await pushCheck.runPushCheck((id, s) => (steps[id] = s));
+  assert.equal(res.ok, true);
+  assert.equal(res.renewed, false);
+  assert.deepEqual(steps, { support: "ok", permission: "ok", register: "ok", send: "ok", receive: "ok" });
+  assert.deepEqual(log, { subscribed: 0, unsubscribed: 0 });
+});
+
+test("push check: registers again when the key differs or the push service rejects it", async () => {
+  let log = fakePushDevice({ usedKey: "BAUG" });
+  assert.equal((await pushCheck.runPushCheck(() => {})).renewed, true);
+  assert.deepEqual(log, { subscribed: 1, unsubscribed: 1 });
+  log = fakePushDevice({ states: ["rejected", "ok"] });
+  assert.equal((await pushCheck.runPushCheck(() => {})).renewed, true);
+  assert.deepEqual(log, { subscribed: 1, unsubscribed: 1 });
+  log = fakePushDevice({ states: ["gone", "gone"] });
+  assert.equal((await pushCheck.runPushCheck(() => {})).problem, "send");
+  assert.equal(log.subscribed, 1);
+});
+
+test("push check: names the blocked permission step", async () => {
+  fakePushDevice({ permission: "denied" });
+  const steps = {};
+  const res = await pushCheck.runPushCheck((id, s, note) => (steps[id] = [s, note]));
+  assert.equal(res.problem, "denied");
+  assert.equal(steps.permission[0], "bad");
+  assert.match(steps.permission[1], /允許/);
+  assert.equal(steps.register, undefined);
+});

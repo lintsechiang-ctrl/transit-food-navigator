@@ -93,6 +93,30 @@ class SharedBudgetTests(unittest.TestCase):
         self.assertTrue(self.budget.try_consume(1))
         self.assertEqual(self.fake.docs["places_nearby_enterprise"]["day_count"], 5)
 
+    def test_offline_block_is_not_reported_as_used_up(self) -> None:
+        self.assertTrue(self.budget.try_consume(5))  # past this host's share, far below the shared 10
+        self.fake.is_online = False
+        self.assertFalse(self.budget.try_consume(1))  # can't check the total: still spends nothing
+        self.assertEqual(self.budget.exhausted_message(), pb.OFFLINE_MESSAGE)
+        self.fake.is_online = True
+        self.assertTrue(self.budget.try_consume(5))
+        self.fake.is_online = False
+        self.assertFalse(self.budget.try_consume(1))
+        self.assertIn("已用完", self.budget.exhausted_message())  # it really was full when last seen
+
+    def test_one_slow_answer_retries_soon_repeated_ones_back_off(self) -> None:
+        from backend import shared_budget as sb
+
+        counter = sb.SharedCounter()
+        waits = []
+        for _ in range(2):
+            counter.note_error(TimeoutError())
+            waits.append(round(counter._offline_until - sb.time.time()))
+        counter._run(lambda: None)  # an answer: healthy again
+        counter.note_error(TimeoutError())
+        waits.append(round(counter._offline_until - sb.time.time()))
+        self.assertEqual(waits, [8, 60, 8])
+
     def test_new_counter_starts_from_existing_usage(self) -> None:
         with mock.patch.object(pb.places_budget, "method_usage", return_value={"today": 2, "month": 15}):
             self.assertTrue(self.budget.try_consume(1))

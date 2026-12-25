@@ -11,7 +11,7 @@
 2. Gemini 金鑰應來自「沒綁帳單」的 AI Studio 專案；不要建議使用 AI Pro 的 Cloud 抵免額（需綁帳單、預付）。
 3. 用模擬資料在瀏覽器測試時，店名標「【測試資料】」、地址用「測試路 N 號」，測完清掉 localStorage。
 4. 不要叫使用者在 GCP / Firebase 按「升級」。不要在回覆中重複 `.env` 或部署指令檔裡的金鑰。
-5. 修改前端檔案後，要提高 `frontend/sw.js` 的 `CACHE_NAME` 版本（目前 v70；`styles.css?v=70` 也要一起改）。
+5. 修改前端檔案後，要提高 `frontend/sw.js` 的 `CACHE_NAME` 版本（目前 v74；`styles.css?v=74` 也要一起改）。
 6. 後端要能在 Python 3.12 執行（Docker 用 3.12，本機是 3.14）。
 
 ## 架構
@@ -37,6 +37,7 @@
     `coach_service.py`：公路／國道客運，12 公里以上的行程由 `_build_coach_plans` 列最多 3 案（車程依站距估算）。
     `transit_alerts.py`＋`/api/transit/alerts?systems=`：捷運、高鐵、台鐵異常通知（快取 10 分，取不到時回 `unavailable`，不會說成正常）；前端 `transit-alerts.js`。
     `MrtGraph` 節點是（車站, 服務），支線（新北投、小碧潭、蘆洲、藍海線）分開算，轉乘次數才正確；三鶯線 LB、淡海 V、安坑 K 併在雙北路網，V／K 車程為估算。
+  - 快速道路車速（v71）：`StaticBusIndex.long_gaps`（站距 ≥1.1km）記下走同一段的其他路線，`_update_live_segment_times` 自己沒有即時資料、或有 3 條以上可參考時用中位數；換算時速不在 8–100 km/h 的視為兩班不同的車，不採用。
   - 站牌分側（v70）：畫面不寫往東／往西（一般人看不懂），一律用「下一站」標示。`geo.with_next_stop()` 把 `compass.label` 改成「下一站 X」，並帶 `next`／`wrong_next`（對面那側的下一站）；`side_check()` 是單一路線的版本，前端 `sideCheckHtml()` 顯示「下一站是 X 就對了／寫的是 Y 就站錯邊」。角度仍留在 `deg`、`arrow` 給地圖用。
   - `city_transit_service.py`（v58）：雙北以外的市內完整規劃（桃園、台中、台南、高雄；`CITY_CONFIGS` 加縣市框線＋捷運系統即可擴充）。 另有 16 個只有公車的縣市（基隆、新竹市／縣、苗栗、彰化、南投、雲林、嘉義市／縣、屏東、宜蘭、花蓮、台東、澎湖、金門、馬祖，`secondary`）：框線可與四都重疊，`city_candidates` 先列四都、其餘依框面積由小到大，`detect_city` 一找到兩端附近有站牌的城市就不再下載重疊縣市；TDX 限流失敗 60 秒後重試（其他錯誤 15 分）。
     兩端落在同一縣市框內（桃園邊界兩端都有雙北站牌時仍走雙北）就改用它：`plan_trip` 不再跑雙北公車／北捷那幾段。
@@ -44,7 +45,7 @@
     （不進 cache_store／Firestore），20 小時後背景更新、14 天內舊檔照用、下載失敗 15 分鐘不重試；規劃時不呼叫靜態 TDX。
     捷運／輕軌用 `backend/data` 的站點與官方站間秒數建 `CityMetroGraph`（高捷紅橘、環狀輕軌含 C37↔C1 環線、台中綠線、機捷；
     `_code_order` 處理 R4A／G8a／OT1／RK1；相距 380m 內不同線的站自動建站外轉乘），班距等車依 `LINE_META`。
-    公車：同名且約 40m 內的站合成站牌；車程依站間距離（約 20 km/h＋每站 0.2 分）估，繞一大圈的搭法（`is_sane_ride`）不算；排除「測試」「公車式小黃」「預約」路線。
+    公車：同名且約 40m 內的站合成站牌；車程用 `geo.bus_hop_min()` 依站距查表（v71；雙北約 4.2 萬段官方到站預估的中位數，平日 9 點，長站距＝快速道路），繞一大圈的搭法（`is_sane_ride`）不算；排除「測試」「公車式小黃」「預約」路線。
     起站即時到站沿用 `tw_bus_service.get_nearby_with_status`（RouteUID＋去返程＋StopUID 對應），沒資料時班距 15 分估；轉乘後的公車等車依班距估。
     planner 端：`_build_city_plans` 重用 `_build_bus_direct_plans`、`_bus_to_bus_from_groups`、`_pick_best_pole_option`，另有 `_city_metro_plans`／`_city_bus_to_metro_plans`／`_city_metro_to_bus_plans`；回傳 `city`（代碼、名稱、`notices`、`live_eta`）。
     前端：route 帶 `nationwide` 時不開雙北路線頁、不給下車提醒，改折疊「經過 N 站」（`via_stops`）；`city` 存在時不顯示「有車提醒上車」；
@@ -103,10 +104,13 @@
   - `walking_service.py`：真實步行距離（免費 FOSSGIS OSRM），失敗退回直線估算。
   - `new_shop_service.py`：關注區域新店偵測（最多 4 區，支援手動立即掃描）。第一次掃描只當基準，「評論少」不算新店（實測 73 家有 69 家是這樣誤報），只報搜尋「新開幕」找到的；之後新出現且 <60 則評論才報。評論 <3 則或地址沒有門牌（惡作劇標記）先不報、也不記入 seen，之後夠了再報；舊規則留下的在 `_load()` 時由 `_drop_unreliable_shops` 清掉。
     前端（v62）依關注區域分組：`new-shops-group.js` 的 `groupShopsByArea()`（純函式）分段＋上方區域篩選按鈕（記在 `twtf_new_shops_area`，不同步），每區顯示家數與未看數；區域列表點區名也能切換。
+    關注區域、結果與上次掃描時間兩台共用一份（2026/12/24，`backend/shared_state.py`，Firestore `shared_state/new_shops`）：由家裡建立，雲端等它存在才加入；掃描前先 `claim()`，同一區不會被兩台各掃一次；連不上時只顯示舊資料、不掃描也不能改區域。
   - `geocode_service.py`：地點搜尋（打字預覽只用 Photon，明確搜尋才用 Google）。快取鍵 `geocode:v4` 用 `_query_key` 正規化（臺/台、空白、結尾標點）；Google 結果另存不分區域的 `geocode:v4:any:`（7 天），別區搜同一詞且結果有 60km 內的就直接用、不再扣額度。
   - `alert_service.py`：上車／下車提醒與 Web Push（有效提醒會持久化至 `cache_store`，重啟自動恢復）。
     v68：下車分三段（預設前 3 站／剩 1 站或 600m／進站 360m），距離先扣掉公車定位資料的延遲（`data_age_s`）；緊急通知沒確認會再推 2 次（`REPEAT_*`，`POST /api/alerts/ack` 用提醒自己的隨機 token、免 PIN，給 sw.js 用）；
     公車或即時資料消失 90 秒會通知；開啟時送測試通知，前端收到才顯示已確認。`alerts.js` 提醒期間循環播放 `/audio/keepalive.wav`，縮小後頁面才能繼續查詢並播 `/audio/alarm.wav`（可在提醒視窗關閉，`twtf_alert_bg_sound`）。
+    通知檢查（v73）：`push-check.js`（設定頁與提醒列 ⚠️ 旁的按鈕）逐步檢查 支援→允許→登記→送出→收到，再測「切到別的畫面」；`POST /api/alerts/test-push`（可延遲最多 30 秒）回 `push_state`，
+    `rejected`（401／403＝登記用的是別組 VAPID 金鑰）或 `gone` 就重新登記再試一次。`getPushSubscription()` 開提醒時也會比對金鑰，不符自動重新登記。
 - `backend/places_budget.py`：每日／每月上限；`backend/google_usage.py`：每 30 分鐘同步 Google 官方用量；
   `backend/shared_budget.py`：兩台共用的 Firestore 計數器；`backend/billing_export.py`：BigQuery 帳單匯出對帳。
 - 前端 `frontend/js/`：`app.js`（入口、設定頁）、`bus.js`（規劃與路線）、`map.js`、`mrt.js`、
@@ -154,6 +158,8 @@
   （`BILLING_EXPORT=0` 可關閉；設定步驟見 README「帳單對帳」。）
   同一次也查「所有服務」本月費用（`build_services_query`／`summarize_services`：免費額度抵掉、超出免費額度（`beyond_free`，試用期由試用金付）、實際應付 `owed`），設定頁 `frontend/js/cost-watch.js` 顯示並提醒；`.env` 的 `FREE_TRIAL_ENDS`（YYYY-MM-DD，擁有者自己從 Console 帳單總覽抄）顯示試用倒數，14 天內警告。
 - Gemini 家裡 30/300、雲端 15/100。
+- **Muse 版共用同一份上限**（2026/12/24）：Muse 的 Worker（`taiwan-tong-proxy`）自己不連 Google 店家與 Gemini，`/v1/food/*` 轉給雲端的 `/api/food/*`，
+  用標頭 `X-Food-App-Token`＝`.env` 的 `FOOD_APP_TOKEN`（至少 32 字，只開 `/api/food/`，留白＝不啟用；雲端與 Worker 的秘密要一樣）。用量看 `/api/food/usage`。
 - **外部程式共用 Gemini 金鑰（例如自己的 Apps Script）**：
   每次叫 Gemini 前 POST `/api/usage/gemini-external`（標頭 `X-Usage-Token` ＝ `.env` 的 `EXTERNAL_USAGE_TOKEN`，不經 PIN 閘門），
   記在 `gemini_mail_budget`（`SharedApiBudget`，Firestore 文件 `gemini_mail`）：自己的份額兩台合計 15/天、450/月
@@ -177,7 +183,7 @@
   .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"
   node --test tests\frontend_unit.test.mjs
   ```
-  目前後端 375 項、前端 24 項全過（3.14 與 3.12 都過）（另有語法檢查 `node --check frontend\js\*.js` 與 `frontend\sw.js`）。
+  目前後端 389 項、前端 27 項全過（3.14 與 3.12 都過）（另有語法檢查 `node --check frontend\js\*.js` 與 `frontend\sw.js`）。
 - 改版本號：`.venv\Scripts\python.exe tools\bump_version.py`（sw.js、index.html、CLAUDE.md 一次改齊）；`tests/test_release_consistency.py` 檢查版本號、sw.js 預快取清單、`firebase.json` 與 `backend/app.py` 的 CSP 是否一致。
 - 工具：`tools/plan_probe.py [網址] [名稱篩選…]`（實測路線規劃，含高雄／台中／台南／桃園四條市內路線）。
 - 金鑰只放 `.env`（不進版本控制）。不要在回覆中重複其中的值。

@@ -169,6 +169,9 @@ class ApiBudget:
         return f"今天的 {self.label} 免費額度已用完，明天自動恢復"
 
 
+OFFLINE_MESSAGE = "暫時無法確認 Google 免費額度還剩多少，為避免超用先不查詢，請約 1 分鐘後再試"
+
+
 class SharedApiBudget(ApiBudget):
     """A Places SKU counted on ONE Firestore counter shared by both hosts (shared_budget.py).
 
@@ -351,6 +354,10 @@ class SharedApiBudget(ApiBudget):
         if not shared_counter.configured():
             return super().exhausted_message()
         s = self.status()
+        total_d, total_m = self._shared_total()
+        room_when_last_seen = s["used_today"] < total_d and s["used_month"] < total_m
+        if s.get("mode") == "shared_offline" and room_when_last_seen and self.blocked_here():
+            return OFFLINE_MESSAGE  # not used up: we just can't check, so we don't spend
         scope = "兩台主機合計" if s.get("mode") == "shared" else "這台主機的份額"
         if s["used_month"] >= s["monthly_limit"]:
             return f"本月 {self.label} 免費額度（{scope}）已用完，下個月自動恢復"

@@ -20,7 +20,7 @@ import backend.config as config
 from backend.config import GEMINI_API_KEY, GEMINI_MODEL, GOOGLE_PLACES_API_KEY, cache_store
 from backend.geo import estimate_walk_minutes, haversine_m
 from backend.http_client import pooled_get, pooled_post
-from backend.places_budget import PlacesBudgetExceeded, gemini_budget, places_budget, places_sku_for
+from backend.places_budget import OFFLINE_MESSAGE, PlacesBudgetExceeded, gemini_budget, places_budget, places_sku_for
 from backend.security import is_valid_place_id
 from backend.services import search_service
 from backend.services.enrich_service import osm_type_label
@@ -999,11 +999,12 @@ class FoodService:
             except PlacesBudgetExceeded as exc:
                 basic = self._search_google_basic(lat, lon, radius_m, category, kw, mode, exc)
                 if basic is not None:
-                    return basic
+                    return {**basic, **self._budget_note(exc)}
                 osm_res = self._drop_known_closed(self._search_osm_preview(lat, lon, radius_m, kw))
                 osm_res["places_error"] = f"{exc}，暫時改用 OpenStreetMap 免費資料"
                 osm_res["budget_exhausted"] = True
                 osm_res["budget_sku"] = exc.sku
+                osm_res.update(self._budget_note(exc))
                 return osm_res
             except Exception:
                 logger.exception("Google Places nearby search failed")
@@ -1012,6 +1013,11 @@ class FoodService:
                 return osm_res
 
         return self._drop_known_closed(self._search_osm_preview(lat, lon, radius_m, kw))
+
+    @staticmethod
+    def _budget_note(exc: PlacesBudgetExceeded) -> dict[str, Any]:
+        """Why Google's rated search was skipped; ``budget_unknown`` = not used up, just can't check now."""
+        return {"budget_note": str(exc), "budget_unknown": str(exc) == OFFLINE_MESSAGE}
 
     def _search_google_basic(
         self, lat: float, lon: float, radius_m: float, category: str, kw: str, mode: str, exc: PlacesBudgetExceeded

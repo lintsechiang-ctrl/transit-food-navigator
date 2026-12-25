@@ -201,7 +201,8 @@ function bindFoodActions(container) {
 /** Source line shown above results: short and user-facing (no env var names). */
 function sourceNoteHtml(data) {
   if (data.basic_fallback) {
-    return `<div class="food-source-note">Google 地圖資料（基本）・已排除 Google 標示歇業的店。評分額度已用完，這次沒有評分與營業時間（不會扣款）。${overtureNote(data)}</div>`;
+    const why = data.budget_unknown ? "暫時無法確認評分額度，約 1 分鐘後再試" : "評分額度已用完";
+    return `<div class="food-source-note">Google 地圖資料（基本）・已排除 Google 標示歇業的店。${why}，這次沒有評分與營業時間（不會扣款）。${overtureNote(data)}</div>`;
   }
   if (data.mode === "google_places") {
     const walk = !(data.places || []).length ? "" : data.walking_routed ? "・步行時間依實際路線" : "・步行時間為直線估算";

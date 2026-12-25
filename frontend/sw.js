@@ -1,8 +1,8 @@
-const CACHE_NAME = "tw-transit-food-v70";
+const CACHE_NAME = "tw-transit-food-v74";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
-  "/css/styles.css?v=70",
+  "/css/styles.css?v=74",
   "/js/theme-init.js",
   "/js/icons.js",
   "/js/api.js",
@@ -20,6 +20,7 @@ const SHELL_ASSETS = [
   "/js/location.js",
   "/js/place-picker.js",
   "/js/alerts.js",
+  "/js/push-check.js",
   "/js/new-shops.js",
   "/js/new-shops-group.js",
   "/js/nav-history.js",
@@ -126,7 +127,13 @@ self.addEventListener("push", (event) => {
   const tellPages = self.clients
     .matchAll({ type: "window", includeUncontrolled: true })
     .then((list) =>
-      list.forEach((c) => c.postMessage({ type: "twtf-push-received", alertId: payload.alert_id || "" }))
+      list.forEach((c) =>
+        c.postMessage({
+          type: "twtf-push-received",
+          alertId: payload.alert_id || "",
+          hidden: c.visibilityState !== "visible",
+        })
+      )
     );
   event.waitUntil(Promise.all([show, tellPages.catch(() => {})]));
 });

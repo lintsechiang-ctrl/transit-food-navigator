@@ -174,9 +174,18 @@ def _bus_runs_at(route: dict[str, Any], when: datetime) -> bool:
     return runs if runs is not None else not (0 <= when.hour < 5)
 
 
+def _with_official_headway(route: dict[str, Any], when: datetime) -> dict[str, Any]:
+    if route.get("nationwide"):
+        return route
+    gap = bus_service.headway_at(route.get("route_key") or "", route.get("stop_key") or "", when)
+    return {**route, "est_headway_min": min(gap, 120)} if gap else route
+
+
 def _usable_routes(routes: list[dict[str, Any]], reach_min: int = 0) -> list[dict[str, Any]]:
     """Routes the rider can still board on reaching the pole, reach_min minutes into the trip."""
     clock = _plan_clock.get()
+    if clock is not None:
+        routes = [_with_official_headway(r, clock.start + timedelta(minutes=reach_min)) for r in routes]
     if clock is not None and clock.scheduled:
         at = clock.start + timedelta(minutes=reach_min)
         out = []
@@ -1070,7 +1079,7 @@ class PlannerService:
             hw = r.get("est_headway_min")
             if hw is None:
                 return 6
-            return max(3, min(20, round(hw * 0.55)))
+            return max(3, min(60, round(hw * 0.55)))
 
         def _effective_wait(r: dict[str, Any]) -> int:
             if not multi_route_pool or len(pool) <= 1:
@@ -1082,7 +1091,7 @@ class PlannerService:
             freq_sum = sum(1.0 / max(5.0, float(p.get("est_headway_min") or 12.0)) for p in peers)
             if freq_sum <= 0:
                 return _single_wait(r)
-            return max(2, min(16, round(0.55 / freq_sum)))
+            return max(2, min(60, round(0.55 / freq_sum)))
 
         def _route_wait_min(r: dict[str, Any]) -> tuple[int, int]:
             eta_sec = r["eta"]["seconds"]
@@ -1117,7 +1126,9 @@ class PlannerService:
         scored = []
         for r in pool:
             w_min, sort_sec = _route_wait_min(r)
-            scored.append((w_min + r["est_ride_min"], sort_sec + r["est_ride_min"] * 60, r["est_ride_min"], w_min, r))
+            # Routes sharing the pole share one wait: name the frequent one, not one that rarely comes
+            rare = 0.0 if r["eta"].get("seconds") is not None else min(6.0, float(r.get("est_headway_min") or 12) / 15)
+            scored.append((w_min + r["est_ride_min"] + rare, sort_sec + r["est_ride_min"] * 60, r["est_ride_min"], w_min, r))
         scored.sort(key=lambda x: (x[0], x[1], x[2]))
         _, _, _, best_wait, best = scored[0]
         return best_wait, best

@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from backend.config import LOCAL_CACHE_DIR
-from backend.geo import bearing_to_zh, estimate_walk_minutes, haversine_m, initial_bearing, with_next_stop
+from backend.geo import bearing_to_zh, bus_hop_min, estimate_walk_minutes, haversine_m, initial_bearing, with_next_stop
 from backend.services.mrt_service import LINE_COLORS, code_order, mrt_service
 from backend.services.tdx_service import TdxRateLimitError, tdx_service
 from backend.services.transit_timetable import transit_timetables
@@ -97,8 +97,6 @@ STATION_BUS_RADIUS_M = 420.0  # metro station <-> bus pole walk
 STATION_RADIUS_M = 1100.0  # walk to / from a metro station at either end
 MAX_RIDE_STOPS = 70
 MAX_LEG1_SCAN_STOPS = 55
-BUS_M_PER_MIN = 330.0  # ~20 km/h between stops
-BUS_DWELL_MIN = 0.2  # per intermediate stop
 DEFAULT_HEADWAY_MIN = 15  # no timetable: city buses outside Taipei run about every 15-20 min
 PLANNING_WAIT_MIN = 8  # rough wait used only to rank candidate transfers
 MRT_GATE_MIN = 1
@@ -222,9 +220,12 @@ class CityBusIndex:
             if len(seq) < 2:
                 continue
             cum = [0.0]
+            cum_min = [0.0]
             for a, b in zip(seq, seq[1:]):
                 sa, sb = self.stops[a], self.stops[b]
-                cum.append(cum[-1] + haversine_m(sa[2], sa[3], sb[2], sb[3]))
+                gap = haversine_m(sa[2], sa[3], sb[2], sb[3])
+                cum.append(cum[-1] + gap)
+                cum_min.append(cum_min[-1] + bus_hop_min(gap))
             name = item.get("n") or item.get("sn") or item.get("r") or ""
             if any(k in name or k in (item.get("sn") or "") for k in EXCLUDED_ROUTE_KEYWORDS):
                 continue
@@ -235,6 +236,7 @@ class CityBusIndex:
                 "dir": int(item.get("d") or 0),
                 "stops": seq,
                 "cum": cum,
+                "cum_min": cum_min,
                 "no_board": set(item.get("nb") or []),
                 "no_alight": set(item.get("na") or []),
                 "headsign": self.stops[seq[-1]][1],
@@ -288,7 +290,8 @@ class CityBusIndex:
         return cum[j] - cum[i]
 
     def ride_min(self, p_ix: int, i: int, j: int) -> int:
-        return max(1, round(self.ride_m(p_ix, i, j) / BUS_M_PER_MIN + BUS_DWELL_MIN * max(0, j - i - 1)))
+        cum = self.patterns[p_ix]["cum_min"]
+        return max(1, round(cum[j] - cum[i]))
 
     def is_sane_ride(self, p_ix: int, i: int, j: int) -> bool:
         """Reject rides that loop far away and come back (circular routes)."""

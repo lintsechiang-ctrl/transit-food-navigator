@@ -219,6 +219,47 @@ class TurnaroundAndAlertTests(unittest.TestCase):
                 self.assertTrue(vk["ok"])
                 self.assertTrue(vk["webpush_supported"])
 
+    def test_push_check_sends_now_or_after_a_delay(self) -> None:
+        from backend.services.alert_service import alert_service
+
+        sub = {"endpoint": "https://fcm.googleapis.com/x", "keys": {"p256dh": "a", "auth": "b"}}
+        with (
+            mock.patch.object(config, "APP_ACCESS_PIN", ""),
+            mock.patch.object(alert_service.webpush, "deliver_detail", return_value="rejected") as deliver,
+            mock.patch("backend.services.alert_service.threading.Timer") as timer,
+            app.test_client() as client,
+        ):
+            now = client.post("/api/alerts/test-push", json={"subscription": sub, "test_id": "check-1"})
+            self.assertEqual(now.get_json()["push_state"], "rejected")
+            self.assertEqual(deliver.call_args.args[1]["alert_id"], "check-1")
+            later = client.post(
+                "/api/alerts/test-push", json={"subscription": sub, "test_id": "check-2", "delay_seconds": 999}
+            )
+            self.assertEqual(later.get_json()["push_state"], "scheduled")
+            self.assertEqual(timer.call_args.args[0], 30)
+            self.assertEqual(deliver.call_count, 1)
+            for bad in ({"test_id": "check-1"}, {"subscription": sub, "test_id": "alert-1"}):
+                self.assertEqual(client.post("/api/alerts/test-push", json=bad).status_code, 400)
+        with mock.patch.object(config, "APP_ACCESS_PIN", "123456"), app.test_client() as client:
+            self.assertEqual(client.post("/api/alerts/test-push", json={}).status_code, 401)
+
+    def test_wrong_server_key_is_told_apart_from_other_failures(self) -> None:
+        sender = AlertService().webpush
+        sub = {"endpoint": "https://fcm.googleapis.com/x", "keys": {"p256dh": "a", "auth": "b"}}
+        with (
+            mock.patch("backend.services.alert_service._is_safe_push_endpoint", return_value=True),
+            mock.patch.object(sender, "ensure_keys", return_value="pub"),
+            mock.patch.object(sender, "encrypt_aes128gcm", return_value=b""),
+            mock.patch.object(sender, "_build_vapid_auth", return_value=""),
+            mock.patch("backend.services.alert_service.pooled_post") as post,
+        ):
+            for status, detail, plain in (
+                (201, "ok", "ok"), (403, "rejected", "failed"), (410, "gone", "gone"), (500, "failed", "failed"),
+            ):
+                post.return_value.status_code = status
+                self.assertEqual(sender.deliver_detail(sub, {}), detail)
+                self.assertEqual(sender.deliver(sub, {}), plain)
+
     def test_active_alerts_persist_and_reload(self) -> None:
         svc = self._build_loop_bus_service()
         mem: dict[str, object] = {}

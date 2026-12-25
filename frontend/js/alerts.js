@@ -1,6 +1,7 @@
 /** Exact-Bus-Plate Alighting Reminder & Destination Boarding Reminder (Web Push + Live Bar) */
 
 import { apiFetch, escapeHtml, showToast, state } from "./api.js";
+import { ensurePushSubscription, initPushCheck, openPushCheck } from "./push-check.js";
 
 const CLIENT_ID_KEY = "twtf_client_id";
 const BG_SOUND_KEY = "twtf_alert_bg_sound"; // "0" = off (this device only)
@@ -151,6 +152,9 @@ function deliveryStatusHtml(a) {
   } else if (pushWaiting.has(a.id) && Date.now() - pushWaiting.get(a.id) > PUSH_CONFIRM_MS) {
     lines.push("⚠️ 還沒收到測試通知，請讓台灣通保持開著，並檢查手機的通知設定");
   }
+  if (lines[0]?.startsWith("⚠️")) {
+    lines.push(`<button class="btn btn-soft btn-sm js-push-check" type="button">🔔 通知檢查</button>`);
+  }
   if (backgroundSoundWanted() && !backgroundSoundOn()) {
     lines.push(`<button class="btn btn-soft btn-sm js-start-bg-sound" type="button">🔊 開啟縮小響鈴</button>`);
   }
@@ -207,47 +211,6 @@ function iosSafariNonPwaHintHtml() {
       📱 <strong>iPhone 提醒</strong>：目前在 Safari 分頁開啟，鎖屏時無法收到系統推播；點下方「分享 → 加入主畫面」並從桌面圖示開啟即可啟用背景推播（分頁開啟期間仍會震動與語音提醒）。
     </div>
   `;
-}
-
-function urlBase64ToUint8Array(base64String) {
-  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
-  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
-  const rawData = window.atob(base64);
-  const out = new Uint8Array(rawData.length);
-  for (let i = 0; i < rawData.length; i++) {
-    out[i] = rawData.charCodeAt(i);
-  }
-  return out;
-}
-
-async function ensurePushSubscription() {
-  if (!("Notification" in window) || !("serviceWorker" in navigator)) {
-    return null;
-  }
-  try {
-    let perm = Notification.permission;
-    if (perm === "default") {
-      perm = await Notification.requestPermission();
-    }
-    if (perm !== "granted") {
-      return null;
-    }
-    const reg = await navigator.serviceWorker.ready;
-    if (!reg.pushManager) return null;
-
-    let sub = await reg.pushManager.getSubscription();
-    if (!sub) {
-      const keyRes = await apiFetch("/api/alerts/vapid-public-key");
-      if (!keyRes.public_key) return null;
-      sub = await reg.pushManager.subscribe({
-        userVisibleOnly: true,
-        applicationServerKey: urlBase64ToUint8Array(keyRes.public_key),
-      });
-    }
-    return sub ? sub.toJSON() : null;
-  } catch {
-    return null;
-  }
 }
 
 async function syncWakeLock(hasActive) {
@@ -530,6 +493,10 @@ function renderAlertBar() {
 
   bar.querySelectorAll(".js-start-bg-sound").forEach((btn) => {
     btn.addEventListener("click", unlockAlertAudio);
+  });
+
+  bar.querySelectorAll(".js-push-check").forEach((btn) => {
+    btn.addEventListener("click", openPushCheck);
   });
 
   bar.querySelectorAll(".js-cancel-alert").forEach((btn) => {
@@ -997,6 +964,7 @@ export function initAlertsModule({ skipInitialFetch = false } = {}) {
     if (e.target === modal) modal.classList.remove("open");
   });
 
+  initPushCheck();
   window.addEventListener("twtf:location", () => checkGpsAlightProximity());
 
   navigator.serviceWorker?.addEventListener("message", (e) => {

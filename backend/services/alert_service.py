@@ -220,6 +220,11 @@ class WebPushSender:
 
     def deliver(self, subscription: Optional[dict[str, Any]], payload: dict[str, Any]) -> str:
         """Push once. "ok" / "failed" (worth retrying) / "gone" (subscription dead) / "none" (cannot push)."""
+        result = self.deliver_detail(subscription, payload)
+        return "failed" if result == "rejected" else result
+
+    def deliver_detail(self, subscription: Optional[dict[str, Any]], payload: dict[str, Any]) -> str:
+        """Like deliver(), plus "rejected": the subscription was made with another server key."""
         if not HAS_CRYPTO or not subscription or not isinstance(subscription, dict):
             return "none"
         endpoint = str(subscription.get("endpoint") or "").strip()
@@ -245,6 +250,8 @@ class WebPushSender:
             if 200 <= resp.status_code < 300:
                 return "ok"
             logger.warning("Web Push rejected: HTTP %s from %s", resp.status_code, urlparse(endpoint).hostname)
+            if resp.status_code in (401, 403):
+                return "rejected"
             return "gone" if resp.status_code in (404, 410) else "failed"
         except Exception:
             logger.warning("Web Push delivery failed", exc_info=True)
@@ -674,6 +681,22 @@ class AlertService:
             else None
         )
         self._push(alert, payload)
+
+    def send_test_push(self, subscription: dict[str, Any], test_id: str, delay_seconds: int = 0) -> str:
+        """One notification for the "通知檢查" window; with a delay the user can switch apps first."""
+        payload = {
+            "title": "🔔 測試通知",
+            "body": "切到別的畫面也收得到，公車提醒就能正常通知你。" if delay_seconds else "這支裝置收得到台灣通的通知。",
+            "tag": "push-check",
+            "urgent": False,
+            "alert_id": test_id,
+        }
+        if delay_seconds <= 0:
+            return self.webpush.deliver_detail(subscription, payload)
+        timer = threading.Timer(delay_seconds, self.webpush.deliver_detail, args=(subscription, payload))
+        timer.daemon = True
+        timer.start()
+        return "scheduled"
 
     def _push(self, alert: dict[str, Any], payload: dict[str, Any]) -> None:
         if not alert.get("subscription"):

@@ -32,6 +32,7 @@ from backend.geo import estimate_walk_minutes, haversine_m
 from backend.http_client import pooled_post
 from backend.places_budget import places_budget
 from backend.services.food_service import is_food_place
+from backend.shared_state import SharedDoc, SharedStateOffline
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,8 @@ STATE_TTL_SECONDS = 365 * 86400
 # instead of ~300 (shared with normal food searches). New shops don't appear daily.
 SCAN_MIN_INTERVAL_SECONDS = 72 * 3600
 FORCED_SCAN_MIN_INTERVAL_SECONDS = 3600  # scheduler / manual: at most hourly
+# If a scan dies or its result can't be saved, the other host waits this long before trying
+SCAN_CLAIM_SECONDS = 3600
 # 2 areas x 6 calls = 12 Places calls per daily scan. The rating fields make them
 # Enterprise SKUs, shared with normal food searches (see places_budget.PLACES_SKUS).
 MAX_AREAS = 4
@@ -326,23 +329,49 @@ def _heal_misplaced_mrt_areas(state: dict[str, Any]) -> bool:
 class NewShopService:
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._shared = SharedDoc("new_shops")
 
     @staticmethod
-    def _load() -> dict[str, Any]:
+    def _own_copy() -> dict[str, Any]:
         raw = cache_store.get(STATE_CACHE_KEY)
+        return raw if isinstance(raw, dict) else {"areas": {}, "shops": {}, "last_scan": 0}
+
+    def _load(self, *, offline_ok: bool = False) -> dict[str, Any]:
+        """The state shared by both hosts; ``offline_ok`` allows this host's last copy (display only)."""
+        try:
+            raw = self._shared.read(seed=self._own_copy)
+        except SharedStateOffline:
+            if not offline_ok:
+                raise
+            return self._own_copy()
         if not isinstance(raw, dict):
-            return {"areas": {}, "shops": {}, "last_scan": 0}
+            raw = self._own_copy()
         raw.setdefault("areas", {})
         raw.setdefault("shops", {})
         raw.setdefault("last_scan", 0)
         healed = _heal_misplaced_mrt_areas(raw)
         if _drop_unreliable_shops(raw) or healed:
-            cache_store.set(STATE_CACHE_KEY, raw, STATE_TTL_SECONDS)
+            self._save(raw)
+        elif cache_store.get(STATE_CACHE_KEY) != raw:
+            cache_store.set(STATE_CACHE_KEY, raw, STATE_TTL_SECONDS)  # copy to show while offline
         return raw
 
-    @staticmethod
-    def _save(state: dict[str, Any]) -> None:
+    def _save(self, state: dict[str, Any], *, release: bool = False) -> None:
+        self._shared.write(state, release=release)
         cache_store.set(STATE_CACHE_KEY, state, STATE_TTL_SECONDS)
+
+    def _keep_area_edits(self, state: dict[str, Any]) -> None:
+        """Areas added, moved or removed (maybe on the other host) while this scan ran win."""
+        latest = self._load()["areas"]
+        for aid in list(state["areas"]):
+            if aid not in latest:
+                state["areas"].pop(aid)
+        for aid, area in latest.items():
+            mine = state["areas"].get(aid)
+            if mine is None or (mine["lat"], mine["lon"]) != (area["lat"], area["lon"]):
+                state["areas"][aid] = area
+                for pid in [k for k, s in state["shops"].items() if s.get("area_id") == aid]:
+                    state["shops"].pop(pid)
 
     @staticmethod
     def _public(state: dict[str, Any], scanned_now: bool = False, scan_error: Optional[str] = None) -> dict[str, Any]:
@@ -408,7 +437,7 @@ class NewShopService:
 
     # ---- Listing & scanning ----
     def get_new_shops(self, allow_scan: bool = True) -> dict[str, Any]:
-        state = self._load()
+        state = self._load(offline_ok=True)
         stale = time.time() - (state.get("last_scan") or 0) > SCAN_MIN_INTERVAL_SECONDS
         if allow_scan and stale and state["areas"] and config.GOOGLE_PLACES_API_KEY:
             return self.scan(min_interval=SCAN_MIN_INTERVAL_SECONDS)
@@ -417,12 +446,22 @@ class NewShopService:
     def scan(self, min_interval: int = FORCED_SCAN_MIN_INTERVAL_SECONDS) -> dict[str, Any]:
         """Scan all watch areas unless one ran within min_interval. Never raises for API errors."""
         if not config.GOOGLE_PLACES_API_KEY:
-            return self._public(self._load(), scan_error="尚未設定 Google 地圖資料來源，無法偵測新店")
+            return self._public(self._load(offline_ok=True), scan_error="尚未設定 Google 地圖資料來源，無法偵測新店")
         with self._lock:
-            state = self._load()
-            now = time.time()
-            if now - (state.get("last_scan") or 0) < min_interval:
-                return self._public(state)
+            try:
+                state = self._load()
+                now = time.time()
+                if now - (state.get("last_scan") or 0) < min_interval:
+                    return self._public(state)
+                if not self._shared.claim(SCAN_CLAIM_SECONDS):
+                    return self._public(state, scan_error="另一台主機正在掃描，稍後會看到結果")
+                state = self._load()  # the other host may have just finished
+                if now - (state.get("last_scan") or 0) < min_interval:
+                    self._save(state, release=True)
+                    return self._public(state)
+            except SharedStateOffline as exc:
+                # Without the shared copy both hosts could scan the same areas: don't spend anything
+                return self._public(self._own_copy(), scan_error=str(exc))
             scan_error: Optional[str] = None
             for area in state["areas"].values():
                 # Reserve the whole area's calls up front; skip (don't half-scan) if over budget
@@ -440,7 +479,12 @@ class NewShopService:
             prune_shops(state, now)
             # On failure, retry in about an hour instead of on every app open
             state["last_scan"] = int(now) if scan_error is None else int(now - SCAN_MIN_INTERVAL_SECONDS + 3600)
-            self._save(state)
+            try:
+                self._keep_area_edits(state)
+                self._save(state, release=True)
+            except SharedStateOffline:
+                logger.warning("New-shop scan finished but the shared copy is unreachable")
+                cache_store.set(STATE_CACHE_KEY, state, STATE_TTL_SECONDS)
             return self._public(state, scanned_now=True, scan_error=scan_error)
 
 

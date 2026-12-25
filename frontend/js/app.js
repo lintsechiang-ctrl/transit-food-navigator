@@ -30,6 +30,7 @@ import { initFoodModule, searchFood, setFoodAnchorAndSearch } from "./food.js";
 import { initNewShops, refreshNewShops } from "./new-shops.js";
 import { startLocationTracking } from "./location.js";
 import { initAlertsModule, refreshAlerts } from "./alerts.js";
+import { openPushCheck } from "./push-check.js";
 import { initBackNavigation, noteTabChange } from "./nav-history.js";
 import { getSignedInUser, initSync, lastSyncAt, renderGoogleButton, signOut, syncNow } from "./sync.js";
 
@@ -358,6 +359,12 @@ async function renderSettings() {
     </div>
 
     <div class="card">
+      <div style="font-weight:700;margin-bottom:4px;">🔔 公車提醒通知</div>
+      <div class="meta-line" style="margin-top:0;margin-bottom:8px;">切到別的畫面就收不到提醒？檢查是卡在哪一步。</div>
+      <button id="btn-push-check-open" class="btn btn-outline btn-sm" type="button">通知檢查</button>
+    </div>
+
+    <div class="card">
       <div style="font-weight:700;margin-bottom:8px;">🔌 後端資料源連線狀態</div>
       <div class="route-row" style="cursor:default;"><span>雙北公車即時動態（免 Key）</span>${badge(f.bus_greater_taipei !== false)}</div>
       <div class="route-row" style="cursor:default;"><span>TDX 捷運進站動態</span>${badge(!!f.tdx_mrt)}</div>
@@ -456,6 +463,7 @@ async function renderSettings() {
       body.querySelectorAll("[data-theme-choice]").forEach((b) => b.classList.toggle("active", b === btn));
     });
   });
+  body.querySelector("#btn-push-check-open").addEventListener("click", openPushCheck);
   body.querySelector("#btn-layer-nlsc").addEventListener("click", () => {
     setMapTileLayer("nlsc");
     showToast("已切換為國土測繪中心台灣通用電子地圖");

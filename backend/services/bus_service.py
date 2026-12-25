@@ -12,6 +12,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from statistics import median
 from typing import Any, Optional
 
 import requests
@@ -184,6 +185,36 @@ def format_eta(raw_sec: Any) -> dict[str, Any]:
     return {"seconds": sec, "status": "eta", "label": f"{mins}分", "sort_key": sec}
 
 
+LONG_GAP_M = 1100.0  # no stop for this long: expressway, tunnel, bridge
+SAME_GAP_M = 500.0  # both ends this close: the routes use the same road
+
+
+def _long_gaps(route_stops: dict[str, dict[str, list[dict[str, Any]]]]) -> dict[str, tuple[str, float, list[str]]]:
+    """Long gaps between stops, each with the same gap on other routes (912, 915, 647 all use 信義快速道路)."""
+    gaps: list[tuple[dict[str, Any], dict[str, Any], float]] = []
+    cells: dict[tuple[int, int], list[int]] = {}
+    for dirs in route_stops.values():
+        for arr in dirs.values():
+            for a, b in zip(arr, arr[1:]):
+                m = haversine_m(a["lat"], a["lon"], b["lat"], b["lon"])
+                if m >= LONG_GAP_M:
+                    cells.setdefault((int(a["lat"] * 200), int(a["lon"] * 200)), []).append(len(gaps))
+                    gaps.append((a, b, m))
+    out: dict[str, tuple[str, float, list[str]]] = {}
+    for a, b, m in gaps:
+        y, x = int(a["lat"] * 200), int(a["lon"] * 200)
+        same = [
+            q["stop_key"]
+            for dy in (-1, 0, 1) for dx in (-1, 0, 1) for i in cells.get((y + dy, x + dx), ())
+            for p, q, n in (gaps[i],)
+            if q["stop_key"] != b["stop_key"] and abs(n - m) <= 0.2 * m
+            and haversine_m(a["lat"], a["lon"], p["lat"], p["lon"]) <= SAME_GAP_M
+            and haversine_m(b["lat"], b["lon"], q["lat"], q["lon"]) <= SAME_GAP_M
+        ]
+        out[b["stop_key"]] = (a["stop_key"], m, same)
+    return out
+
+
 def _grid_cell(lat: float, lon: float) -> tuple[int, int]:
     return (int(lat * 200), int(lon * 200))
 
@@ -270,11 +301,52 @@ def _parse_headway_min(
     return 12
 
 
+def _clock_min(raw: Any) -> Optional[int]:
+    s = str(raw or "").strip()
+    if len(s) != 4 or not s.isdigit() or int(s[2:]) > 59:
+        return None
+    return int(s[:2]) * 60 + int(s[2:])
+
+
+def _official_headways(
+    raw: dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]]]], path_routes: dict[str, str]
+) -> dict[str, dict[int, tuple[list[tuple[int, int, int]], list[int]]]]:
+    """route_key -> weekday (0 = Monday) -> (headway bands [(from, to, minutes)], fixed departures).
+
+    raw: city -> (GetSemiTimeTable rows, GetTimeTable rows). Both list departures from the terminal
+    and do not say which direction. DateValue counts the days from 1 = Sunday.
+    """
+    out: dict[str, dict[int, tuple[list[tuple[int, int, int]], list[int]]]] = {}
+    for city, (bands, departures) in raw.items():
+        for is_band, rows in ((True, bands), (False, departures)):
+            for x in rows:
+                day = str(x.get("DateValue") or "")
+                if str(x.get("DateType")) != "0" or day not in ("1", "2", "3", "4", "5", "6", "7"):
+                    continue
+                path = f"{city}:{str(x.get('PathAttributeId') or '').strip()}"
+                table = out.setdefault(path_routes.get(path, path), {}).setdefault((int(day) - 2) % 7, ([], []))
+                if is_band:
+                    start, end = _clock_min(x.get("StartTime")), _clock_min(x.get("EndTime"))
+                    gaps = [int(v) for v in (x.get("LongHeadway"), x.get("LowHeadway")) if str(v or "").isdigit() and int(v) > 0]
+                    if start is not None and end is not None and gaps:
+                        table[0].append((start, end if end > start else end + 1440, round(sum(gaps) / len(gaps))))
+                else:
+                    at = _clock_min(x.get("DepartureTime"))
+                    if at is not None:
+                        table[1].append(at + 1440 if at < 3 * 60 else at)
+    for days in out.values():
+        for day, (bands_, times) in days.items():
+            days[day] = (sorted(bands_), sorted(set(times)))
+    return out
+
+
 @dataclass
 class StaticBusIndex:
     built_at: float
     routes: dict[str, dict[str, Any]] = field(default_factory=dict)
     route_stops: dict[str, dict[str, list[dict[str, Any]]]] = field(default_factory=dict)
+    # Fast-road gaps: stop_key -> (previous stop_key, metres, same gap on other routes)
+    long_gaps: dict[str, tuple[str, float, list[str]]] = field(default_factory=dict)
     stop_lookup: dict[str, dict[str, Any]] = field(default_factory=dict)
     physical_stops: list[dict[str, Any]] = field(default_factory=list)
     physical_by_id: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -282,6 +354,8 @@ class StaticBusIndex:
     # The live vehicle feed (GetBusData) often reports a sub-route ``pathAttributeId``
     # instead of the route ``Id``; map "city:pathAttributeId" -> route_key.
     path_routes: dict[str, str] = field(default_factory=dict)
+    # Official headways and departures, see _official_headways
+    headways: dict[str, dict[int, tuple[list[tuple[int, int, int]], list[int]]]] = field(default_factory=dict)
 
 
 def _data_age_seconds(data_time: Any) -> Optional[float]:
@@ -349,6 +423,27 @@ class BusService:
                 return True
         return False if known else None
 
+    def headway_at(self, route_key: str, stop_key: str, when: datetime) -> Optional[int]:
+        """Official minutes between buses at this stop around `when`; None when nothing is published."""
+        idx = self._static
+        days = idx.headways.get(route_key) if idx else None
+        if not days:
+            return None
+        minute, day = when.hour * 60 + when.minute, when
+        if minute < 3 * 60:  # after midnight: the previous day's timetable
+            minute, day = minute + 1440, when - timedelta(days=1)
+        bands, times = days.get(day.weekday()) or ([], [])
+        stop = idx.stop_lookup.get(stop_key)
+        if stop:  # the tables are for the terminal; this bus left there earlier
+            minute -= round(self.get_cum_min(route_key, stop["go_back"], stop.get("pos", 0), stop.get("cum_min", 0.0)))
+        for start, end, gap in bands:
+            if start <= minute < end:
+                return gap
+        if len(times) < 2:
+            return None
+        i = next((n for n, t in enumerate(times) if t >= minute), len(times) - 1)
+        return max(3, times[max(1, i)] - times[max(1, i) - 1])
+
     def is_express_route(self, route_key: str) -> bool:
         idx = self._static
         if idx is None:
@@ -356,7 +451,11 @@ class BusService:
         return bool((idx.routes.get(route_key) or {}).get("is_express"))
 
     def _build_static_index(self) -> StaticBusIndex:
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            timetable_feeds = {
+                city: [pool.submit(_fetch_static, city, f) for f in ("GetSemiTimeTable.gz", "GetTimeTable.gz")]
+                for city in ("TPE", "NTPC")
+            }
             feeds = {
                 city: (pool.submit(_fetch_static, city, "GetRoute.gz"), pool.submit(_fetch_static, city, "GetStop.gz"))
                 for city in ("TPE", "NTPC")
@@ -375,6 +474,16 @@ class BusService:
                 raise failed
             if failed is not None:
                 logger.warning("Bus feeds of one city are unavailable; serving the other: %s", failed)
+            raw_headways: dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]]]] = {}
+            for city, futures in timetable_feeds.items():
+                rows: list[list[dict[str, Any]]] = []
+                for f in futures:
+                    try:
+                        rows.append(f.result())
+                    except Exception as exc:  # only makes the wait estimate rougher
+                        logger.warning("Bus timetable of %s unavailable: %s", city, type(exc).__name__)
+                        rows.append([])
+                raw_headways[city] = (rows[0], rows[1])
 
         routes: dict[str, dict[str, Any]] = {}
         path_routes: dict[str, str] = {}
@@ -700,11 +809,13 @@ class BusService:
             built_at=time.time(),
             routes=routes,
             route_stops=route_stops,
+            long_gaps=_long_gaps(route_stops),
             stop_lookup=stop_lookup,
             physical_stops=physical_stops,
             physical_by_id=physical_by_id,
             grid=grid,
             path_routes=path_routes,
+            headways=_official_headways(raw_headways, path_routes),
         )
 
     def side_check(self, stop_key: str) -> Optional[dict[str, str]]:
@@ -870,6 +981,15 @@ class BusService:
         """Calibrate per-stop travel times across all Greater Taipei routes from live ETA deltas."""
         dyn_cums: dict[tuple[str, str], list[float]] = {}
         dyn_seg = self._dyn_seg_min
+        # Fast roads: what each route shows now, so routes on the same road can share it
+        gap_obs: dict[str, float] = {}
+        for sk, (sk_prev, m, _same) in idx.long_gaps.items():
+            a, b = eta_map.get(sk_prev), eta_map.get(sk)
+            if a is None or b is None or a < 0:
+                continue
+            speed = m / max(1, b - a) * 3.6
+            if b > a and 8.0 <= speed <= 100.0:  # outside this the two times belong to different buses
+                gap_obs[sk] = (b - a) / 60.0
         for rk, dirs in idx.route_stops.items():
             for gb, arr in dirs.items():
                 if not arr:
@@ -885,6 +1005,15 @@ class BusService:
                     e_prev = eta_map.get(sk_prev) if sk_prev else None
                     e_cur = eta_map.get(sk) if sk else None
                     max_dt = max(240.0, stat_seg * 180.0)
+                    gap = idx.long_gaps.get(sk) if sk else None
+                    if gap is not None:
+                        # Same road, same moment: with enough routes their median beats one odd reading
+                        seen = [gap_obs[k] for k in gap[2] if k in gap_obs]
+                        own = gap_obs.get(sk)
+                        if own is not None:
+                            seen = seen + [own] if len(seen) >= 3 else [own]
+                        obs = median(seen) if seen else None
+                        e_prev, e_cur = (0, obs * 60.0) if obs is not None else (None, None)
                     if sk and e_prev is not None and e_cur is not None and e_prev >= 0 and e_cur >= 0 and 5 <= (e_cur - e_prev) <= max_dt:
                         obs_min = (e_cur - e_prev) / 60.0
                         prev_est = dyn_seg.get(sk, stat_seg)

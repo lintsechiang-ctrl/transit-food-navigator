@@ -185,6 +185,9 @@ GEMINI_MAIL_MONTHLY_LIMIT: int = _env_int("GEMINI_MAIL_MONTHLY_LIMIT", 450)
 _GEMINI_MAIL_HOST_SHARE = {"home": 2 / 3, "cloud": 1 / 3}
 # Secret the Apps Script sends in X-Usage-Token; empty = endpoint disabled
 EXTERNAL_USAGE_TOKEN: str = os.getenv("EXTERNAL_USAGE_TOKEN", "").strip()
+# Lets the owner's own Muse app (through its Cloudflare Worker) use /api/food/* without the PIN,
+# so both apps share one cache and one set of Google limits. Shorter than 32 characters = disabled.
+FOOD_APP_TOKEN: str = os.getenv("FOOD_APP_TOKEN", "").strip()
 
 # Google sign-in + syncing favourites across devices (backend/user_sync.py). The OAuth client ID
 # is public (the page needs it); the session secret signs our own login sessions and must be the

@@ -6,6 +6,7 @@ import gzip
 import hmac
 import logging
 import math
+import re
 import time
 import sys
 from pathlib import Path
@@ -164,6 +165,18 @@ def _resolve_pin_role(provided_pin: str) -> Optional[str]:
     return "guest" if matched_guest else None
 
 
+def _has_food_app_token() -> bool:
+    """The owner's other app: a long random token that opens /api/food/* and nothing else."""
+    token = config.FOOD_APP_TOKEN
+    provided = (request.headers.get("X-Food-App-Token") or "").strip()
+    return (
+        len(token) >= 32
+        and request.path.startswith("/api/food/")
+        and bool(provided)
+        and verify_pin_constant_time(provided, token)
+    )
+
+
 def _is_guest_request() -> bool:
     return getattr(g, "pin_role", "owner") == "guest"
 
@@ -181,6 +194,9 @@ def check_pin_gate():
 
     pin_secret = config.APP_ACCESS_PIN
     if not pin_secret:
+        g.pin_role = "owner"
+        return None
+    if _has_food_app_token():
         g.pin_role = "owner"
         return None
 
@@ -587,6 +603,22 @@ def api_alerts_ack():
     return jsonify({"ok": ok}), (200 if ok else 404)
 
 
+@app.post("/api/alerts/test-push")
+def api_alerts_test_push():
+    if not rate_limiter.allow("alerts_test", get_client_ip(request), limit=20, window_sec=600):
+        return jsonify({"ok": False, "error": "測試太頻繁，請過幾分鐘再試"}), 429
+    body = _json_dict_body()
+    subscription = body.get("subscription")
+    test_id = str(body.get("test_id") or "")
+    if not isinstance(subscription, dict) or not re.fullmatch(r"check-[a-z0-9]{1,40}", test_id):
+        return jsonify({"ok": False, "error": "缺少通知登記資料"}), 400
+    try:
+        delay = min(30, max(0, _body_int(body, "delay_seconds", 0)))
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    return jsonify({"ok": True, "push_state": alert_service.send_test_push(subscription, test_id, delay)})
+
+
 @app.post("/api/alerts/alight")
 def api_alerts_create_alight():
     ip = get_client_ip(request)
@@ -817,6 +849,19 @@ def api_food_nearby():
     return jsonify({"ok": True, "lat": lat, "lon": lon, **data, "quota_exhausted_here": here})
 
 
+@app.get("/api/food/usage")
+def api_food_usage():
+    """Google / AI usage against the shared limits (the PIN gate also accepts the food app token)."""
+    if _is_guest_request():
+        return jsonify({"ok": False, "error": "親友訪客模式無法檢視用量"}), 403
+    from backend.places_budget import PLACES_SKUS
+    from backend.shared_budget import shared_counter
+
+    if shared_counter.online():
+        shared_counter.read_many([f"places_{s}" for s in PLACES_SKUS])
+    return jsonify({"ok": True, "places": places_budget.status(), "gemini": gemini_budget.status()})
+
+
 @app.get("/api/food/new-shops")
 def api_food_new_shops():
     """List newly detected shops; runs the daily scan lazily if it is due."""
@@ -884,6 +929,8 @@ def api_food_watch_area_remove(area_id: str):
         data = new_shop_service.remove_area(area_id, name=name)
     except KeyError:
         return jsonify({"ok": False, "error": "找不到這個關注區域"}), 404
+    except ValueError as exc:  # the copy shared by both hosts is unreachable
+        return jsonify({"ok": False, "error": str(exc)}), 503
     return jsonify({"ok": True, **data})
 
 

@@ -280,6 +280,34 @@ class V23CalibrationTests(unittest.TestCase):
         self.assertGreater(dyn_total, 5.5)
         self.assertLess(dyn_total, 6.2)
 
+    def test_routes_on_the_same_fast_road_share_live_speed(self) -> None:
+        from backend.services.bus_service import BusService, StaticBusIndex, _long_gaps
+
+        def stops(tag, lat):
+            return [{"stop_key": f"{tag}:A", "lat": lat, "lon": 121.500, "static_seg_min": 0.0, "cum_min": 0.0},
+                    {"stop_key": f"{tag}:B", "lat": lat + 0.034, "lon": 121.500, "static_seg_min": 5.6, "cum_min": 5.6}]
+
+        svc = BusService()
+        idx = StaticBusIndex(built_at=0.0)
+        idx.route_stops = {"912": {"0": stops("912", 25.0)}, "915": {"0": stops("915", 25.002)}, "far": {"0": stops("far", 25.1)}}
+        idx.long_gaps = _long_gaps(idx.route_stops)
+        self.assertEqual(idx.long_gaps["912:B"][2], ["915:B"])
+        svc._update_live_segment_times(idx, {"915:A": 60, "915:B": 60 + 540})  # 9 min on that road now
+        self.assertAlmostEqual(svc.get_cum_min("912", "0", 1), 0.7 * 9 + 0.3 * 5.6, places=1)
+        self.assertEqual(svc.get_cum_min("far", "0", 1), 5.6)
+        # 3.8 km in 30 s: the two times are different buses, so ignore them
+        svc2 = BusService()
+        svc2._update_live_segment_times(idx, {"915:A": 60, "915:B": 90})
+        self.assertEqual(svc2.get_cum_min("912", "0", 1), 5.6)
+
+    def test_bus_hop_minutes(self) -> None:
+        from backend.geo import bus_hop_min
+
+        self.assertAlmostEqual(bus_hop_min(250), 1.0)
+        self.assertLess(bus_hop_min(5500), 9)  # was 17 at a flat 20 km/h
+        steps = [bus_hop_min(m) for m in range(0, 12000, 50)]
+        self.assertEqual(steps, sorted(steps))
+
 
 
 class ServiceHoursTests(unittest.TestCase):
